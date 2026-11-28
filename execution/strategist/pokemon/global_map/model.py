@@ -992,9 +992,13 @@ class GlobalMap(StrategistArtifact):
                 if can_learn_walkable and old.kind == BLOCKED:
                     self._learn_walkable(old)
                 continue
-            if (x, y) == (0, 1) and old.kind == WALKABLE and kind == WALKABLE:
-                # keep clean ground hashes/pixels at (0, 1) rather than overwriting with the player's cap overhang
-                continue
+            if (x, y) == (0, 1) and kind == WALKABLE:
+                if old.kind == WALKABLE:
+                    # keep clean ground hashes/pixels at (0, 1) rather than overwriting with the player's cap overhang
+                    continue
+                if old.hashes and len(set(old.hashes)) == 1 and None not in old.hashes:
+                    old.kind, old.tags = kind, tags
+                    continue
             if (
                 old.kind == WALKABLE
                 and not is_door(old)
@@ -3577,6 +3581,35 @@ class GlobalMap(StrategistArtifact):
             for pat, cells_for_pat in visited_by_pattern.items():
                 if len(cells_for_pat) >= 2 and _pattern_learnable(pat, cells_for_pat[0].pixels):
                     self._learn_walkable(cells_for_pat[0])
+            recolored_by_pattern: Dict[Tuple[Optional[str], ...], List[MapCell]] = defaultdict(list)
+            for g, c in seg.items():
+                if (
+                    g in seg_blocked
+                    or not c.hashes
+                    or len(c.hashes) != 4
+                    or None in c.hashes
+                    or len(set(c.hashes)) != 1
+                ):
+                    continue
+                pr = getattr(c, "prior", None)
+                if not pr or len(pr) < 3:
+                    continue
+                pr_kind, pr_tags, pr_hashes = pr[0], pr[1], pr[2]
+                if (
+                    pr_hashes
+                    and len(pr_hashes) == 4
+                    and None not in pr_hashes
+                    and pr_hashes != c.hashes
+                    and (
+                        pr_kind == WALKABLE
+                        or pr_hashes in self.walk_patterns
+                        or "ground" in (pr_tags or ())
+                    )
+                ):
+                    recolored_by_pattern[c.hashes].append(c)
+            for pat, cells_for_pat in recolored_by_pattern.items():
+                if len(cells_for_pat) >= 2 and _pattern_learnable(pat, cells_for_pat[0].pixels):
+                    self._learn_walkable(cells_for_pat[0])
         while len(self.blocked_cells) < len(self.segments):
             self.blocked_cells.append(set())
         while len(self.blocked_moves) < len(self.segments):
@@ -3642,6 +3675,24 @@ class GlobalMap(StrategistArtifact):
                     allow_player_overhang=False,
                     allow_player_cap=False,
                 )
+                if (
+                    new_kind in (BLOCKED, UNKNOWN)
+                    and c.hashes
+                    and len(c.hashes) == 4
+                    and c.hashes[0] is not None
+                    and c.hashes[0] == c.hashes[1]
+                    and (
+                        quarter_tags[g].get("top_left") in ("ground", "ground decoration", "special ground tile")
+                        or (c.hashes[0],) * 4 in self.walk_patterns
+                    )
+                    and c.pixels is not None
+                    and getattr(c.pixels, "shape", None) == (16, 16)
+                    and np.array_equal(c.pixels[:4, :8], c.pixels[8:12, :8])
+                    and np.array_equal(c.pixels[:4, 8:], c.pixels[8:12, 8:])
+                ):
+                    new_kind = WALKABLE
+                    top_t = quarter_tags[g].get("top_left", "ground")
+                    new_tags = (top_t,) if top_t in ("ground", "ground decoration", "special ground tile") else ("ground",)
                 learnable = _pattern_learnable(c.hashes, c.pixels)
                 if g in seg_blocked:
                     if (
@@ -3655,6 +3706,44 @@ class GlobalMap(StrategistArtifact):
                         self._clear_blocked_moves_to(si, g)
                     elif new_kind == WALKABLE and not bool(set(new_tags) & DOOR_TAGS):
                         new_kind = BLOCKED
+                if (
+                    new_kind == WALKABLE
+                    and (si >= len(self.visits) or self.visits[si].get(g, 0) == 0)
+                    and c.hashes
+                    and len(c.hashes) == 4
+                    and len(set(c.hashes)) == 1
+                    and c.hashes[0] is not None
+                    and getattr(tile_lookup.get(c.hashes[0]), "tag", None) == "obstacle"
+                ):
+                    gx, gy = g
+                    n_c = seg.get((gx, gy + 1))
+                    s_c = seg.get((gx, gy - 1))
+                    if (
+                        n_c is not None
+                        and n_c.hashes
+                        and len(set(n_c.hashes)) > 1
+                        and "obstacle" in quarter_tags.get((gx, gy + 1), {}).values()
+                        and s_c is not None
+                        and s_c.hashes
+                        and len(set(s_c.hashes)) > 1
+                        and (
+                            bool(set(quarter_tags.get((gx, gy - 1), {}).values()) & {"obstacle", "sign", "entrance"})
+                            or is_door(s_c)
+                        )
+                        and any(
+                            (w_c := seg.get((gx + dx, gy))) is not None
+                            and w_c.hashes
+                            and len(w_c.hashes) == 4
+                            and len(set(w_c.hashes)) > 1
+                            and w_c.hashes[0] == w_c.hashes[2]
+                            and w_c.hashes[1] == w_c.hashes[3]
+                            and "obstacle" in quarter_tags.get((gx + dx, gy), {}).values()
+                            for dx in range(-4, 5)
+                            if dx != 0
+                        )
+                    ):
+                        new_kind = BLOCKED
+                        new_tags = ("obstacle",)
                 if (
                     si < len(self.visits)
                     and self.visits[si].get(g, 0) > 0
@@ -3791,9 +3880,29 @@ class GlobalMap(StrategistArtifact):
         seg_moves = self.segment_blocked_moves(si)
         doorways: List[Dict[str, Any]] = []
         seen_road: set = set()
+        def _is_obstacle_wall(cell: Cell) -> bool:
+            c = seg.get(cell)
+            return (
+                c is not None
+                and c.kind == BLOCKED
+                and "obstacle" in c.tags
+                and set(c.tags) <= {"obstacle", "ground"}
+            )
+
+        def _is_barrier(cell: Cell) -> bool:
+            c = seg.get(cell)
+            return c is not None and c.kind == BLOCKED and not is_door(c)
+
+        def _is_horiz_symmetric_barrier(cell: Cell) -> bool:
+            c = seg.get(cell)
+            if c is None or c.kind != BLOCKED or is_door(c):
+                return False
+            bh = c.hashes
+            return bool(bh and len(bh) == 4 and bh[0] == bh[1] and bh[2] == bh[3])
+
         for x0, y0 in sorted(seg):
             block = [(x0 + dx, y0 + dy) for dx in range(4) for dy in range(4)]
-            if not all(b in seg and seg[b].kind == BLOCKED and seg[b].tags == ("obstacle",) for b in block):
+            if not all(_is_obstacle_wall(b) for b in block):
                 continue
             if any(len(seg[b].hashes) != 4 or None in seg[b].hashes or len(set(seg[b].hashes)) == 1 for b in block):
                 continue
@@ -3805,10 +3914,25 @@ class GlobalMap(StrategistArtifact):
                 continue
             if any(seg[(x0 + 3, y0 + dy)].hashes == seg[(x0 + 1, y0 + dy)].hashes for dy in range(4)):
                 continue
+            if not (
+                _is_barrier((x0 + 1, y0 - 1))
+                and _is_barrier((x0 + 2, y0 - 1))
+                and _is_barrier((x0 + 1, y0 + 4))
+                and _is_barrier((x0 + 2, y0 + 4))
+            ):
+                continue
             for wall_x, road_x, step_dir in ((x0 + 3, x0 + 4, "left"), (x0, x0 - 1, "right")):
                 road_cells = [(road_x, y0), (road_x, y0 + 1)]
                 wall_cells = [(wall_x, y0), (wall_x, y0 + 1)]
-                if not all(rc in seg and seg[rc].kind == WALKABLE and rc not in blocked_targets for rc in road_cells):
+                if not all(
+                    rc in seg
+                    and seg[rc].kind == WALKABLE
+                    and not is_door(seg[rc])
+                    and rc not in blocked_targets
+                    for rc in road_cells
+                ):
+                    continue
+                if not (_is_barrier((road_x, y0 - 1)) and _is_barrier((road_x, y0 + 2))):
                     continue
                 if all(step_dir in seg_moves.get(rc, ()) for rc in road_cells):
                     continue
@@ -3820,7 +3944,7 @@ class GlobalMap(StrategistArtifact):
                 })
         for wx, y0 in sorted(seg):
             col = [(wx, y0 + dy) for dy in range(4)]
-            if not all(b in seg and seg[b].kind == BLOCKED and seg[b].tags == ("obstacle",) for b in col):
+            if not all(_is_obstacle_wall(b) for b in col):
                 continue
             if any(len(seg[b].hashes) != 4 or None in seg[b].hashes or len(set(seg[b].hashes)) == 1 for b in col):
                 continue
@@ -3832,7 +3956,13 @@ class GlobalMap(StrategistArtifact):
                 if tuple(road_cells) in seen_road:
                     continue
                 wall_cells = [(wx, y0), (wx, y0 + 1)]
-                if not all(rc in seg and seg[rc].kind == WALKABLE and rc not in blocked_targets for rc in road_cells):
+                if not all(
+                    rc in seg
+                    and seg[rc].kind == WALKABLE
+                    and not is_door(seg[rc])
+                    and rc not in blocked_targets
+                    for rc in road_cells
+                ):
                     continue
                 if all(step_dir in seg_moves.get(rc, ()) for rc in road_cells):
                     continue
@@ -3863,6 +3993,12 @@ class GlobalMap(StrategistArtifact):
                         used_h0_door = True
                     else:
                         continue
+                if used_h0_door and not (
+                    _is_barrier((road_x, y0 - 1))
+                    and _is_barrier((road_x, y0 + 2))
+                    and (_is_horiz_symmetric_barrier((road_x, y0 - 1)) or _is_horiz_symmetric_barrier((road_x, y0 + 2)))
+                ):
+                    continue
                 inner_block = [(wx + inner_step * k, y0 + dy) for k in range(1, 4) for dy in range(4)]
                 if not any(b in seg for b in inner_block):
                     continue
@@ -3873,8 +4009,14 @@ class GlobalMap(StrategistArtifact):
                     and (
                         (not used_h0_door and is_door(seg[b]))
                         or (
-                            not (seg[b].kind == BLOCKED and seg[b].tags == ("obstacle",))
+                            not _is_obstacle_wall(b)
                             and not (used_h0_door and b[1] == y0 and is_door(seg[b]))
+                            and not (
+                                used_h0_door
+                                and b[1] == y0 + 1
+                                and seg[b].hashes
+                                and len(set(seg[b].hashes)) == 1
+                            )
                         )
                     )
                     for b in inner_block

@@ -295,10 +295,25 @@ def is_east_cliff_barrier_cell(
     )
 
 
+def _is_player_cap_overhang_bottom_pair(
+    cell_imgs: Dict[str, Optional[Any]],
+) -> bool:
+    tl = _quarter_array(cell_imgs.get("top_left"))
+    tr = _quarter_array(cell_imgs.get("top_right"))
+    bl = _quarter_array(cell_imgs.get("bottom_left"))
+    br = _quarter_array(cell_imgs.get("bottom_right"))
+    if tl is None or tr is None or bl is None or br is None:
+        return False
+    return bool(np.array_equal(tl[:4, :], bl[:4, :]) and np.array_equal(tr[:4, :], br[:4, :]))
+
+
 def is_player_overhang_floor_cell(
     cell: Cell,
     quarter_tags: Dict[Cell, Dict[str, str]],
     quarter_descriptions: Optional[Dict[Cell, Dict[str, Optional[str]]]] = None,
+    quarter_images: Optional[Dict[Cell, Dict[str, Optional[Any]]]] = None,
+    hashes: Optional[Tuple[Optional[str], ...]] = None,
+    walk_patterns: Optional[Collection[Tuple[Optional[str], ...]]] = None,
 ) -> bool:
     if cell != (0, 1):
         return False
@@ -313,15 +328,28 @@ def is_player_overhang_floor_cell(
         return False
     top_tags = {cell_q["top_left"], cell_q["top_right"]}
     bottom_tags = {cell_q["bottom_left"], cell_q["bottom_right"]}
-    if not (top_tags <= WALKABLE_TAGS) or (bottom_tags <= WALKABLE_TAGS):
+    top_walkable = top_tags <= WALKABLE_TAGS
+    if not top_walkable and hashes is not None and len(hashes) >= 2 and walk_patterns:
+        htl, htr = hashes[0], hashes[1]
+        if htl is not None and htr is not None and (htl, htr, htl, htr) in walk_patterns:
+            top_walkable = True
+    if not top_walkable or (bottom_tags <= WALKABLE_TAGS and (top_tags <= WALKABLE_TAGS)):
         return False
-    if not (bottom_tags <= WALKABLE_TAGS | OVERHANG_TOP_TAGS):
+    cell_imgs = (quarter_images or {}).get(cell, {})
+    cap_bottom = _is_player_cap_overhang_bottom_pair(cell_imgs)
+    if not (bottom_tags <= WALKABLE_TAGS | OVERHANG_TOP_TAGS) and not (
+        cap_bottom and (bottom_tags <= WALKABLE_TAGS | OVERHANG_TOP_TAGS | {"unknown"})
+    ):
         return False
     cell_d = (quarter_descriptions or {}).get(cell, {})
     for q in ("bottom_left", "bottom_right"):
         if is_ridge_quarter(cell_q.get(q), cell_d.get(q)):
             return False
-    if cell_q["bottom_left"] in ("obstacle", "interactable object") and cell_q["bottom_right"] in ("obstacle", "interactable object"):
+    if (
+        not cap_bottom
+        and cell_q["bottom_left"] in ("obstacle", "interactable object")
+        and cell_q["bottom_right"] in ("obstacle", "interactable object")
+    ):
         return False
     return True
 
@@ -670,7 +698,7 @@ def is_overhang_floor_cell(
 ) -> bool:
     return (
         is_top_overhang_floor_cell(cell, quarter_tags, quarter_descriptions, quarter_images)
-        or is_player_overhang_floor_cell(cell, quarter_tags, quarter_descriptions)
+        or is_player_overhang_floor_cell(cell, quarter_tags, quarter_descriptions, quarter_images=quarter_images)
         or is_npc_head_overhang_floor_cell(cell, quarter_tags, quarter_images=quarter_images, global_map=global_map)
         or is_walkable_seating_cell(cell, quarter_tags, quarter_descriptions)
     )
@@ -746,9 +774,17 @@ def classify_cell_from_quarters(
         tags = tuple(sorted({t for t in cell_q.values() if t in WALKABLE_TAGS})) or ("ground",)
         return WALKABLE, tags
     if (
-        allow_player_overhang and is_player_overhang_floor_cell(cell, quarter_tags, quarter_descriptions)
+        allow_player_overhang
+        and is_player_overhang_floor_cell(
+            cell,
+            quarter_tags,
+            quarter_descriptions,
+            quarter_images=quarter_images,
+            hashes=hashes,
+            walk_patterns=walk_patterns,
+        )
     ) or is_npc_head_overhang_floor_cell(cell, quarter_tags, quarter_images=quarter_images, global_map=global_map):
-        tags = tuple(sorted({cell_q[q] for q in ("top_left", "top_right") if q in cell_q})) or ("ground",)
+        tags = tuple(sorted({cell_q[q] for q in ("top_left", "top_right") if q in cell_q and cell_q[q] in WALKABLE_TAGS})) or ("ground",)
         return WALKABLE, tags
     in_patterned = (
         cell in patterned_floor_cells
@@ -823,6 +859,43 @@ def cell_kinds(
     patterned_floor_cells = infer_spatial_patterned_floor_cells(
         quarter_tags, quarter_descriptions, quarter_images, hashes
     )
+    empirical_blocked = set(blocked_cells or ())
+    for cell, cell_q in list(quarter_tags.items()):
+        if cell == (0, 0):
+            continue
+        ch = hashes.get(cell, {})
+        h_tuple = tuple(ch.get(q) for q in QUARTERS)
+        if len(h_tuple) != 4 or None in h_tuple or len(set(h_tuple)) != 1:
+            continue
+        cx, cy = cell
+        nh = hashes.get((cx, cy + 1), {})
+        sh = hashes.get((cx, cy - 1), {})
+        n_tuple = tuple(nh.get(q) for q in QUARTERS)
+        s_tuple = tuple(sh.get(q) for q in QUARTERS)
+        if (
+            len(n_tuple) == 4
+            and None not in n_tuple
+            and len(set(n_tuple)) > 1
+            and "obstacle" in quarter_tags.get((cx, cy + 1), {}).values()
+            and len(s_tuple) == 4
+            and None not in s_tuple
+            and len(set(s_tuple)) > 1
+            and bool(set(quarter_tags.get((cx, cy - 1), {}).values()) & {"obstacle", "sign", "entrance"})
+            and any(
+                len((w_tuple := tuple(hashes.get((cx + dx, cy), {}).get(q) for q in QUARTERS))) == 4
+                and None not in w_tuple
+                and len(set(w_tuple)) > 1
+                and w_tuple[0] == w_tuple[2]
+                and w_tuple[1] == w_tuple[3]
+                and "obstacle" in quarter_tags.get((cx + dx, cy), {}).values()
+                for dx in range(-4, 5)
+                if dx != 0
+            )
+        ):
+            quarter_tags[cell] = {q: "obstacle" for q in QUARTERS}
+            tags[cell] = {"obstacle"}
+            patterned_floor_cells.discard(cell)
+            empirical_blocked.add(cell)
     confirmed_occupied: set = set()
     for cell, label in (people or {}).items():
         if cell == (0, 0):
@@ -835,7 +908,6 @@ def cell_kinds(
             if len(cell_q) == 4 and set(cell_q.values()) <= WALKABLE_TAGS:
                 continue
         confirmed_occupied.add(cell)
-    empirical_blocked = set(blocked_cells or ())
     kinds = {}
     for cell, cell_tags in tags.items():
         pattern = tuple(hashes[cell].get(q) for q in QUARTERS)

@@ -150,6 +150,18 @@ def is_speckled_ground_quarter(
         and col_span <= 24.0
     ):
         return True
+    if (
+        len(vals) == 2
+        and SPECKLED_GROUND_OBSTACLE_DESC_PATTERN.search(description)
+        and min_s >= 88
+        and (max_s - min_s) <= 32
+        and 0.45 <= dom <= 0.65
+        and row_span <= 24.0
+        and col_span <= 16.0
+        and sum(1 for r in range(8) if int(arr[r, :].min()) == int(arr[r, :].max())) >= 3
+        and sum(1 for c in range(8) if int(arr[:, c].min()) == int(arr[:, c].max())) == 0
+    ):
+        return True
     if not SPECKLED_GROUND_OBSTACLE_DESC_PATTERN.search(description):
         return False
     if len(vals) < 3:
@@ -311,7 +323,9 @@ def verbalize_tiles(
         if is_top_overhang_floor_cell(cell, quarter_tags, quarter_descriptions, quarter_images)
     }
     player_overhang_cells = {
-        cell for cell in quarter_tags if is_player_overhang_floor_cell(cell, quarter_tags, quarter_descriptions)
+        cell
+        for cell in quarter_tags
+        if is_player_overhang_floor_cell(cell, quarter_tags, quarter_descriptions, quarter_images=quarter_images)
     }
     npc_head_overhang_cells = {
         cell
@@ -521,7 +535,9 @@ def verbalize_cell(identified: Dict[TileKey, Tile], cell: Tuple[int, int]) -> st
     ):
         return "obstacle (vertical cliff wall; blocks moving left or right) in the right half"
     is_top_overhang = is_top_overhang_floor_cell(cell, quarter_tags, quarter_descriptions, quarter_images)
-    is_player_overhang = is_player_overhang_floor_cell(cell, quarter_tags, quarter_descriptions)
+    is_player_overhang = is_player_overhang_floor_cell(
+        cell, quarter_tags, quarter_descriptions, quarter_images=quarter_images
+    )
     is_npc_head_overhang = is_npc_head_overhang_floor_cell(cell, quarter_tags, quarter_images=quarter_images)
     patterned_cells = infer_spatial_patterned_floor_cells(
         quarter_tags, quarter_descriptions, quarter_images
