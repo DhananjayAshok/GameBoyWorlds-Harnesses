@@ -364,11 +364,11 @@ class PartyInventoryState(StrategistArtifact):
         norm = cls.normalize_item_name(item_name)
         if not norm:
             return None
-        m_tm = re.match(r"^(?:TM\s*(\d{1,2})|(\d{2})\s+[A-Z])\b", norm)
+        m_tm = re.match(r"^(?:TM\s*(\d{1,2})\b|(\d{2})\s+[A-Z])", norm)
         if m_tm:
             num = int(m_tm.group(1) or m_tm.group(2))
             return f"TM{num:02d}"
-        m_hm = re.match(r"^(?:HM\s*0?(\d)|H(\d)\s+[A-Z])\b", norm)
+        m_hm = re.match(r"^(?:HM\s*0?(\d)\b|H(\d)\s+[A-Z])", norm)
         if m_hm:
             num = int(m_hm.group(1) or m_hm.group(2))
             return f"HM{num:02d}"
