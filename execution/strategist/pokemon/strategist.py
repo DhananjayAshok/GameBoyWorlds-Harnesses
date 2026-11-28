@@ -1008,6 +1008,12 @@ class PokemonStrategist:
                                     lvl = self.party.extract_player_level_from_text(
                                         c.prompt[idx:end if end != -1 else len(c.prompt)]
                                     )
+                    for m_tm_d in re.finditer(
+                        r"\b(TM\s*\d{1,2}|HM\s*0?\d)[.!]?\s+(?:It's|It\s+is|contains|contained)\s+([A-Z][A-Z0-9 -]{2,14})[!.]?",
+                        digest,
+                        re.IGNORECASE,
+                    ):
+                        self.party.record_tm_move_name(m_tm_d.group(1), m_tm_d.group(2))
                     if lvl is not None:
                         self.party.record_active_level(lvl, episode_number=ep.n)
                     if self.party.is_real_battle_loss(ep):
@@ -1401,10 +1407,44 @@ class PokemonStrategist:
         )
         return has_gym_defeat
 
+    def _sync_party_tms_from_knowledge(self) -> None:
+        for path, node in tree_entries(self.knowledge):
+            desc = node.description or ""
+            if not desc:
+                continue
+            for m_tm in re.finditer(
+                r"\b(TM\s*(\d{1,2})|HM\s*0?(\d))\s*\(\s*([A-Za-z][A-Za-z0-9 -]{2,14})\s*\)",
+                desc,
+            ):
+                raw_code = m_tm.group(1)
+                tm_num = m_tm.group(2)
+                move_str = m_tm.group(4).strip().upper()
+                self.party.record_tm_move_name(raw_code, move_str)
+                if (
+                    tm_num
+                    and len(path) >= 2
+                    and path[1] == "Items"
+                    and not getattr(self.party, "tm_pocket_checked", False)
+                ):
+                    code = f"TM{int(tm_num):02d}"
+                    if (
+                        move_str not in (self.party.learned_moves or ())
+                        and not self.party.is_tm_tried_or_incompatible(code)
+                    ):
+                        self.party.acquire_item(f"{int(tm_num):02d} {move_str}")
+            if len(path) >= 2 and path[1] == "Pokemon":
+                for m_fg in re.finditer(
+                    r"\bin\s+place\s+of\s+([A-Za-z][A-Za-z0-9 -]{2,14}?)(?:\s+(?:at\s+level|to\s+cut|in\s+the)\b|[.,;)]|$)",
+                    desc,
+                    re.IGNORECASE,
+                ):
+                    self.party.record_forgotten_move(m_fg.group(1))
+
     def _unused_bag_tms_for_post_defeat_prep(self) -> List[str]:
         if not self._needs_post_gym_defeat_preparation():
             return []
-        return self.party.unused_bag_tms()
+        self._sync_party_tms_from_knowledge()
+        return self.party.unused_bag_tms(combat_only=True)
 
     def _is_defeat_subgoal_already_completed_in_knowledge(self, subgoal_desc: str) -> bool:
         desc_low = (subgoal_desc or "").lower()
@@ -1725,8 +1765,8 @@ class PokemonStrategist:
                 f"and has not yet gained a level or learned a stronger move since that defeat, while your bag "
                 f"contains unused TMs ({tm_list_str}). Open the Start menu (`Menu(...)`), select ITEM/PACK, and "
                 f"use {unused_tms[0]} (or {', '.join(unused_tms[1:]) if len(unused_tms) > 1 else 'an available TM'}) "
-                f"to teach a stronger move to your active Pokémon (replacing a non-damaging stat move like Growl or "
-                f"Leer if all 4 move slots are full), then close the menu."
+                f"to teach a stronger move to your active Pokémon (replacing a non-damaging stat move "
+                f"if all 4 move slots are full), then close the menu."
             )
             if subtree.root.source in ("excursion", "defeat") and "teach a compatible TM" in (
                 subtree.root.description or ""
@@ -2015,8 +2055,8 @@ class PokemonStrategist:
                     f"({tm_list_str}). Do NOT walk straight back into the Gym yet (even if an older Immediate plan "
                     f"above says to enter the Gym): first task the player to open the Start menu, select ITEM/PACK, "
                     f"and use {unused_tms[0]} (or {', '.join(unused_tms[1:]) if len(unused_tms) > 1 else 'an unused TM'}) "
-                    f"to teach a stronger move to your active Pokémon (replacing a non-damaging stat move like Growl "
-                    f"or Leer if all 4 move slots are full), then close the menu."
+                    f"to teach a stronger move to your active Pokémon (replacing a non-damaging stat move "
+                    f"if all 4 move slots are full), then close the menu."
                 )
                 notepad_text = f"{notepad_text}\n{tm_note}".strip() if notepad_text else tm_note
             else:
@@ -2429,7 +2469,8 @@ class PokemonStrategist:
             or "gym" in (frontier_text(self.goals) or "").lower()
             or "leader" in (frontier_text(self.goals) or "").lower()
         )
-        unused_tms = self.party.unused_bag_tms()
+        self._sync_party_tms_from_knowledge()
+        unused_tms = self.party.unused_bag_tms(combat_only=True)
         if is_gym_defeat and unused_tms:
             has_tm_prep = any(
                 any(kw in p.lower() for kw in ("tm", "teach"))

@@ -1823,10 +1823,58 @@ def is_tm_hm_item_name(name: Optional[str]) -> bool:
     return bool(re.match(r"^(?:(?:TM|HM)\s*\d|\d{2}\s+[A-Z]|H\d\s+[A-Z])", up))
 
 
+PACK_ITEMS_POCKET_BANNER_SIGNATURE = (
+    (143, 221, 216, 221, 221, 140, 255, 255),
+    (255, 255, 204, 133, 189, 197, 255, 255),
+    (255, 255, 56, 83, 92, 81, 255, 255),
+)
+PACK_BALLS_POCKET_BANNER_SIGNATURE = (
+    (227, 237, 227, 237, 237, 225, 255, 255),
+    (250, 250, 26, 218, 26, 10, 255, 255),
+    (255, 255, 199, 159, 231, 143, 255, 255),
+)
+PACK_KEY_ITEMS_POCKET_BANNER_SIGNATURE = (
+    (255, 255, 53, 21, 245, 25, 253, 243),
+    (31, 183, 163, 182, 182, 19, 255, 255),
+    (255, 255, 48, 21, 245, 21, 255, 255),
+)
+PACK_TM_HM_POCKET_BANNER_SIGNATURE = (
+    (46, 238, 228, 234, 238, 238, 255, 255),
+    (246, 246, 238, 238, 222, 222, 255, 255),
+    (235, 235, 233, 10, 235, 235, 255, 255),
+)
+
+
+def read_pack_pocket_kind(frame: np.ndarray) -> Optional[str]:
+    """Return 'items', 'balls', 'key_items', or 'tm_hm' for an open Generation 2 Pack screen, or None."""
+    if not is_pack_screen(frame):
+        return None
+    img = _grey_frame(frame)
+    banner_sig = tuple(
+        _tile_row_signature(img[8 * TILE_SIZE:9 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+        for tx in (1, 2, 3)
+    )
+    if banner_sig == PACK_TM_HM_POCKET_BANNER_SIGNATURE:
+        return "tm_hm"
+    if banner_sig == PACK_ITEMS_POCKET_BANNER_SIGNATURE:
+        return "items"
+    if banner_sig == PACK_BALLS_POCKET_BANNER_SIGNATURE:
+        return "balls"
+    if banner_sig == PACK_KEY_ITEMS_POCKET_BANNER_SIGNATURE:
+        return "key_items"
+    for ty in (2, 4, 6, 8, 10):
+        code = read_tile_text(img, ty, 5, 7)
+        if code and re.match(r"^(?:\d{2}|H\d)$", code):
+            return "tm_hm"
+    return None
+
+
 def is_tm_hm_pack_pocket(frame: np.ndarray) -> bool:
-    """Return True if the Generation 2 Pack screen is displaying the TM/HM pocket (with 2-character TM/HM codes at columns 5..6)."""
+    """Return True if the Generation 2 Pack screen is displaying the TM/HM pocket (via sidebar banner or 2-character TM/HM codes)."""
     if not is_pack_screen(frame):
         return False
+    if read_pack_pocket_kind(frame) == "tm_hm":
+        return True
     img = _grey_frame(frame)
     for ty in (2, 4, 6, 8, 10):
         code = read_tile_text(img, ty, 5, 7)
@@ -1836,29 +1884,39 @@ def is_tm_hm_pack_pocket(frame: np.ndarray) -> bool:
 
 
 def read_tm_hm_pocket_rows(frame: np.ndarray) -> Optional[List[str]]:
-    """Return formatted visible rows (e.g. ['31 MUD-SLAP (x1)', 'H1 CUT', 'CANCEL']) when the Gen 2 TM/HM pocket list is open, or None."""
+    """Return formatted visible rows (e.g. ['31 MUD-SLAP (x1)', 'H1 CUT', 'CANCEL']) when the Gen 2 TM/HM pocket list is open and settled, or None."""
     if not is_tm_hm_pack_pocket(frame) or not is_pack_item_list_screen(frame):
         return None
     img = _grey_frame(frame)
     rows: List[str] = []
-    for ty in (2, 4, 6, 8, 10):
+    saw_empty = False
+    saw_cancel = False
+    for idx, ty in enumerate((2, 4, 6, 8, 10)):
         code = read_tile_text(img, ty, 5, 7)
         name = read_tile_text(img, ty, 8, 20)
         if not name:
+            if idx == 0:
+                return None
+            saw_empty = True
             continue
+        if saw_empty:
+            return None
         if name == "CANCEL" or name.startswith("CANCEL "):
             rows.append("CANCEL")
+            saw_cancel = True
             break
         qty = read_tile_quantity(img, ty + 1, 17, 20)
         label = f"{code} {name}".strip() if code else name
         if qty is not None:
             label = f"{label} (x{qty})"
         rows.append(label)
-    return rows if rows else None
+    if not rows or (not saw_cancel and len(rows) < 5):
+        return None
+    return rows
 
 
 def read_bag_item_list(frame: np.ndarray) -> Optional[Tuple[List[str], bool]]:
-    """Return (visible_item_names, has_more_below) when a Generation 1 or Generation 2 bag item list is open, or None."""
+    """Return (visible_item_names, has_more_below) when a Generation 1 or Generation 2 bag item list is open and settled, or None."""
     if frame is None:
         return None
     img = _grey_frame(frame)
@@ -1876,18 +1934,32 @@ def read_bag_item_list(frame: np.ndarray) -> Optional[Tuple[List[str], bool]]:
         arrow_sig = _tile_row_signature(img[11 * TILE_SIZE:12 * TILE_SIZE, 18 * TILE_SIZE:19 * TILE_SIZE])
         has_more = (not saw_cancel) and (bool(items) or arrow_sig in GEN1_SCROLL_ARROW_SIGNATURES)
         return (items, has_more)
-    if is_pack_item_list_screen(img) and not is_tm_hm_pack_pocket(img):
+    if is_pack_item_list_screen(img):
+        tm_pocket = is_tm_hm_pack_pocket(img)
         items = []
+        saw_empty = False
         saw_cancel = False
-        for ty in (2, 4, 6, 8, 10):
+        for idx, ty in enumerate((2, 4, 6, 8, 10)):
             name = read_tile_text(img, ty, 8, 20)
             if not name:
+                if idx == 0:
+                    return None
+                saw_empty = True
                 continue
+            if saw_empty:
+                return None
             if name == "CANCEL" or name.startswith("CANCEL "):
                 saw_cancel = True
+                break
+            if tm_pocket:
+                code = read_tile_text(img, ty, 5, 7)
+                label = f"{code} {name}".strip() if code else name
+                items.append(label)
             else:
                 items.append(name)
-        has_more = (not saw_cancel) and bool(items)
+        if not saw_cancel and len(items) < 5:
+            return None
+        has_more = (not saw_cancel) and len(items) == 5
         return (items, has_more)
     return None
 
@@ -2056,14 +2128,60 @@ def read_bag_item_quantities(frame: np.ndarray) -> Optional[List[Tuple[str, Opti
             out.append((name, qty))
         return out
     if is_pack_item_list_screen(img):
+        if read_bag_item_list(img) is None:
+            return None
+        tm_pocket = is_tm_hm_pack_pocket(img)
         out = []
         for ty in (2, 4, 6, 8, 10):
             name = read_tile_text(img, ty, 8, 20)
             if not name or name == "CANCEL" or name.startswith("CANCEL "):
                 continue
             qty = read_tile_quantity(img, ty + 1, 17, 20)
-            out.append((name, qty))
+            if tm_pocket:
+                code = read_tile_text(img, ty, 5, 7)
+                label = f"{code} {name}".strip() if code else name
+                out.append((label, qty))
+            else:
+                out.append((name, qty))
         return out
+    return None
+
+
+def _match_pack_row_from_description(rows: List[str], line1: str, line2: str) -> Optional[str]:
+    """Match a highlighted Generation 2 Pack row from the bottom description box text when unambiguous."""
+    non_cancel = [r for r in rows if r != "CANCEL"]
+    if not non_cancel:
+        return None
+    desc_up = f"{line1} {line2}".upper()
+    if not desc_up.strip():
+        return None
+    desc_words = re.findall(r"[A-Z0-9]+", desc_up)
+    scored: List[Tuple[int, str]] = []
+    for r in non_cancel:
+        clean_r = re.sub(r"^(?:\d{2}|H\d)\s+", "", r.strip().upper())
+        r_words = [w for w in re.findall(r"[A-Z0-9]+", clean_r) if len(w) >= 3]
+        score = 0
+        for rw in r_words:
+            for dw in desc_words:
+                if dw == rw or (len(rw) >= 3 and dw.startswith(rw)) or (len(dw) >= 4 and rw.startswith(dw[:4])):
+                    score += 2
+        if ("PARALYZ" in clean_r or "PARLYZ" in clean_r) and "PARALY" in desc_up:
+            score += 3
+        if "ANTIDOTE" in clean_r and "POISON" in desc_up:
+            score += 3
+        if "REVIVE" in clean_r and ("FAINT" in desc_up or "RESTORES A FA" in desc_up):
+            score += 3
+        if "ETHER" in clean_r and "PP" in desc_words:
+            score += 3
+        if "BALL" in clean_r and ("CATCH" in desc_up or "ING POKEMON" in desc_up):
+            score += 3
+        if score > 0:
+            scored.append((score, r))
+    if not scored:
+        return None
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if len(scored) == 1 or scored[0][0] > scored[1][0]:
+        return scored[0][1]
     return None
 
 
@@ -2084,12 +2202,21 @@ def read_bag_cursor_row_index(frame: np.ndarray, tracked_index: Optional[int] = 
             return tracked_index
         return None
     if is_pack_item_list_screen(img):
+        if read_bag_item_list(img) is None:
+            return None
+        tm_pocket = is_tm_hm_pack_pocket(img)
         rows = []
         for idx, ty in enumerate((2, 4, 6, 8, 10)):
             name = read_tile_text(img, ty, 8, 20)
             if not name:
                 continue
-            row_name = "CANCEL" if (name == "CANCEL" or name.startswith("CANCEL ")) else name
+            if name == "CANCEL" or name.startswith("CANCEL "):
+                row_name = "CANCEL"
+            elif tm_pocket:
+                code = read_tile_text(img, ty, 5, 7)
+                row_name = f"{code} {name}".strip() if code else name
+            else:
+                row_name = name
             rows.append(row_name)
             if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 7 * TILE_SIZE:8 * TILE_SIZE]):
                 return idx
@@ -2117,12 +2244,21 @@ def read_bag_cursor_row(frame: np.ndarray, tracked_index: Optional[int] = None) 
             return rows[tracked_index]
         return None
     if is_pack_item_list_screen(img):
+        if read_bag_item_list(img) is None:
+            return None
+        tm_pocket = is_tm_hm_pack_pocket(img)
         rows: List[str] = []
         for ty in (2, 4, 6, 8, 10):
             name = read_tile_text(img, ty, 8, 20)
             if not name:
                 continue
-            row_name = "CANCEL" if (name == "CANCEL" or name.startswith("CANCEL ")) else name
+            if name == "CANCEL" or name.startswith("CANCEL "):
+                row_name = "CANCEL"
+            elif tm_pocket:
+                code = read_tile_text(img, ty, 5, 7)
+                row_name = f"{code} {name}".strip() if code else name
+            else:
+                row_name = name
             rows.append(row_name)
             if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 7 * TILE_SIZE:8 * TILE_SIZE]):
                 return row_name
@@ -2143,13 +2279,17 @@ def read_bag_cursor_row(frame: np.ndarray, tracked_index: Optional[int] = None) 
             matches = [r for r in non_cancel if any(c == r or r.startswith(c) or c.startswith(r) for c in candidates)]
             if len(matches) == 1:
                 return matches[0]
+        line1, line2 = read_dialogue_box_lines(img, tx_start=1, tx_end=15)
+        desc_match = _match_pack_row_from_description(non_cancel, line1, line2)
+        if desc_match is not None:
+            return desc_match
         if tracked_index is not None and 0 <= tracked_index < len(rows) and rows[tracked_index] != "CANCEL":
             return rows[tracked_index]
-        if line16_hp != "HP":
+        if line16_hp != "HP" and not tm_pocket:
             status_matches = [r for r in non_cancel if not is_healing_item_name(r) or is_status_heal_item_name(r)]
             if len(status_matches) == 1:
                 return status_matches[0]
-        return non_cancel[0] if non_cancel else None
+        return None
     return None
 
 

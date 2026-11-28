@@ -1744,7 +1744,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
         elif (
             self._is_pure_move_teaching_subgoal(subgoal)
             and after_state == AgentState.FREE_ROAM
-            and self._subgoal_target_move_is_learned(subgoal)
+            and (
+                self._subgoal_target_move_is_learned(subgoal)
+                or bool(re.search(r"\[Move taught in menu:\s*[A-Z0-9♀♂.'-]+\s+learned\s+[A-Z]", combined_report_text, re.IGNORECASE))
+            )
             and not complete
         ):
             complete = True
@@ -1857,6 +1860,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
         for move in self._learned_moves:
             if re.search(r"\b" + re.escape(move) + r"\b", text, re.IGNORECASE):
                 return True
+        tm_map = getattr(self.party_state, "tm_move_names", None) or {}
+        if tm_map:
+            for m_code in re.finditer(r"\b(TM\s*\d{1,2}|HM\s*0?\d)\b", text, re.IGNORECASE):
+                code = self.party_state.extract_tm_hm_code(m_code.group(1))
+                mapped_move = tm_map.get(code or "")
+                if mapped_move and mapped_move in self._learned_moves:
+                    return True
         return False
 
     @staticmethod

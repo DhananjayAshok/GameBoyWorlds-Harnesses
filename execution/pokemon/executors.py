@@ -51,6 +51,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  read_party_menu_level,
                                                  read_party_menu_members, read_party_menu_status,
                                                  read_move_learning_dialogue_status,
+                                                 read_pack_pocket_kind,
                                                  read_party_move_forget_list, read_quantity_selector_value,
                                                  read_tm_hm_pocket_rows)
 from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE, approach_cells,
@@ -3142,6 +3143,7 @@ Press: <one of up, down, left, right, confirm, back>
             )
         ):
             self._saw_bag_top = True
+        pocket_kind = read_pack_pocket_kind(frame)
         if self._party_state is not None:
             self._seen_bag_items = self._party_state.observe_bag_window(
                 items,
@@ -3150,6 +3152,7 @@ Press: <one of up, down, left, right, confirm, back>
                 at_top=self._saw_bag_top,
                 at_bottom=self._saw_bag_bottom,
                 max_items_with_cancel=max_items_with_cancel,
+                pocket_kind=pocket_kind,
             )
             self._bag_item_quantities = dict(self._party_state.quantities)
         else:
@@ -4703,6 +4706,7 @@ Press: <one of up, down, left, right, confirm, back>
         self._last_incompatible_tm: Optional[str] = None
         self._overworld_menu_session: bool = bool(is_start_menu)
         self._tm_hm_scrolled_in_opening: bool = False
+        self._last_pack_pocket_kind: Optional[str] = None
         super().__init__(env, task, max_steps, is_start_menu=is_start_menu, **kwargs)
 
     def _effective_menu_state(self, frame: np.ndarray) -> AgentState:
@@ -4740,6 +4744,10 @@ Press: <one of up, down, left, right, confirm, back>
     def _scan_bag_frame(self, frame: Optional[np.ndarray]) -> Optional[Tuple[List[str], bool]]:
         if frame is None:
             return None
+        pocket_kind = read_pack_pocket_kind(frame)
+        if pocket_kind != self._last_pack_pocket_kind:
+            self._bag_cursor_idx = None
+            self._last_pack_pocket_kind = pocket_kind
         info = read_bag_item_list(frame)
         if info is None:
             return None
@@ -4764,29 +4772,32 @@ Press: <one of up, down, left, right, confirm, back>
         elif cursor_idx is not None:
             self._bag_cursor_idx = cursor_idx
         max_items_with_cancel = 3 if is_gen1_item_list_screen(frame) else 4
-        if not has_more:
-            self._saw_bag_bottom = True
-            if len(items) < max_items_with_cancel:
+        track_main_bag_bounds = pocket_kind in (None, "items")
+        if track_main_bag_bounds:
+            if not has_more:
+                self._saw_bag_bottom = True
+                if len(items) < max_items_with_cancel:
+                    self._saw_bag_top = True
+            if (
+                not self._bag_scrolled_in_opening
+                and cursor_idx == 0
+                and bool(items)
+                and (
+                    not self._seen_bag_items
+                    or items[0] not in self._seen_bag_items
+                    or self._seen_bag_items.index(items[0]) == 0
+                )
+            ):
                 self._saw_bag_top = True
-        if (
-            not self._bag_scrolled_in_opening
-            and cursor_idx == 0
-            and bool(items)
-            and (
-                not self._seen_bag_items
-                or items[0] not in self._seen_bag_items
-                or self._seen_bag_items.index(items[0]) == 0
-            )
-        ):
-            self._saw_bag_top = True
         if self._party_state is not None:
             self._seen_bag_items = self._party_state.observe_bag_window(
                 items,
                 quantities=quantities,
                 has_more=has_more,
-                at_top=self._saw_bag_top,
-                at_bottom=self._saw_bag_bottom,
+                at_top=self._saw_bag_top if track_main_bag_bounds else False,
+                at_bottom=self._saw_bag_bottom if track_main_bag_bounds else False,
                 max_items_with_cancel=max_items_with_cancel,
+                pocket_kind=pocket_kind,
             )
             self._bag_item_quantities = dict(self._party_state.quantities)
         else:
@@ -4794,7 +4805,8 @@ Press: <one of up, down, left, right, confirm, back>
             for name in items:
                 if name in quantities and quantities[name] is not None:
                     self._bag_item_quantities[name] = quantities[name]
-        self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
+        if track_main_bag_bounds:
+            self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
         return info
 
     def _task_wants_status_heal(self) -> bool:
@@ -5281,7 +5293,8 @@ Press: <one of up, down, left, right, confirm, back>
                 self._party_state.record_forgotten_move(forgotten_move, pokemon_name)
             if tm_label:
                 clean_tm = re.sub(r"\s*\(X\d+\)\s*$", "", tm_label.strip().upper())
-                if clean_tm.startswith("TM"):
+                tm_code = PartyInventoryState.extract_tm_hm_code(clean_tm)
+                if clean_tm.startswith("TM") or (tm_code and tm_code.startswith("TM")):
                     self._consume_confirmed_bag_item(clean_tm)
                 if (
                     self._party_state is not None
@@ -5291,49 +5304,72 @@ Press: <one of up, down, left, right, confirm, back>
                         or self._last_move_teaching_outcome[0] not in ("learned", "knows")
                     )
                 ):
-                    self._party_state.record_learned_move(clean_tm, pokemon_name)
-                    self._last_move_teaching_outcome = ("learned", pokemon_name, clean_tm)
+                    taught_name = PartyInventoryState.extract_tm_hm_move_name(clean_tm) or clean_tm
+                    self._party_state.record_learned_move(taught_name, pokemon_name)
+                    self._last_move_teaching_outcome = ("learned", pokemon_name, taught_name)
         return forgotten_move
+
+    def _is_tm_row_excluded(self, clean_row: str) -> bool:
+        if clean_row in self._confirmed_bag_items:
+            return True
+        code = PartyInventoryState.extract_tm_hm_code(clean_row)
+        if code and code in self._confirmed_bag_items:
+            return True
+        if self._party_state is not None and self._party_state.is_tm_tried_or_incompatible(clean_row):
+            return True
+        return False
 
     def _match_tm_hm_target_row(self, rows: Optional[List[str]]) -> Optional[Tuple[int, str]]:
         if not rows or not self._task:
             return None
-        up_task = self._task.upper()
-        target_codes = set()
-        for m in re.finditer(r"\bHM\s*0?(\d)\b", up_task):
-            target_codes.add(f"H{m.group(1)}")
-            target_codes.add(f"HM0{m.group(1)}")
-            target_codes.add(f"HM{m.group(1)}")
-        for m in re.finditer(r"\bH(\d)\b", up_task):
-            target_codes.add(f"H{m.group(1)}")
-            target_codes.add(f"HM0{m.group(1)}")
-        for m in re.finditer(r"\bTM\s*(\d{2})\b", up_task):
-            target_codes.add(m.group(1))
-            target_codes.add(f"TM{m.group(1)}")
-        tried_tms = (
-            set(self._party_state.tried_or_incompatible_tms)
-            if self._party_state is not None
-            else set()
+        up_task = re.sub(
+            r"\b(?:DO\s+NOT|DON'T|NOT|INSTEAD\s+OF|RATHER\s+THAN)\s+(?:SELECT|USE|CHOOSE|TEACH|PICK)?\s*(?:TM\s*\d{1,2}|HM\s*0?\d|H\d)\b",
+            "",
+            self._task.upper(),
         )
+        ordered_target_codes: List[str] = []
+        for m in re.finditer(r"\b(HM\s*0?(\d)|H(\d)|TM\s*(\d{1,2}))\b", up_task):
+            if m.group(2) or m.group(3):
+                d = m.group(2) or m.group(3)
+                for c in (f"HM0{d}", f"H{d}", f"HM{d}"):
+                    if c not in ordered_target_codes:
+                        ordered_target_codes.append(c)
+            elif m.group(4):
+                num = int(m.group(4))
+                for c in (f"TM{num:02d}", f"{num:02d}"):
+                    if c not in ordered_target_codes:
+                        ordered_target_codes.append(c)
+        learned_moves = set(self._party_state.learned_moves) if self._party_state is not None else set()
+        parsed_rows: List[Tuple[int, str, str, str, Optional[str]]] = []
         for idx, row in enumerate(rows):
             if row == "CANCEL":
                 continue
             clean = re.sub(r"\s*\(X\d+\)\s*$", "", row.strip().upper())
-            if clean in tried_tms or clean in self._confirmed_bag_items:
+            if self._is_tm_row_excluded(clean):
                 continue
             parts = clean.split(None, 1)
             code = parts[0] if parts else ""
             move_name = parts[1] if len(parts) > 1 else clean
-            if code in target_codes or clean in target_codes:
-                return (idx, clean)
+            canon_code = PartyInventoryState.extract_tm_hm_code(clean)
+            parsed_rows.append((idx, clean, code, move_name, canon_code))
+        for t_code in ordered_target_codes:
+            for idx, clean, code, move_name, canon_code in parsed_rows:
+                if t_code in (code, clean, canon_code):
+                    return (idx, clean)
+        for idx, clean, code, move_name, canon_code in parsed_rows:
             if len(move_name) >= 3 and re.search(r"\b" + re.escape(move_name) + r"\b", up_task):
                 return (idx, clean)
-        for idx, row in enumerate(rows):
-            if row == "CANCEL":
-                continue
-            clean = re.sub(r"\s*\(X\d+\)\s*$", "", row.strip().upper())
-            if clean in tried_tms or clean in self._confirmed_bag_items:
-                continue
+        for idx, clean, code, move_name, canon_code in parsed_rows:
+            if (
+                is_tm_hm_item_name(clean)
+                and move_name not in learned_moves
+                and move_name not in self.NON_DAMAGING_REPLACEABLE_MOVES
+            ):
+                return (idx, clean)
+        for idx, clean, code, move_name, canon_code in parsed_rows:
+            if is_tm_hm_item_name(clean) and move_name not in learned_moves:
+                return (idx, clean)
+        for idx, clean, code, move_name, canon_code in parsed_rows:
             if is_tm_hm_item_name(clean):
                 return (idx, clean)
         return None
@@ -5520,6 +5556,17 @@ Press: <one of up, down, left, right, confirm, back>
             and is_pack_item_list_screen(frame)
             and not self._tm_hm_scrolled_in_opening
         ):
+            for _ in range(3):
+                if self._last_terminated or self._last_truncated:
+                    return
+                rows = read_tm_hm_pocket_rows(frame)
+                d1, d2 = read_dialogue_box_lines(frame, tx_start=1, tx_end=15)
+                if rows is not None and (d1 or d2 or "CANCEL" in rows):
+                    break
+                wait_rec = self._take_action(WaitAction)
+                drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+                frame = self._get_state()["core"]["current_frame"]
+            self._scan_bag_frame(frame)
             rows = read_tm_hm_pocket_rows(frame)
             matched = self._match_tm_hm_target_row(rows)
             if matched is not None:
@@ -5527,16 +5574,62 @@ Press: <one of up, down, left, right, confirm, back>
                 if self._current_call is None:
                     self._begin_scripted(f"select {target_label} in TM/HM pocket")
                 self._tm_hm_scrolled_in_opening = True
-                for _ in range(target_idx):
+                cur_idx = read_bag_cursor_row_index(frame, tracked_index=self._bag_cursor_idx)
+                if cur_idx is None:
+                    for _ in range(max(1, len(rows or ()))):
+                        if self._last_terminated or self._last_truncated:
+                            return
+                        before_fr = self._get_state()["core"]["current_frame"]
+                        before_rows = read_tm_hm_pocket_rows(before_fr)
+                        before_d = read_dialogue_box_lines(before_fr, tx_start=1, tx_end=15)
+                        up_rec = self._take_action(MenuAction, menu_action="up")
+                        drop_prefix_crops(captured_dialogue_crops([up_rec]), self.dialogue_crops)
+                        self.presses.append("up")
+                        self.press_outcomes.append("up")
+                        if self._last_terminated or self._last_truncated:
+                            return
+                        after_fr = self._get_state()["core"]["current_frame"]
+                        self._scan_bag_frame(after_fr)
+                        after_rows = read_tm_hm_pocket_rows(after_fr)
+                        after_d = read_dialogue_box_lines(after_fr, tx_start=1, tx_end=15)
+                        det_idx = read_bag_cursor_row_index(after_fr)
+                        if det_idx is not None:
+                            cur_idx = det_idx
+                            self._bag_cursor_idx = det_idx
+                            break
+                        if (
+                            after_rows == before_rows
+                            and after_d == before_d
+                            and is_same_battle_frame(up_rec.frame_before, up_rec.frame_after)
+                        ):
+                            cur_idx = 0
+                            self._bag_cursor_idx = 0
+                            break
+                    if cur_idx is None:
+                        cur_idx = 0
+                        self._bag_cursor_idx = 0
+                cur_frame = self._get_state()["core"]["current_frame"]
+                cur_rows = read_tm_hm_pocket_rows(cur_frame)
+                cur_matched = self._match_tm_hm_target_row(cur_rows)
+                if cur_matched is not None:
+                    target_idx, target_label = cur_matched
+                for _ in range(8):
+                    if self._last_terminated or self._last_truncated or cur_idx == target_idx:
+                        break
+                    step_dir = "down" if target_idx > cur_idx else "up"
+                    step_rec = self._take_action(MenuAction, menu_action=step_dir)
+                    drop_prefix_crops(captured_dialogue_crops([step_rec]), self.dialogue_crops)
+                    self.presses.append(step_dir)
+                    self.press_outcomes.append(step_dir)
+                    cur_idx = cur_idx + 1 if step_dir == "down" else max(0, cur_idx - 1)
+                    self._bag_cursor_idx = cur_idx
                     if self._last_terminated or self._last_truncated:
                         return
-                    down_rec = self._take_action(MenuAction, menu_action="down")
-                    drop_prefix_crops(captured_dialogue_crops([down_rec]), self.dialogue_crops)
-                    self.presses.append("down")
-                    self.press_outcomes.append("down")
+                    self._scan_bag_frame(self._get_state()["core"]["current_frame"])
                 if self._last_terminated or self._last_truncated:
                     return
                 self._active_menu_item = target_label
+                self._pending_bag_item = target_label
                 sel_rec = self._take_action(MenuAction, menu_action="confirm")
                 drop_prefix_crops(captured_dialogue_crops([sel_rec]), self.dialogue_crops)
                 self.presses.append("confirm")
@@ -5643,6 +5736,8 @@ Press: <one of up, down, left, right, confirm, back>
             break
 
     def _auto_scroll_bag_for_status_item(self) -> None:
+        if self._task_wants_tm_hm_pocket() and self._task_wants_move_teaching():
+            return
         frame = self._get_state()["core"]["current_frame"]
         info = self._scan_bag_frame(frame)
         if info is None:

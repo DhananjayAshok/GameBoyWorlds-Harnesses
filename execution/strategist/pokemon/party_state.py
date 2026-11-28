@@ -9,6 +9,7 @@ from execution.perception.pokemon.battle import (
     is_battle_defeat_text,
     is_healing_item_name,
     is_status_heal_item_name,
+    is_tm_hm_item_name,
 )
 from execution.report import ExecutorVLMCallRecord
 
@@ -126,6 +127,32 @@ class PartyInventoryState(StrategistArtifact):
         self.last_defeat_healing_bag_empty: bool = False
         self.learned_move_since_defeat: bool = False
         self.tried_or_incompatible_tms: List[str] = []
+        self.tm_move_names: Dict[str, str] = {}
+        self.forgotten_moves: List[str] = []
+        self.tm_pocket_checked: bool = False
+        for it in self.items:
+            self._register_tm_move_from_label(it)
+
+    NON_DAMAGING_TM_MOVES = (
+        "GROWL",
+        "LEER",
+        "TAIL WHIP",
+        "STRING SHOT",
+        "DEFENSE CURL",
+        "HARDEN",
+        "WITHDRAW",
+        "SPLASH",
+        "TELEPORT",
+        "SAND-ATTACK",
+        "SAND ATTACK",
+        "SMOKESCREEN",
+        "SMOKESCR",
+        "KINESIS",
+        "FLASH",
+        "SWEET SCENT",
+        "ROAR",
+        "WHIRLWIND",
+    )
 
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
@@ -149,6 +176,14 @@ class PartyInventoryState(StrategistArtifact):
             self.learned_move_since_defeat = False
         if not hasattr(self, "tried_or_incompatible_tms") or self.tried_or_incompatible_tms is None:
             self.tried_or_incompatible_tms = []
+        if not hasattr(self, "tm_move_names") or self.tm_move_names is None:
+            self.tm_move_names = {}
+        if not hasattr(self, "forgotten_moves") or self.forgotten_moves is None:
+            self.forgotten_moves = []
+        if not hasattr(self, "tm_pocket_checked"):
+            self.tm_pocket_checked = False
+        for it in getattr(self, "items", ()) or ():
+            self._register_tm_move_from_label(it)
 
     @staticmethod
     def normalize_move_name(move_name: Optional[str]) -> str:
@@ -191,6 +226,8 @@ class PartyInventoryState(StrategistArtifact):
                     if norm_poke and not ex_holder:
                         self.learned_move_holders[existing] = norm_poke
                     return False
+        if hasattr(self, "forgotten_moves") and norm_move in self.forgotten_moves:
+            self.forgotten_moves.remove(norm_move)
         is_new = norm_move not in self.learned_moves
         if is_new:
             self.learned_moves.append(norm_move)
@@ -213,6 +250,10 @@ class PartyInventoryState(StrategistArtifact):
         norm_move = self.normalize_move_name(move_name)
         if not norm_move:
             return False
+        if not hasattr(self, "forgotten_moves") or self.forgotten_moves is None:
+            self.forgotten_moves = []
+        if norm_move not in self.forgotten_moves:
+            self.forgotten_moves.append(norm_move)
         norm_poke = " ".join(str(pokemon_name or "").strip().strip('!.?"\'').split()).upper()
         removed = False
         for existing in list(self.learned_moves):
@@ -241,19 +282,28 @@ class PartyInventoryState(StrategistArtifact):
         if not text:
             return False
         changed = False
+        for m_tm_desc in re.finditer(
+            r"\b(TM\s*\d{1,2}|HM\s*0?\d)[.!]?\s+(?:It's|It\s+is|contains|contained)\s+([A-Z][A-Z0-9 -]{2,14})[!.]?",
+            text,
+            re.IGNORECASE,
+        ):
+            self.record_tm_move_name(m_tm_desc.group(1), m_tm_desc.group(2))
         for m_incompat in re.finditer(
-            r"\[TM/HM incompatible with party in menu:\s*(TM\s*\d+|HM\s*\d+)\b",
+            r"\[TM/HM incompatible with party in menu:\s*([^\]]+?)\s+cannot\s+be\s+learned\b",
             text,
             re.IGNORECASE,
         ):
             self.record_tried_or_incompatible_tm(m_incompat.group(1), episode_number=episode_number)
         for m_tag in re.finditer(
-            r"\[Move (?:taught|already known) in menu:\s*([A-Z0-9♀♂.'-]+)\s+(?:learned|knows)\s+([A-Z][A-Z0-9 -]{2,14})\]",
+            r"\[Move (taught|already known) in menu:\s*([A-Z0-9♀♂.'-]+)\s+(?:learned|knows)\s+([A-Z][A-Z0-9 -]{2,14})\]",
             text,
             re.IGNORECASE,
         ):
-            if self.record_learned_move(m_tag.group(2), m_tag.group(1), episode_number=episode_number):
+            taught_move = m_tag.group(3).strip().upper()
+            if self.record_learned_move(taught_move, m_tag.group(2), episode_number=episode_number):
                 changed = True
+            if m_tag.group(1).lower() == "taught":
+                self._consume_tm_by_move_name(taught_move)
         for raw_line in text.splitlines():
             line = raw_line.strip()
             if not line or line.lower().startswith("presses:") or line.lower().startswith("reasoning:"):
@@ -308,6 +358,61 @@ class PartyInventoryState(StrategistArtifact):
         m_qty = re.search(r"\(\s*x\s*(\d+)\s*\)\s*$", raw, re.IGNORECASE)
         qty = int(m_qty.group(1)) if m_qty else None
         return cls.normalize_item_name(raw), qty
+
+    @classmethod
+    def extract_tm_hm_code(cls, item_name: Optional[str]) -> Optional[str]:
+        norm = cls.normalize_item_name(item_name)
+        if not norm:
+            return None
+        m_tm = re.match(r"^(?:TM\s*(\d{1,2})|(\d{2})\s+[A-Z])\b", norm)
+        if m_tm:
+            num = int(m_tm.group(1) or m_tm.group(2))
+            return f"TM{num:02d}"
+        m_hm = re.match(r"^(?:HM\s*0?(\d)|H(\d)\s+[A-Z])\b", norm)
+        if m_hm:
+            num = int(m_hm.group(1) or m_hm.group(2))
+            return f"HM{num:02d}"
+        return None
+
+    @classmethod
+    def extract_tm_hm_move_name(cls, item_name: Optional[str]) -> str:
+        norm = cls.normalize_item_name(item_name)
+        if not norm:
+            return ""
+        m_paren = re.match(r"^(?:TM|HM)\s*0?\d{1,2}\s*\(\s*([A-Z][A-Z0-9 -]{2,14})\s*\)$", norm)
+        if m_paren:
+            return cls.normalize_move_name(m_paren.group(1))
+        m_pref = re.match(r"^(?:(?:TM|HM)\s*0?\d{1,2}|\d{2}|H\d)\s+([A-Z][A-Z0-9 -]{2,14})$", norm)
+        if m_pref:
+            return cls.normalize_move_name(m_pref.group(1))
+        return ""
+
+    def record_tm_move_name(self, tm_code_or_label: Optional[str], move_name: Optional[str] = None) -> None:
+        code = self.extract_tm_hm_code(tm_code_or_label)
+        move = self.normalize_move_name(move_name) if move_name else self.extract_tm_hm_move_name(tm_code_or_label)
+        if code and move:
+            if not hasattr(self, "tm_move_names") or self.tm_move_names is None:
+                self.tm_move_names = {}
+            self.tm_move_names[code] = move
+
+    def _register_tm_move_from_label(self, item_name: Optional[str]) -> None:
+        code = self.extract_tm_hm_code(item_name)
+        move = self.extract_tm_hm_move_name(item_name)
+        if code and move:
+            self.record_tm_move_name(code, move)
+
+    def _consume_tm_by_move_name(self, move_name: Optional[str]) -> None:
+        norm_move = self.normalize_move_name(move_name)
+        if not norm_move:
+            return
+        tm_map = getattr(self, "tm_move_names", None) or {}
+        for it in list(self.items):
+            code = self.extract_tm_hm_code(it)
+            if not code or not code.startswith("TM"):
+                continue
+            it_move = self.extract_tm_hm_move_name(it) or tm_map.get(code, "")
+            if it_move == norm_move:
+                self.remove_item(it)
 
     @property
     def bag_complete(self) -> bool:
@@ -394,6 +499,24 @@ class PartyInventoryState(StrategistArtifact):
             return list(clean_seen)
         if not clean_seen:
             return list(clean_vis)
+        vis_by_code = {
+            cls.extract_tm_hm_code(v): v
+            for v in clean_vis
+            if cls.extract_tm_hm_code(v) and cls.extract_tm_hm_move_name(v)
+        }
+        seen_by_code = {
+            cls.extract_tm_hm_code(s): s
+            for s in clean_seen
+            if cls.extract_tm_hm_code(s) and cls.extract_tm_hm_move_name(s)
+        }
+        for i, s in enumerate(clean_seen):
+            s_code = cls.extract_tm_hm_code(s)
+            if s_code and s_code in vis_by_code and s != vis_by_code[s_code]:
+                clean_seen[i] = vis_by_code[s_code]
+        for i, v in enumerate(clean_vis):
+            v_code = cls.extract_tm_hm_code(v)
+            if v_code and not cls.extract_tm_hm_move_name(v) and v_code in seen_by_code:
+                clean_vis[i] = seen_by_code[v_code]
         if cls._is_reversed_order(clean_seen, clean_vis):
             clean_vis = list(reversed(clean_vis))
         overlap_pairs = [(v_idx, clean_seen.index(name)) for v_idx, name in enumerate(clean_vis) if name in clean_seen]
@@ -429,19 +552,38 @@ class PartyInventoryState(StrategistArtifact):
         at_top: bool = False,
         at_bottom: bool = False,
         max_items_with_cancel: int = 4,
+        pocket_kind: Optional[str] = None,
     ) -> List[str]:
         clean_vis: List[str] = []
         for raw in (visible_items or ()):
             norm, q = self.parse_item_token(raw)
             if norm and norm not in clean_vis:
                 clean_vis.append(norm)
+                self._register_tm_move_from_label(norm)
                 if q is not None:
                     self.quantities[norm] = q
         for raw_k, raw_v in (quantities or {}).items():
             norm, q = self.parse_item_token(raw_k)
             val = raw_v if raw_v is not None else q
-            if norm and val is not None:
-                self.quantities[norm] = val
+            if norm:
+                self._register_tm_move_from_label(norm)
+                if val is not None:
+                    self.quantities[norm] = val
+
+        if pocket_kind in ("tm_hm", "balls", "key_items"):
+            if pocket_kind == "tm_hm":
+                self.tm_pocket_checked = True
+            if not has_more and len(clean_vis) < max_items_with_cancel:
+                vis_codes = {self.extract_tm_hm_code(v) for v in clean_vis if self.extract_tm_hm_code(v)}
+                for old in list(self.items):
+                    if pocket_kind == "tm_hm" and is_tm_hm_item_name(old):
+                        old_code = self.extract_tm_hm_code(old)
+                        if old not in clean_vis and (not old_code or old_code not in vis_codes):
+                            self.remove_item(old)
+                    elif pocket_kind == "balls" and "BALL" in old and old not in clean_vis:
+                        self.remove_item(old)
+            self.items = self.merge_visible_items(self.items, clean_vis)
+            return list(self.items)
 
         if not has_more:
             at_bottom = True
@@ -449,7 +591,14 @@ class PartyInventoryState(StrategistArtifact):
                 at_top = True
 
         if not has_more and len(clean_vis) < max_items_with_cancel:
-            self.items = list(clean_vis)
+            if pocket_kind == "items":
+                other_pocket_items = [
+                    old for old in self.items
+                    if (is_tm_hm_item_name(old) or "BALL" in old) and old not in clean_vis
+                ]
+                self.items = list(clean_vis) + other_pocket_items
+            else:
+                self.items = list(clean_vis)
             for k in list(self.quantities):
                 if k not in self.items:
                     self.quantities.pop(k, None)
@@ -462,7 +611,7 @@ class PartyInventoryState(StrategistArtifact):
                     idx1 = self.items.index(clean_vis[-1])
                     if idx0 < idx1 and (idx1 - idx0) <= len(clean_vis) + 1:
                         for mid in list(self.items[idx0 + 1:idx1]):
-                            if mid not in clean_vis:
+                            if mid not in clean_vis and not is_tm_hm_item_name(mid):
                                 self.items.remove(mid)
                                 self.quantities.pop(mid, None)
                 if at_top and clean_vis[0] in self.items:
@@ -500,6 +649,12 @@ class PartyInventoryState(StrategistArtifact):
         norm = self.normalize_item_name(item_name)
         if not norm:
             return False
+        tm_code = self.extract_tm_hm_code(norm)
+        if tm_code and tm_code.startswith("TM") and norm not in self.items:
+            for existing in list(self.items):
+                if self.extract_tm_hm_code(existing) == tm_code:
+                    norm = existing
+                    break
         qty = self.quantities.get(norm)
         vis_norm = [self.normalize_item_name(v) for v in (visible_after or ())]
         vis_norm = [v for v in vis_norm if v]
@@ -516,19 +671,25 @@ class PartyInventoryState(StrategistArtifact):
             if qty is None:
                 exhausted_stack = True
         if exhausted_stack:
-            self.quantities.pop(norm, None)
-            if norm in self.items:
-                self.items.remove(norm)
-            if is_healing_item_name(norm) and not self.has_healing_item:
-                self.healing_exhausted = True
-            if is_status_heal_item_name(norm) and not self.has_status_heal_item:
-                self.status_heal_exhausted = True
+            self.remove_item(norm)
         return exhausted_stack
 
     def acquire_item(self, item_name: Optional[str], quantity: Optional[int] = None) -> None:
         norm, parsed_q = self.parse_item_token(item_name)
         if not norm:
             return
+        self._register_tm_move_from_label(norm)
+        tm_code = self.extract_tm_hm_code(norm)
+        if tm_code:
+            for idx, existing in enumerate(list(self.items)):
+                if self.extract_tm_hm_code(existing) == tm_code:
+                    if self.extract_tm_hm_move_name(norm) and not self.extract_tm_hm_move_name(existing):
+                        old_q = self.quantities.pop(existing, None)
+                        self.items[idx] = norm
+                        if old_q is not None and norm not in self.quantities:
+                            self.quantities[norm] = old_q
+                    norm = self.items[idx]
+                    break
         add_q = quantity if quantity is not None else parsed_q
         if norm not in self.items:
             self.items.append(norm)
@@ -544,9 +705,16 @@ class PartyInventoryState(StrategistArtifact):
         norm = self.normalize_item_name(item_name)
         if not norm:
             return
-        self.quantities.pop(norm, None)
-        if norm in self.items:
-            self.items.remove(norm)
+        tm_code = self.extract_tm_hm_code(norm)
+        targets = [norm]
+        if tm_code:
+            for existing in list(self.items):
+                if self.extract_tm_hm_code(existing) == tm_code and existing not in targets:
+                    targets.append(existing)
+        for t in targets:
+            self.quantities.pop(t, None)
+            if t in self.items:
+                self.items.remove(t)
         if is_healing_item_name(norm) and not self.has_healing_item and self.bag_complete:
             self.healing_exhausted = True
         if is_status_heal_item_name(norm) and not self.has_status_heal_item and self.bag_complete:
@@ -593,23 +761,47 @@ class PartyInventoryState(StrategistArtifact):
         tm_name: Optional[str],
         episode_number: Optional[int] = None,
     ) -> None:
-        norm = self.normalize_item_name(tm_name)
-        if not norm or not re.match(r"^(?:TM|HM)\s*\d+$", norm):
+        self._register_tm_move_from_label(tm_name)
+        code = self.extract_tm_hm_code(tm_name)
+        if not code or not re.match(r"^(?:TM|HM)\d+$", code):
             return
         if not hasattr(self, "tried_or_incompatible_tms") or self.tried_or_incompatible_tms is None:
             self.tried_or_incompatible_tms = []
-        if norm not in self.tried_or_incompatible_tms:
-            self.tried_or_incompatible_tms.append(norm)
+        if code not in self.tried_or_incompatible_tms:
+            self.tried_or_incompatible_tms.append(code)
             if episode_number is not None:
                 self.last_written = int(episode_number)
 
-    def unused_bag_tms(self) -> List[str]:
-        tried = set(getattr(self, "tried_or_incompatible_tms", ()) or ())
+    def is_tm_tried_or_incompatible(self, tm_name: Optional[str]) -> bool:
+        norm = self.normalize_item_name(tm_name)
+        code = self.extract_tm_hm_code(tm_name)
+        tried = {
+            self.extract_tm_hm_code(t) or self.normalize_item_name(t)
+            for t in (getattr(self, "tried_or_incompatible_tms", ()) or ())
+        }
+        return bool((norm and norm in tried) or (code and code in tried))
+
+    def unused_bag_tms(self, *, combat_only: bool = False) -> List[str]:
+        tried = {
+            self.extract_tm_hm_code(t) or self.normalize_item_name(t)
+            for t in (getattr(self, "tried_or_incompatible_tms", ()) or ())
+        }
+        learned_set = set(getattr(self, "learned_moves", ()) or ())
+        tm_map = getattr(self, "tm_move_names", None) or {}
         out: List[str] = []
+        seen_codes: set = set()
         for it in (self.items or ()):
-            norm = self.normalize_item_name(it)
-            if norm and re.match(r"^TM\s*\d+$", norm) and norm not in tried and norm not in out:
-                out.append(norm)
+            code = self.extract_tm_hm_code(it)
+            if not code or not code.startswith("TM") or code in tried or code in seen_codes:
+                continue
+            move_name = self.extract_tm_hm_move_name(it) or tm_map.get(code, "")
+            if move_name and move_name in learned_set:
+                continue
+            if combat_only and move_name and move_name in self.NON_DAMAGING_TM_MOVES:
+                continue
+            seen_codes.add(code)
+            label = f"{code} ({move_name})" if move_name else code
+            out.append(label)
         return out
 
     def needs_post_defeat_preparation(self) -> bool:
@@ -982,14 +1174,26 @@ class PartyInventoryState(StrategistArtifact):
                 self.healing_exhausted = True
                 self.status_heal_exhausted = True
                 return
-            missing_non_heal = [
-                old for old in self.items
-                if old not in clean_items
-                and not is_healing_item_name(old)
-                and not is_status_heal_item_name(old)
-            ]
+            for c_it in clean_items:
+                self._register_tm_move_from_label(c_it)
+            clean_tm_codes = {self.extract_tm_hm_code(c_it) for c_it in clean_items if self.extract_tm_hm_code(c_it)}
+            has_tm_in_clean = bool(clean_tm_codes)
+            learned_set = set(getattr(self, "learned_moves", ()) or ())
+            tm_map = getattr(self, "tm_move_names", None) or {}
+            missing_non_heal = []
+            for old in self.items:
+                if old in clean_items or is_healing_item_name(old) or is_status_heal_item_name(old):
+                    continue
+                old_code = self.extract_tm_hm_code(old)
+                if old_code:
+                    if old_code in clean_tm_codes:
+                        continue
+                    old_move = self.extract_tm_hm_move_name(old) or tm_map.get(old_code, "")
+                    if old_code.startswith("TM") and (has_tm_in_clean or (old_move and old_move in learned_set)):
+                        continue
+                missing_non_heal.append(old)
             if missing_non_heal:
-                self.items = list(missing_non_heal) + [it for it in clean_items if it not in missing_non_heal]
+                self.items = self.merge_visible_items(missing_non_heal, clean_items)
             else:
                 self.items = list(clean_items)
             for it in [x for x in list(self.items) if is_healing_item_name(x) and x not in clean_items]:
