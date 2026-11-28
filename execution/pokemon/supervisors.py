@@ -843,6 +843,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return ""
         cur_seg, cur_pos = place
         lines = []
+        if hasattr(gmap, "place_label"):
+            try:
+                lines.append(f"Current area: {gmap.place_label(cur_seg)}.")
+            except Exception:  # noqa: BLE001
+                pass
         remaining_calls = max(0, self._max_steps - self._calls)
         if self._start_place is not None:
             s_seg, s_pos = gmap.resolve(self._start_place[0], self._start_place[1])
@@ -1071,6 +1076,85 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 getattr(self._env, "left_ledge_patterns", None),
                 self._local_blocked_cells(),
                 global_map=self._global_map(),
+            )
+        return None
+
+    def _unreached_explicit_coordinate_subgoal_note(
+        self,
+        subgoal: str,
+        local_kinds: Optional[Dict[Tuple[int, int], str]] = None,
+        *,
+        subgoal_index: int = 0,
+        reached_index: int = 0,
+    ) -> Optional[str]:
+        if not subgoal or max(0, self._max_steps - self._calls) < 1:
+            return None
+        if self._agent_state() != AgentState.FREE_ROAM or self._is_in_dialogue():
+            return None
+        if re.search(r"\b(?:door(?:way)?|entrance|exit|mat|stair(?:s|case)?|ladder|talk|speak|interact|heal|battle)\b", subgoal, re.IGNORECASE):
+            return None
+        m = re.search(
+            r"\b(?:to|at|reach(?:ed)?)\s*(?:area\s+coordinate\s*)?\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)",
+            subgoal,
+            re.IGNORECASE,
+        )
+        if not m:
+            return None
+        tx, ty = int(m.group(1)), int(m.group(2))
+        gmap = self._global_map()
+        place = self._current_map_place()
+        if gmap is None or place is None or self._start_place is None:
+            return None
+        cur_seg, cur_pos = place
+        s_seg, s_pos = gmap.resolve(self._start_place[0], self._start_place[1])
+        if cur_seg != s_seg:
+            return None
+        seg = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else {}
+        visits = gmap.visits[cur_seg] if 0 <= cur_seg < len(getattr(gmap, "visits", ())) else {}
+        rel_target = (s_pos[0] + tx, s_pos[1] + ty)
+        abs_target = (tx, ty)
+        later_exits_without_exploring = any(
+            re.search(r"\b(?:exit\s+mat|leave\s+the\s+building|exit\s+the\s+(?:building|room)|step\s+out)\b", sg, re.IGNORECASE)
+            for sg in self.plan[subgoal_index + 1:]
+        )
+        unentered_here = [
+            d for d in gmap.reachable_door_list(cur_seg)
+            if d.get("leads_to") is None
+        ]
+        # Check if the coordinate target referenced relative to episode start s_pos is actually BLOCKED (e.g. inside a counter/wall)
+        rel_cell = seg.get(rel_target)
+        if (
+            s_pos != (0, 0)
+            and cur_pos != rel_target
+            and rel_cell is not None
+            and rel_cell.kind == BLOCKED
+        ):
+            return (
+                f"the subgoal target ({tx}, {ty}) relative to episode start {s_pos} (area coordinate {rel_target}) "
+                f"is blocked by an obstacle while the player is at area coordinate {cur_pos}"
+            )
+        if (
+            cur_pos != abs_target
+            and cur_pos != rel_target
+            and visits.get(abs_target, 0) == 0
+            and visits.get(rel_target, 0) == 0
+        ):
+            return (
+                f"the player is at area coordinate {cur_pos} and has not reached the subgoal target ({tx}, {ty})"
+            )
+        if (
+            later_exits_without_exploring
+            and unentered_here
+            and not any(
+                re.search(r"\b(?:stair(?:s|case)?|elevator|talk|speak|clerk|attendant|person|npc)\b", sg, re.IGNORECASE)
+                for sg in self.plan[subgoal_index + 1:]
+            )
+        ):
+            door_coords = [min(d["cells"], key=lambda g: abs(g[0] - cur_pos[0]) + abs(g[1] - cur_pos[1])) for d in unentered_here]
+            door_rels = [(dc[0] - cur_pos[0], dc[1] - cur_pos[1]) for dc in door_coords]
+            return (
+                f"revealing the room uncovered {len(unentered_here)} unentered interior door(s)/staircase(s) at relative "
+                f"{', '.join(str(r) for r in door_rels)} — replan to investigate the room/stairs or talk to people inside rather than immediately exiting"
             )
         return None
 
@@ -1706,6 +1790,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 f"{summary} [Note: the across-water trainer has no adjacent walkable approach tile and did not trigger "
                 f"from the aligned walkway tile (already defeated) — advancing to the next subgoal.]"
             )
+        if complete and after_state == AgentState.FREE_ROAM:
+            unreached_coord_note = self._unreached_explicit_coordinate_subgoal_note(
+                subgoal, after_kinds, subgoal_index=subgoal_index, reached_index=reached_index
+            )
+            if unreached_coord_note:
+                complete = False
+                reached_index = subgoal_index
+                replan_needed = True
+                summary = f"{summary} [Note: {unreached_coord_note}.]"
         if complete and reached_index >= len(self.plan) - 1:
             unfinished_note = self._unfinished_room_exploration_note(subgoal, after_kinds)
             if unfinished_note is None:

@@ -254,6 +254,28 @@ def is_overworld_item_ball_quarter(
     )
 
 
+def is_plain_tabletop_quarter(
+    tag: str, description: Optional[str], image: Optional[np.ndarray] = None
+) -> bool:
+    if tag != "interactable object" or image is None or image.size == 0:
+        return False
+    arr = np.squeeze(np.asarray(image))
+    if arr.shape != (8, 8):
+        return False
+    if len(np.unique(arr)) > 3:
+        return False
+    max_s = int(arr.max())
+    if max_s < 240:
+        return False
+    left_uniform = all(len(np.unique(arr[r, :6])) == 1 for r in range(8))
+    right_uniform = all(len(np.unique(arr[r, 2:])) == 1 for r in range(8))
+    if not (left_uniform or right_uniform):
+        return False
+    sub = arr[:, :6] if left_uniform else arr[:, 2:]
+    solid_bright_rows = sum(1 for r in range(8) if int(sub[r, 0]) == max_s)
+    return solid_bright_rows >= 4
+
+
 def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional[np.ndarray] = None) -> str:
     if tag in WARP_QUARTER_TAGS and is_solid_shade_piece(image):
         return "ground"
@@ -264,6 +286,8 @@ def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional
     if is_speckled_ground_quarter(tag, description, image):
         return "ground"
     if is_rocky_plateau_top_edge_quarter(tag, description, image):
+        return "obstacle"
+    if is_plain_tabletop_quarter(tag, description, image):
         return "obstacle"
     if description:
         stripped = description.strip()
@@ -895,6 +919,8 @@ class TileRecognizer(StrategistArtifact):
             new_tag = normalize_tabletop_tag(tile.tag, tile.description, getattr(tile, "image", None))
             if tile.tag == "sign" and new_tag == "staircase":
                 tile.description = "indoor floor ladder"
+            elif tile.tag == "interactable object" and new_tag == "obstacle":
+                tile.description = "display shelf"
             elif new_tag == "item" and (not tile.description or not ITEM_BALL_DESC_PATTERN.search(tile.description)):
                 tile.description = "Poke Ball on the ground"
             tile.tag = new_tag
@@ -906,6 +932,8 @@ class TileRecognizer(StrategistArtifact):
             new_tag = normalize_tabletop_tag(tile.tag, tile.description, getattr(tile, "image", None))
             if tile.tag == "sign" and new_tag == "staircase":
                 tile.description = "indoor floor ladder"
+            elif tile.tag == "interactable object" and new_tag == "obstacle":
+                tile.description = "display shelf"
             elif new_tag == "item" and (not tile.description or not ITEM_BALL_DESC_PATTERN.search(tile.description)):
                 tile.description = "Poke Ball on the ground"
             tile.tag = new_tag

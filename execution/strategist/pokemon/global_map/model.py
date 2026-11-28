@@ -751,7 +751,7 @@ class GlobalMap(StrategistArtifact):
     def parent(self, segment: int) -> Optional[int]:
         from .routes import _exits
         segment = self.resolve(segment, (0, 0))[0]
-        if self.info(segment).kind != BUILDING:
+        if self.info(segment).kind not in (BUILDING, None):
             return None
         exits, seen, queue = _exits(self), {segment}, [segment]
         while queue:
@@ -763,14 +763,41 @@ class GlobalMap(StrategistArtifact):
                 kind = self.info(to).kind
                 if kind == OUTDOORS:
                     return to
-                if kind == BUILDING:
+                if kind in (BUILDING, None):
                     queue.append(to)
+        return None
+
+    def parent_entrance_cue(self, segment: int, parent: Optional[int] = None) -> Optional[str]:
+        segment = self.resolve(segment, (0, 0))[0]
+        parent = self.parent(segment) if parent is None else parent
+        if parent is None or not (0 <= parent < len(self.segments)):
+            return None
+        pseg = self.segments[parent]
+        for _, a, pa, b, _ in self.warps:
+            ra, rpa = self.resolve(a, pa)
+            rb, _ = self.resolve(b, (0, 0))
+            if ra != parent or rb != segment:
+                continue
+            for ox in range(-3, 4):
+                for oy in range(-1, 2):
+                    if (ox, oy) == (0, 0):
+                        continue
+                    nb = (rpa[0] + ox, rpa[1] + oy)
+                    c = pseg.get(nb)
+                    if c is not None and "sign" in c.tags:
+                        lbl = self.cell_facility_sign_label(parent, nb)
+                        if lbl:
+                            return f"entered from doorway next to {lbl}"
         return None
 
     def place_label(self, segment: Optional[int] = None) -> str:
         segment = self.resolve(self.segment if segment is None else segment, (0, 0))[0]
         parent = self.parent(segment)
-        return self.area_label(segment) + (f" (inside {self.area_label(parent)})" if parent is not None else "")
+        if parent is None:
+            return self.area_label(segment)
+        cue = self.parent_entrance_cue(segment, parent) if not self.info(segment).name else None
+        inside = f"inside {self.area_label(parent)}" + (f", {cue}" if cue else "")
+        return f"{self.area_label(segment)} ({inside})"
 
     def prune_routes(self) -> None:
         kept: List[Dict[str, Any]] = []

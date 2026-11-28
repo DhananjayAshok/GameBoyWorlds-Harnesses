@@ -49,8 +49,9 @@ def explore_text(
     edge = len(gmap.frontier())
     doors = gmap.reachable_door_list()
     unentered = sum(door["leads_to"] is None for door in doors)
+    visits_here = gmap.visits[gmap.segment] if 0 <= gmap.segment < len(gmap.visits) else {}
     if edge:
-        if unentered == 0 and len(doors) <= 1 and edge <= 16:
+        if unentered == 0 and len(doors) <= 1 and edge <= 16 and len(visits_here) > 1:
             lines.append(
                 f"- {here}, where you are: {edge} unexplored edge square{'s' if edge != 1 else ''} "
                 f"(no unentered doors/stairs in this room — finish revealing these remaining {edge} edge "
@@ -149,8 +150,18 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
         doors_here = gmap.reachable_door_list()
         unentered_here = sum(d["leads_to"] is None for d in doors_here)
         edge_here = len(gmap.frontier())
+        visits_here = gmap.visits[gmap.segment] if 0 <= gmap.segment < len(gmap.visits) else {}
         nearest_dist = targets[0].get("path_steps") if targets[0].get("path_steps") is not None else targets[0].get("steps")
-        if unentered_here == 0 and len(doors_here) <= 1 and 1 <= edge_here <= 16 and nearest_dist is not None and nearest_dist <= 15:
+        if len(visits_here) <= 1 and len(doors_here) <= 1 and edge_here >= 1:
+            lines.append(
+                f"Important: You have just entered this building/room at {gmap.pos} and only the initial camera view has been mapped "
+                f"({edge_here} reachable unexplored edge square{'s' if edge_here != 1 else ''} remain off screen, nearest at "
+                f"({targets[0]['dx']}, {targets[0]['dy']}), {targets[0]['steps']} steps {targets[0]['sector']}). "
+                f"Upper walls, counters, elevators, staircases, or additional people may lie beyond those unexplored edges. "
+                f"Task the player with walking into the room to reveal the unexplored edges and talking to any untalked-to people or "
+                f"counter clerks inside first — do NOT include walking back to the exit door/mat to leave the building in this episode's Task."
+            )
+        elif unentered_here == 0 and len(doors_here) <= 1 and 1 <= edge_here <= 16 and nearest_dist is not None and nearest_dist <= 15:
             lines.append(
                 f"Important: Only {edge_here} reachable unexplored edge square{'s' if edge_here != 1 else ''} remain in this room "
                 f"(nearest at ({targets[0]['dx']}, {targets[0]['dy']}), {targets[0]['steps']} steps {targets[0]['sector']}) "
