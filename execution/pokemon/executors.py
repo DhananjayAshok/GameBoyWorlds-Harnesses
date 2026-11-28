@@ -16,6 +16,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_battle_defeat_text, is_battle_menu_crop,
                                                  is_battle_opponent_critical_hp,
                                                  is_battle_screen, is_blank_or_fade_frame,
+                                                 is_camera_scroll_change,
                                                  is_cutscene_frame_changing,
                                                  is_screen_wide_cutscene_change,
                                                  is_empty_battle_bag_menu, is_evolution_screen,
@@ -332,7 +333,8 @@ def settle_overworld_free_roam(
             seen_frames.append(frame)
         if pure_move_settle and not box_open and not saw_emote_or_dialogue and waited >= min(max_cutscene_wait, PURE_DIFF_MAX_CUTSCENE_WAIT):
             break
-        if waited >= settle_wait and not box_open and post_motion_remaining <= 0:
+        map_lost = int(getattr(getattr(env, "_map", None), "lost", 0) or 0) if pure_move_settle else 0
+        if waited >= settle_wait and not box_open and post_motion_remaining <= 0 and (map_lost <= 0 or waited >= 3):
             break
         before_frame, after_frame = step_wait_fn()
         waited += 1
@@ -365,7 +367,11 @@ def settle_overworld_free_roam(
         elif after_frame is not None:
             seen_frames.append(after_frame)
         frame_changing = is_cutscene_frame_changing(before_frame, after_frame, seen_frames=seen_frames)
-        screen_wide = frame_changing and is_screen_wide_cutscene_change(before_frame, after_frame)
+        screen_wide = (
+            frame_changing
+            and is_screen_wide_cutscene_change(before_frame, after_frame)
+            and not (pure_move_settle and not fade_now and is_camera_scroll_change(before_frame, after_frame))
+        )
         if screen_wide:
             saw_overlay_or_fade = True
         active_now = frame_changing or overlay_or_emote_now
@@ -1159,6 +1165,18 @@ class GridMoveExecutor(PolicyExecutor):
         except Exception:  # noqa: BLE001
             return None
 
+    def _has_warped_since(self, before_place: Optional[Tuple[int, Tuple[int, int]]]) -> bool:
+        after_place = self._current_map_place()
+        if before_place is not None and after_place is not None and before_place[0] != after_place[0]:
+            return True
+        gmap = getattr(self._env, "_map", None)
+        if gmap is not None and (
+            bool(getattr(gmap, "faded", False))
+            or int(getattr(gmap, "lost", 0) or 0) > 0
+        ):
+            return True
+        return False
+
     def _record_empirical_block(self, direction: str) -> None:
         place = self._current_map_place()
         if place is not None and direction in DIRECTIONS:
@@ -1356,12 +1374,8 @@ class GridMoveExecutor(PolicyExecutor):
             action_return = (record.transition_states[-1]["core"].get("action_return") or {}) if record.transition_states else {}
             taken = action_return.get("n_steps_taken", 0)
             after_place = self._current_map_place()
-            warped_area = (
-                before_place is not None
-                and after_place is not None
-                and before_place[0] != after_place[0]
-            )
-            if taken == 0 and before_place is not None and after_place is not None:
+            warped_area = self._has_warped_since(before_place)
+            if taken == 0 and (warped_area or (before_place is not None and after_place is not None)):
                 if warped_area:
                     taken = 1
                 else:
@@ -1497,6 +1511,7 @@ class GridMoveExecutor(PolicyExecutor):
             self._begin_scripted(f"{prefix} {end} ({description})" + (f" and face {facing}" if facing else ""))
             start_disp = self._displacement
             leg_steps_before = self._steps_taken
+            walk_before_place = self._current_map_place()
             failed_code = None
             failed_dir = None
             for direction, n_steps, move in self.plan:
@@ -1504,6 +1519,8 @@ class GridMoveExecutor(PolicyExecutor):
                 if code is not None:
                     failed_code = code
                     failed_dir = direction
+                    break
+                if self._has_warped_since(walk_before_place):
                     break
             if failed_code is not None:
                 leg_taken = self._steps_taken - leg_steps_before
@@ -1550,7 +1567,7 @@ class GridMoveExecutor(PolicyExecutor):
                                 continue
                 return failed_code
             break
-        if facing is not None:
+        if facing is not None and not self._has_warped_since(walk_before_place):
             pre_turn = self._pre_turn(facing)
             if pre_turn is not None and (pre_turn < 0 or self._last_terminated or self._last_truncated):
                 return pre_turn
@@ -1647,10 +1664,15 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
                 return self._fail(MOVE_NO_PATH, "no_path", f"Nothing walkable next to the target at {target}")
             if side_door_dir is not None:
                 exit_dir = side_door_dir
+        before_walk_place = self._current_map_place()
         code = self._walk(goals)
         if code is not None:
             return code
-        if exit_dir is not None and self._get_state()["pokemon_core"]["agent_state"] == AgentState.FREE_ROAM:
+        if (
+            exit_dir is not None
+            and not self._has_warped_since(before_walk_place)
+            and self._get_state()["pokemon_core"]["agent_state"] == AgentState.FREE_ROAM
+        ):
             exit_code = self._step(exit_dir, 1)
             if exit_code is not None and exit_code != MOVE_BLOCKED:
                 return exit_code

@@ -498,6 +498,40 @@ def is_screen_wide_cutscene_change(
     return screen_wide
 
 
+def is_camera_scroll_change(earlier: np.ndarray, later: np.ndarray) -> bool:
+    """Return True if a screen-wide change is a rigid 1D camera scroll rather than a palette flash or battle wipe."""
+    if earlier is None or later is None or earlier.shape != later.shape:
+        return False
+    if is_blank_or_fade_frame(earlier) or is_blank_or_fade_frame(later):
+        return False
+    a = _grey_frame(earlier).astype(int)
+    b = _grey_frame(later).astype(int)
+    h = min(a.shape[0], 96)
+    if h <= 16 or abs(float(a[:h].mean()) - float(b[:h].mean())) > 12.0:
+        return False
+    best_mismatch = 1.0
+    for d in range(-12, 13):
+        if d == 0:
+            continue
+        if abs(d) < h:
+            if d > 0:
+                a_v, b_v = a[d:h, :], b[: h - d, :]
+            else:
+                a_v, b_v = a[: h + d, :], b[-d:h, :]
+            mis_v = float((np.abs(a_v - b_v) > CUTSCENE_DIFF_THRESHOLD).mean())
+            if mis_v < best_mismatch:
+                best_mismatch = mis_v
+        if abs(d) < a.shape[1]:
+            if d > 0:
+                a_h, b_h = a[:h, d:], b[:h, :-d]
+            else:
+                a_h, b_h = a[:h, :d], b[:h, -d:]
+            mis_h = float((np.abs(a_h - b_h) > CUTSCENE_DIFF_THRESHOLD).mean())
+            if mis_h < best_mismatch:
+                best_mismatch = mis_h
+    return best_mismatch <= 0.05
+
+
 BANNER_TOP = 112
 BANNER_INNER_TOP = 120
 BANNER_INNER_BOTTOM = 136

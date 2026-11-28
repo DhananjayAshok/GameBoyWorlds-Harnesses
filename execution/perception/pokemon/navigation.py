@@ -2307,6 +2307,43 @@ def _is_known_map_exit_cell(global_map: Optional[Any], cell: Cell) -> Tuple[bool
         return False, None
 
 
+def _has_exterior_void_beyond(
+    cell: Cell,
+    direction: str,
+    identified: Optional[Dict[Tuple[int, int, str], object]] = None,
+    global_map: Optional[Any] = None,
+    is_preferred_map_exit: bool = False,
+) -> bool:
+    dx, dy = DIRECTIONS[direction]
+    nb = (cell[0] + dx, cell[1] + dy)
+    if global_map is not None and getattr(global_map, "current", None) and getattr(global_map, "pos", None) is not None:
+        try:
+            si, (px, py) = global_map.resolve(global_map.segment, global_map.pos)
+            info = global_map.info(si)
+            if getattr(info, "kind", None) == "outdoors":
+                return False
+            seg = global_map.segments[si]
+            mc = seg.get((px + nb[0], py + nb[1]))
+            p = getattr(mc, "pixels", None) if mc is not None else None
+            if p is not None and getattr(p, "size", 0) > 0:
+                return getattr(mc, "kind", None) == BLOCKED and int(p.min()) == int(p.max())
+        except Exception:  # noqa: BLE001
+            pass
+    if in_bounds(nb) and identified is not None:
+        imgs = [
+            getattr(identified.get((nb[0], nb[1], q)), "image", None)
+            for q in QUARTERS
+            if (nb[0], nb[1], q) in identified
+        ]
+        imgs = [img for img in imgs if img is not None and getattr(img, "size", 0) > 0]
+        if imgs:
+            shades = {int(img.min()) for img in imgs if int(img.min()) == int(img.max())}
+            return len(imgs) == 4 and len(shades) == 1
+    if not in_bounds(nb):
+        return bool(is_preferred_map_exit)
+    return True
+
+
 def boundary_exit_direction(
     kinds: Dict[Cell, str],
     identified: Optional[Dict[Tuple[int, int, str], object]],
@@ -2316,6 +2353,13 @@ def boundary_exit_direction(
 ) -> Optional[str]:
     from execution.perception.pokemon.tiles import filter_cell_warp_quarter_tags, normalize_tabletop_tag
 
+    if global_map is not None and getattr(global_map, "current", None) and getattr(global_map, "pos", None) is not None:
+        try:
+            si, _ = global_map.resolve(global_map.segment, global_map.pos)
+            if getattr(global_map.info(si), "kind", None) == "outdoors":
+                return None
+        except Exception:  # noqa: BLE001
+            pass
     has_entrance_tag = False
     if identified is not None:
         cell_q = {
@@ -2337,7 +2381,13 @@ def boundary_exit_direction(
     if eff_preferred in DIRECTIONS:
         order = (eff_preferred,) + tuple(d for d in order if d != eff_preferred)
     for direction in order:
-        if is_boundary_exit_direction(kinds, cell, direction):
+        if is_boundary_exit_direction(kinds, cell, direction) and _has_exterior_void_beyond(
+            cell,
+            direction,
+            identified=identified,
+            global_map=global_map,
+            is_preferred_map_exit=(direction == eff_preferred and is_map_exit),
+        ):
             return direction
     return None
 
