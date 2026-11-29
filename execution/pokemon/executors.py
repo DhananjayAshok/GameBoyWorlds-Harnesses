@@ -3158,6 +3158,7 @@ Press: <one of up, down, left, right, confirm, back>
         self.dialogue_text: List[str] = []
         self._skip_intro_ocr: bool = bool(skip_intro_ocr)
         self._exited_to_free_roam: bool = False
+        self._exit_state: AgentState = AgentState.FREE_ROAM
         task_says_bag_empty = bool(
             re.search(
                 r"\b(?:do\s+not\s+check\s+the\s+bag|no\s+(?:usable\s+)?healing\s+items\s+(?:left\s+)?in\s+(?:the\s+)?bag|bag\s+is\s+empty)\b",
@@ -3358,30 +3359,34 @@ Press: <one of up, down, left, right, confirm, back>
             self.battle_lost = True
         return texts
 
+    def _step_wait_record(self, records: List[EnvironmentStepRecord]) -> Tuple[np.ndarray, np.ndarray]:
+        wait_record = self._take_action(WaitAction)
+        records.append(wait_record)
+        return wait_record.frame_before, wait_record.frame_after
+
     def _confirm_battle_exit(self, records: List[EnvironmentStepRecord]) -> bool:
         self._ensure_scripted("settle battle exit")
-        state = self._agent_state()
-        waited = 0
-        for _ in range(BATTLE_EXIT_SETTLE_WAIT):
-            if state != AgentState.FREE_ROAM or self._last_terminated or self._last_truncated:
-                break
-            wait_record = self._take_action(WaitAction)
-            records.append(wait_record)
-            waited += 1
-            state = self._agent_state()
-        if state != AgentState.IN_BATTLE and not is_battle_screen(self._current_frame()):
+        state, _, _ = settle_overworld_free_roam(
+            env=self._env,
+            get_state_fn=self._agent_state,
+            get_frame_fn=self._current_frame,
+            is_done_fn=lambda: bool(self._last_terminated or self._last_truncated),
+            step_wait_fn=lambda: self._step_wait_record(records),
+            settle_wait=BATTLE_EXIT_SETTLE_WAIT,
+            max_cutscene_wait=INTERACT_MAX_CUTSCENE_WAIT,
+            post_motion_wait=INTERACT_POST_MOTION_WAIT,
+            post_warp_banner_wait=INTERACT_POST_WARP_BANNER_WAIT,
+            stop_on_overlay=True,
+            include_top_box=True,
+            record_dialogue_settled=False,
+        )
+        cur_frame = self._current_frame()
+        if state != AgentState.IN_BATTLE and not is_battle_screen(cur_frame):
+            eff_state = effective_agent_state(state, cur_frame)
+            if eff_state == AgentState.IN_BATTLE:
+                return False
             self._exited_to_free_roam = True
-            if (
-                state == AgentState.FREE_ROAM
-                and waited >= BATTLE_EXIT_SETTLE_WAIT
-                and not (self._last_terminated or self._last_truncated)
-            ):
-                cur_step = getattr(getattr(self._env, "_emulator", None), "step_count", None)
-                if cur_step is not None:
-                    try:
-                        self._env._last_settled_step = cur_step
-                    except Exception:  # noqa: BLE001
-                        pass
+            self._exit_state = eff_state
             return True
         return False
 
@@ -4763,6 +4768,7 @@ Press: <one of up, down, left, right, confirm, back>
         self._last_terminated = False
         self._last_truncated = False
         self._exited_to_free_roam = False
+        self._exit_state = AgentState.FREE_ROAM
         self.battle_lost = False
         self._battle_place = self._current_map_place()
         init_state = self._agent_state()
@@ -4805,7 +4811,7 @@ Press: <one of up, down, left, right, confirm, back>
                     entry += "\n  text on screen: " + " / ".join(texts)
                 self.history.append(entry)
             if self._exited_to_free_roam:
-                return self._record_outcome(AgentState.FREE_ROAM)
+                return self._record_outcome(self._exit_state)
             post_intro_state = self._agent_state()
             if post_intro_state == AgentState.IN_BATTLE:
                 self._saw_battle_state = True
@@ -4835,7 +4841,7 @@ Press: <one of up, down, left, right, confirm, back>
                                             + " / ".join(texts))
                     if not exited:
                         continue
-                return self._record_outcome(AgentState.FREE_ROAM)
+                return self._record_outcome(self._exit_state)
 
             frame = self._current_frame()
             if (state == AgentState.IN_DIALOGUE and not self._has_battle_menu_cursor(frame)) or (
@@ -4855,7 +4861,7 @@ Press: <one of up, down, left, right, confirm, back>
                         entry += "\n  text on screen: " + " / ".join(texts)
                     self.history.append(entry)
                 if self._exited_to_free_roam:
-                    return self._record_outcome(AgentState.FREE_ROAM)
+                    return self._record_outcome(self._exit_state)
                 dialogue_progressed = any(
                     not is_same_battle_frame(r.frame_before, r.frame_after) for r in turn_records
                 )
@@ -4886,7 +4892,7 @@ Press: <one of up, down, left, right, confirm, back>
                             entry += "\n  text on screen: " + " / ".join(texts)
                         self.history.append(entry)
                     if self._exited_to_free_roam:
-                        return self._record_outcome(AgentState.FREE_ROAM)
+                        return self._record_outcome(self._exit_state)
                     if self._agent_state() != AgentState.IN_MENU:
                         continue
                     frame = self._current_frame()
@@ -5091,7 +5097,7 @@ Press: <one of up, down, left, right, confirm, back>
                     self._turn_start_hp = None
                 self.history.append(entry)
                 if self._exited_to_free_roam:
-                    return self._record_outcome(AgentState.FREE_ROAM)
+                    return self._record_outcome(self._exit_state)
                 if self._agent_state() == AgentState.IN_MENU:
                     menu_exit = self._non_battle_menu_outcome(self._current_frame())
                     if menu_exit is not None:
@@ -5378,7 +5384,7 @@ Press: <one of up, down, left, right, confirm, back>
                 self._turn_start_hp = None
             self.history.append(entry)
             if self._exited_to_free_roam:
-                return self._record_outcome(AgentState.FREE_ROAM)
+                return self._record_outcome(self._exit_state)
             if consecutive_failures >= self.MAX_INVALID:
                 return self._fail(BATTLE_ACTION_FAILED, "actions_not_accepted", self._history_block())
 

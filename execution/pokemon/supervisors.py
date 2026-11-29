@@ -1635,7 +1635,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
 
     def _process_combat(self, report: ExecutorReport) -> Dict[str, Any]:
         self._update_party_hp_from_combat(report)
-        return self._result("combat", report, report.outcome == BATTLE_ENDED,
+        return self._result("combat", report, report.outcome in (BATTLE_ENDED, BATTLE_LEFT_TO_DIALOGUE),
                             dialogue=report.notes,
                             left_battle=report.outcome in (BATTLE_LEFT_TO_DIALOGUE, BATTLE_LEFT_TO_MENU))
 
@@ -2076,6 +2076,27 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 f"{summary} [Note: the across-water trainer has no adjacent walkable approach tile and did not trigger "
                 f"from the aligned walkway tile (already defeated) — advancing to the next subgoal.]"
             )
+        if complete and after_state != AgentState.FREE_ROAM:
+            checked_subgoals = [subgoal]
+            if reached_index > subgoal_index and self.plan:
+                checked_subgoals = self.plan[subgoal_index : min(len(self.plan), reached_index + 1)]
+            if any(
+                re.search(
+                    r"\b(?:return(?:ed|ing)?\s+to\s+free\s+roam|back\s+in\s+free\s+roam"
+                    r"|dialogue\s+has\s+(?:finished|ended|cleared)|finish(?:ed)?\s+(?:any\s+|all\s+|the\s+)?(?:post-battle\s+)?dialogue"
+                    r"|clear(?:ed)?\s+(?:any\s+|all\s+|the\s+)?(?:post-battle\s+)?dialogue)\b",
+                    sg or "",
+                    re.IGNORECASE,
+                )
+                for sg in checked_subgoals
+            ):
+                complete = False
+                reached_index = subgoal_index
+                replan_needed = False
+                summary = (
+                    f"{summary} [Note: the player is currently in {after_state.name.lower()} "
+                    f"(not yet in free roam with dialogue finished).]"
+                )
         if complete and after_state == AgentState.FREE_ROAM:
             unreached_coord_note = self._unreached_explicit_coordinate_subgoal_note(
                 subgoal, after_kinds, subgoal_index=subgoal_index, reached_index=reached_index
