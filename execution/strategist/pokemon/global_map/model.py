@@ -107,7 +107,12 @@ def is_door(c: "MapCell") -> bool:
         return False
     if tags == {"staircase"} and c.pixels is not None and c.pixels.size == GRID_SKIP * GRID_SKIP:
         p = np.squeeze(c.pixels)
-        if int((p <= BLACK_LEVEL).sum()) >= 110 and float((p == p[:, ::-1]).mean()) < 0.45 and float((p == p[::-1, :]).mean()) < 0.45:
+        if (
+            int(p.max()) < 140
+            and int((p <= BLACK_LEVEL).sum()) >= 110
+            and float((p == p[:, ::-1]).mean()) < 0.45
+            and float((p == p[::-1, :]).mean()) < 0.45
+        ):
             return False
     return True
 
@@ -406,6 +411,7 @@ class GlobalMap(StrategistArtifact):
         for si in range(len(self.segments)):
             self._heal_visited_ground(si)
         self._heal_aliased_merged_doors()
+        self._clean_warps()
 
     def _heal_drift_swaths(self, si: int) -> int:
         seg = self.segments[si] if 0 <= si < len(self.segments) else None
@@ -1472,6 +1478,16 @@ class GlobalMap(StrategistArtifact):
             ):
                 continue
             if (
+                is_door(old)
+                and kind == BLOCKED
+                and not bool(set(tags) & DOOR_TAGS)
+                and self.visits[self.segment].get(g, 0) == 0
+                and self.visits[self.segment].get(self.pos, 0) == 0
+                and (abs(x) >= 2 or abs(y) >= 2)
+                and old.hashes != hashes
+            ):
+                continue
+            if (
                 old.kind == BLOCKED
                 and "obstacle" in old.tags
                 and kind == WALKABLE
@@ -1518,8 +1534,10 @@ class GlobalMap(StrategistArtifact):
                                     break
                             if keep_canonical_prior:
                                 break
-                if existing_prior is None or (
-                    not keep_canonical_prior and (self.step - int(existing_prior[4]) > 600)
+                if (
+                    existing_prior is None
+                    or (is_door(old) and not bool(set(tags) & DOOR_TAGS))
+                    or (not keep_canonical_prior and (self.step - int(existing_prior[4]) > 600))
                 ):
                     old.prior = (
                         old.kind,
@@ -1921,15 +1939,66 @@ class GlobalMap(StrategistArtifact):
             return near_here
         return self.pos
 
-    def _snap_warp_door_endpoint(self, segment: int, pos: Cell) -> Cell:
+    @staticmethod
+    def _blocked_barrier_between(seg: Dict[Cell, MapCell], p: Cell, q: Cell) -> bool:
+        if p == q:
+            return False
+        dx = q[0] - p[0]
+        dy = q[1] - p[1]
+        if max(abs(dx), abs(dy)) <= 1:
+            return False
+        steps = max(abs(dx), abs(dy))
+        for k in range(1, steps):
+            mx = int(round(p[0] + dx * k / steps))
+            my = int(round(p[1] + dy * k / steps))
+            mc = seg.get((mx, my))
+            if mc is not None and mc.kind == BLOCKED and not is_door(mc):
+                return True
+        return False
+
+    def _snap_warp_door_endpoint(
+        self,
+        segment: int,
+        pos: Cell,
+        move: Optional[str] = None,
+        is_departure: bool = False,
+    ) -> Cell:
         seg = self.segments[segment] if 0 <= segment < len(self.segments) else {}
         if not seg:
             return pos
         c = seg.get(pos)
         if c is not None and is_door(c):
             return pos
+        if is_departure and move in DIRECTIONS:
+            mdx, mdy = DIRECTIONS[move]
+            for k in range(1, MAX_STEP_FILL + 2):
+                cand = (pos[0] + mdx * k, pos[1] + mdy * k)
+                if self._blocked_barrier_between(seg, pos, cand):
+                    break
+                d_cand = self._door_at(segment, cand)
+                if (
+                    d_cand in seg
+                    and is_door(seg[d_cand])
+                    and max(abs(d_cand[0] - cand[0]), abs(d_cand[1] - cand[1])) <= DOOR_REACH
+                    and not self._blocked_barrier_between(seg, pos, d_cand)
+                ):
+                    return d_cand
         d = self._door_at(segment, pos)
-        if d != pos and d in seg and is_door(seg[d]) and max(abs(d[0] - pos[0]), abs(d[1] - pos[1])) <= DOOR_SNAP_REACH:
+        if (
+            d != pos
+            and d in seg
+            and is_door(seg[d])
+            and max(abs(d[0] - pos[0]), abs(d[1] - pos[1])) <= DOOR_SNAP_REACH
+            and not self._blocked_barrier_between(seg, pos, d)
+        ):
+            if (
+                is_departure
+                and move in DIRECTIONS
+                and max(abs(d[0] - pos[0]), abs(d[1] - pos[1])) > DOOR_REACH
+            ):
+                mdx, mdy = DIRECTIONS[move]
+                if ((d[0] - pos[0]) * mdx + (d[1] - pos[1]) * mdy) < 0:
+                    return pos
             return d
         return pos
 
@@ -1939,8 +2008,8 @@ class GlobalMap(StrategistArtifact):
         dep = self.pos if departure_pos is None else departure_pos
         move = self.fade_direction if self.fade_direction in DIRECTIONS else None
         if not self._is_scripted_cutscene_warp(self.segment, dep, segment, pos, move):
-            dep = self._snap_warp_door_endpoint(self.segment, dep)
-            pos = self._snap_warp_door_endpoint(segment, pos)
+            dep = self._snap_warp_door_endpoint(self.segment, dep, move=move, is_departure=True)
+            pos = self._snap_warp_door_endpoint(segment, pos, move=move, is_departure=False)
         if move is None:
             seg_a = self.segments[self.segment] if 0 <= self.segment < len(self.segments) else {}
             seg_b = self.segments[segment] if 0 <= segment < len(self.segments) else {}
@@ -2454,6 +2523,17 @@ class GlobalMap(StrategistArtifact):
         self.stats["merged"] += 1
 
     def _clean_warps(self) -> None:
+        trail_transitions: Dict[int, Tuple[int, Cell, int, Cell]] = {}
+        trail_list = getattr(self, "trail", None) or ()
+        for i in range(len(trail_list) - 1):
+            t1, s1, p1 = trail_list[i]
+            t2, s2, p2 = trail_list[i + 1]
+            if s1 != s2:
+                rs1, rp1 = self.resolve(s1, p1)
+                rs2, rp2 = self.resolve(s2, p2)
+                if rs1 != rs2 and 0 <= t2 - t1 <= 20:
+                    for step_k in range(t1, t2 + 1):
+                        trail_transitions[step_k] = (rs1, rp1, rs2, rp2)
         new_warps: List[Tuple[int, int, Cell, int, Cell]] = []
         new_moves: List[Optional[str]] = []
         for (t, a, pa, b, pb), m in zip(self.warps, self.warp_moves):
@@ -2461,9 +2541,45 @@ class GlobalMap(StrategistArtifact):
             rb, rpb = self.resolve(b, pb)
             if ra == rb:
                 continue
+            tr = trail_transitions.get(t)
+            if tr is not None:
+                rs1, rp1, rs2, rp2 = tr
+                if rs1 == ra and rs2 == rb:
+                    seg_a = self.segments[ra] if 0 <= ra < len(self.segments) else {}
+                    seg_b = self.segments[rb] if 0 <= rb < len(self.segments) else {}
+                    if rp1 != rpa and seg_a:
+                        d_rp1 = self._door_at(ra, rp1)
+                        if (
+                            (
+                                d_rp1 in seg_a
+                                and is_door(seg_a[d_rp1])
+                                and max(abs(d_rp1[0] - rp1[0]), abs(d_rp1[1] - rp1[1])) <= DOOR_REACH
+                                and max(abs(d_rp1[0] - rpa[0]), abs(d_rp1[1] - rpa[1])) > DOOR_REACH
+                            )
+                            or self._blocked_barrier_between(seg_a, rp1, rpa)
+                        ):
+                            rpa = d_rp1
+                        elif (
+                            m in DIRECTIONS
+                            and max(abs(rpa[0] - rp1[0]), abs(rpa[1] - rp1[1])) > DOOR_REACH
+                            and ((rpa[0] - rp1[0]) * DIRECTIONS[m][0] + (rpa[1] - rp1[1]) * DIRECTIONS[m][1]) < 0
+                        ):
+                            rpa = rp1
+                    if rp2 != rpb and seg_b:
+                        d_rp2 = self._door_at(rb, rp2)
+                        if (
+                            (
+                                d_rp2 in seg_b
+                                and is_door(seg_b[d_rp2])
+                                and max(abs(d_rp2[0] - rp2[0]), abs(d_rp2[1] - rp2[1])) <= DOOR_REACH
+                                and max(abs(d_rp2[0] - rpb[0]), abs(d_rp2[1] - rpb[1])) > DOOR_REACH
+                            )
+                            or self._blocked_barrier_between(seg_b, rp2, rpb)
+                        ):
+                            rpb = d_rp2
             if not self._is_scripted_cutscene_warp(ra, rpa, rb, rpb, m):
-                rpa = self._snap_warp_door_endpoint(ra, rpa)
-                rpb = self._snap_warp_door_endpoint(rb, rpb)
+                rpa = self._snap_warp_door_endpoint(ra, rpa, move=m, is_departure=True)
+                rpb = self._snap_warp_door_endpoint(rb, rpb, move=m, is_departure=False)
             new_warps.append((t, ra, rpa, rb, rpb))
             new_moves.append(m)
         self.warps, self.warp_moves = new_warps, new_moves
@@ -4035,6 +4151,9 @@ class GlobalMap(StrategistArtifact):
         if max(abs(p[0] - q[0]), abs(p[1] - q[1])) <= DOOR_REACH:
             return True
         if 0 <= segment < len(self.segments) and self.segments[segment]:
+            seg = self.segments[segment]
+            if self._blocked_barrier_between(seg, p, q):
+                return False
             dp, dq = self._door_at(segment, p), self._door_at(segment, q)
             if max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_REACH:
                 return True
@@ -4316,7 +4435,7 @@ class GlobalMap(StrategistArtifact):
     def _segment_refresh_sig(self, si: int) -> Tuple[Any, ...]:
         seg = self.segments[si] if 0 <= si < len(self.segments) else {}
         if not seg:
-            return (0, 0, 0, 0, 0, 0, None)
+            return (0, 0, 0, 0, 0, 0, 0, None)
         visits_si = self.visits[si] if si < len(self.visits) else {}
         blocked_si = self.blocked_cells[si] if si < len(self.blocked_cells) else set()
         moves_si = self.blocked_moves[si] if si < len(self.blocked_moves) else {}
@@ -4324,6 +4443,7 @@ class GlobalMap(StrategistArtifact):
             len(seg),
             sum(c.last_seen for c in seg.values()),
             sum(1 for c in seg.values() if c.kind in (OCCUPIED, UNKNOWN)),
+            sum(1 for c in seg.values() if is_door(c)),
             len(visits_si),
             sum(visits_si.values()) if visits_si else 0,
             len(blocked_si) + len(moves_si),
@@ -4681,10 +4801,15 @@ class GlobalMap(StrategistArtifact):
             changed += self._heal_visited_ground(si)
         if had_outdoor_dirty:
             changed += self._heal_aliased_merged_doors()
+        if dirty_segments or prev_seg_sigs is None:
+            warps_before = list(self.warps)
+            self._clean_warps()
+            if self.warps != warps_before:
+                changed += 1
 
         consolidate_sig = (
             tuple((si, len(seg)) for si, seg in enumerate(self.segments) if seg and si not in self.merged_into),
-            len(self.warps),
+            tuple(self.warps),
             len(self.merged_into),
             len(getattr(self, "defeats", ())),
         )
@@ -4694,7 +4819,7 @@ class GlobalMap(StrategistArtifact):
                 changed += len(merged)
             self._consolidate_sig = (
                 tuple((si, len(seg)) for si, seg in enumerate(self.segments) if seg and si not in self.merged_into),
-                len(self.warps),
+                tuple(self.warps),
                 len(self.merged_into),
                 len(getattr(self, "defeats", ())),
             )
@@ -4746,7 +4871,9 @@ class GlobalMap(StrategistArtifact):
                 (max(abs(ox), abs(oy)), abs(ox) + abs(oy), (pos[0] + ox, pos[1] + oy))
                 for ox in range(-radius, radius + 1)
                 for oy in range(-radius, radius + 1)
-                if (pos[0] + ox, pos[1] + oy) in seg and is_door(seg[(pos[0] + ox, pos[1] + oy)])
+                if (pos[0] + ox, pos[1] + oy) in seg
+                and is_door(seg[(pos[0] + ox, pos[1] + oy)])
+                and not self._blocked_barrier_between(seg, pos, (pos[0] + ox, pos[1] + oy))
             ]
             if not cand:
                 continue
@@ -4783,6 +4910,7 @@ class GlobalMap(StrategistArtifact):
                     p for (s, p), dst in labels.items()
                     if s == ra and dst == rb and p in seg_a and is_door(seg_a[p])
                     and max(abs(p[0] - da[0]), abs(p[1] - da[1])) <= DOOR_SNAP_REACH
+                    and not self._blocked_barrier_between(seg_a, da, p)
                 ]
                 if len(same_a) == 1:
                     da = same_a[0]
@@ -4791,6 +4919,7 @@ class GlobalMap(StrategistArtifact):
                     p for (s, p), dst in labels.items()
                     if s == rb and dst == ra and p in seg_b and is_door(seg_b[p])
                     and max(abs(p[0] - db[0]), abs(p[1] - db[1])) <= DOOR_SNAP_REACH
+                    and not self._blocked_barrier_between(seg_b, db, p)
                 ]
                 if len(same_b) == 1:
                     db = same_b[0]
