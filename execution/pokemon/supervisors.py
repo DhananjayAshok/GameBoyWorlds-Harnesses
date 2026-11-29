@@ -1083,6 +1083,70 @@ class PokemonPlayThroughSupervisor(Supervisor):
             )
         return None
 
+    _NON_MOVEMENT_COORD_SUBGOAL_RE = re.compile(
+        r"\b(?:door(?:way)?s?|entrances?|exits?|mats?|stair(?:s|cases?)?|ladders?|elevators?"
+        r"|talk(?:s|ed|ing)?|speak(?:s|ing)?|spoke|spoken|chat(?:s|ted|ting)?"
+        r"|interact(?:s|ed|ing)?|heal(?:s|ed|ing)?|battl(?:e|es|ed|ing)|fight(?:s|ing)?|fought|challeng(?:e|es|ed|ing)"
+        r"|person|people|npcs?|clerks?|nurses?|attendants?|receptionists?|customers?|patrons?|residents?|trainers?|leaders?"
+        r"|boys?|girls?|man|men|woman|women|gentleman|lady|dialogue|conversations?)\b",
+        re.IGNORECASE,
+    )
+
+    def _is_satisfied_room_reveal_subgoal(self, subgoal: str) -> bool:
+        if not subgoal or not re.search(r"\b(?:reveal|uncover)\b", subgoal, re.IGNORECASE):
+            return False
+        if self._NON_MOVEMENT_COORD_SUBGOAL_RE.search(subgoal):
+            return False
+        if re.search(
+            r"\b(?:item|ball|sign|pc|computer|machine|book|shelf|tv|console|menu|potion)\b",
+            subgoal,
+            re.IGNORECASE,
+        ):
+            return False
+        if self._agent_state() != AgentState.FREE_ROAM or self._is_in_dialogue():
+            return False
+        gmap = self._global_map()
+        place = self._current_map_place()
+        if gmap is None or place is None:
+            return False
+        cur_seg, cur_pos = place
+        if gmap.info(cur_seg).kind in ("outdoors", "cave"):
+            return False
+        if gmap.frontier(cur_seg):
+            return False
+        seg = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else {}
+        s_pos = (0, 0)
+        if self._start_place is not None:
+            s_seg, sp = gmap.resolve(self._start_place[0], self._start_place[1])
+            if s_seg == cur_seg:
+                s_pos = sp
+        m_area = re.search(
+            r"\barea\s+coordinates?\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)",
+            subgoal,
+            re.IGNORECASE,
+        )
+        m_coord = re.search(
+            r"\b(?:to|at|reach(?:ed)?|around|toward|towards)\s*(?:area\s+coordinates?\s*)?\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)",
+            subgoal,
+            re.IGNORECASE,
+        )
+        cands: List[Tuple[int, int]] = []
+        if m_area:
+            cands.append((int(m_area.group(1)), int(m_area.group(2))))
+        if m_coord:
+            tx, ty = int(m_coord.group(1)), int(m_coord.group(2))
+            cands.extend([(tx, ty), (s_pos[0] + tx, s_pos[1] + ty), (cur_pos[0] + tx, cur_pos[1] + ty)])
+            for p_seg, p_pos in getattr(self, "_leg_stops", ()):
+                try:
+                    r_seg, r_pos = gmap.resolve(p_seg, p_pos)
+                    if r_seg == cur_seg:
+                        cands.append((r_pos[0] + tx, r_pos[1] + ty))
+                except Exception:  # noqa: BLE001
+                    pass
+        if cands and not any(c in seg and in_bounds((c[0] - cur_pos[0], c[1] - cur_pos[1])) for c in cands):
+            return False
+        return True
+
     def _unreached_explicit_coordinate_subgoal_note(
         self,
         subgoal: str,
@@ -1095,10 +1159,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return None
         if self._agent_state() != AgentState.FREE_ROAM or self._is_in_dialogue():
             return None
-        if re.search(r"\b(?:door(?:way)?|entrance|exit|mat|stair(?:s|case)?|ladder|talk|speak|interact|heal|battle)\b", subgoal, re.IGNORECASE):
+        if self._NON_MOVEMENT_COORD_SUBGOAL_RE.search(subgoal):
             return None
-        m = re.search(
-            r"\b(?:to|at|reach(?:ed)?)\s*(?:area\s+coordinate\s*)?\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)",
+        m_area = re.search(
+            r"\barea\s+coordinates?\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)",
+            subgoal,
+            re.IGNORECASE,
+        )
+        m = m_area or re.search(
+            r"\b(?:to|at|reach(?:ed)?)\s*(?:area\s+coordinates?\s*)?\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)",
             subgoal,
             re.IGNORECASE,
         )
@@ -1117,6 +1186,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
         visits = gmap.visits[cur_seg] if 0 <= cur_seg < len(getattr(gmap, "visits", ())) else {}
         rel_target = (s_pos[0] + tx, s_pos[1] + ty)
         abs_target = (tx, ty)
+        candidate_targets = {abs_target, rel_target}
+        if not m_area:
+            for p_seg, p_pos in getattr(self, "_leg_stops", ()):
+                try:
+                    r_seg, r_pos = gmap.resolve(p_seg, p_pos)
+                    if r_seg == cur_seg and r_pos != cur_pos:
+                        candidate_targets.add((r_pos[0] + tx, r_pos[1] + ty))
+                except Exception:  # noqa: BLE001
+                    pass
         later_exits_without_exploring = any(
             re.search(r"\b(?:exit\s+mat|leave\s+the\s+building|exit\s+the\s+(?:building|room)|step\s+out)\b", sg, re.IGNORECASE)
             for sg in self.plan[subgoal_index + 1:]
@@ -1128,7 +1206,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         # Check if the coordinate target referenced relative to episode start s_pos is actually BLOCKED (e.g. inside a counter/wall)
         rel_cell = seg.get(rel_target)
         if (
-            s_pos != (0, 0)
+            not m_area
+            and s_pos != (0, 0)
             and cur_pos != rel_target
             and rel_cell is not None
             and rel_cell.kind == BLOCKED
@@ -1137,12 +1216,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 f"the subgoal target ({tx}, {ty}) relative to episode start {s_pos} (area coordinate {rel_target}) "
                 f"is blocked by an obstacle while the player is at area coordinate {cur_pos}"
             )
-        if (
-            cur_pos != abs_target
-            and cur_pos != rel_target
-            and visits.get(abs_target, 0) == 0
-            and visits.get(rel_target, 0) == 0
-        ):
+        reached_any_target = any(
+            cur_pos == cand or visits.get(cand, 0) > 0
+            for cand in candidate_targets
+        )
+        if not reached_any_target and not self._is_satisfied_room_reveal_subgoal(subgoal):
             return (
                 f"the player is at area coordinate {cur_pos} and has not reached the subgoal target ({tx}, {ty})"
             )
@@ -1150,7 +1228,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             later_exits_without_exploring
             and unentered_here
             and not any(
-                re.search(r"\b(?:stair(?:s|case)?|elevator|talk|speak|clerk|attendant|person|npc)\b", sg, re.IGNORECASE)
+                self._NON_MOVEMENT_COORD_SUBGOAL_RE.search(sg)
                 for sg in self.plan[subgoal_index + 1:]
             )
         ):
@@ -3373,6 +3451,16 @@ class PokemonPlayThroughSupervisor(Supervisor):
 
     def _pursue(self, subgoal: str, subgoal_index: int = 0) -> Tuple[str, List[str], int]:
         attempts: List[str] = []
+        if self._total_calls > 0 and self._is_satisfied_room_reveal_subgoal(subgoal):
+            place = self._current_map_place()
+            pos_str = f" at area coordinate {place[1]}" if place is not None else ""
+            note = (
+                f"All reachable map edges in this room are already revealed{pos_str} "
+                f"(0 unexplored edge squares remaining), completing: {subgoal}"
+            )
+            self._note(note)
+            attempts.append(note)
+            return "complete", attempts, subgoal_index
         subgoal_places: List[Tuple[int, Tuple[int, int]]] = []
         start_subgoal_place = self._current_map_place()
         if start_subgoal_place is not None:

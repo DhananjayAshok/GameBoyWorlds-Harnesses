@@ -744,6 +744,16 @@ def is_walkable_pattern_learnable(
     return False
 
 
+def filter_cell_npc_quarter_tags(cell_quarter_tags: Dict[str, str]) -> Dict[str, str]:
+    values = list(cell_quarter_tags.values())
+    if values.count("npc") == 1 and values.count("obstacle") >= 3:
+        return {
+            quarter: ("obstacle" if tag == "npc" else tag)
+            for quarter, tag in cell_quarter_tags.items()
+        }
+    return dict(cell_quarter_tags)
+
+
 def classify_cell_from_quarters(
     cell: Cell,
     quarter_tags: Dict[Cell, Dict[str, str]],
@@ -758,7 +768,7 @@ def classify_cell_from_quarters(
     allow_player_cap: bool = True,
     global_map: Optional[Any] = None,
 ) -> Tuple[str, Tuple[str, ...]]:
-    cell_q = quarter_tags.get(cell, {})
+    cell_q = filter_cell_npc_quarter_tags(quarter_tags.get(cell, {}))
     cell_d = (quarter_descriptions or {}).get(cell, {})
     cell_imgs = (quarter_images or {}).get(cell, {})
     cell_tag_set = set(cell_q.values())

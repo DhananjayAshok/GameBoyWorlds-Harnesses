@@ -561,6 +561,9 @@ class NPCRegistry(StrategistArtifact):
     def _judge_tagged(self, frame: np.ndarray, identified: Dict[Any, Any], segment: int, pos: Cell) -> List[Cell]:
         like = []
         for cell in {(x, y) for (x, y, _), tile in identified.items() if tile.tag == "npc" and (x, y) != (0, 0)}:
+            counts = S.tag_counts(identified, cell)
+            if counts.get("npc", 0) == 1 and counts.get("obstacle", 0) >= 3:
+                continue
             key = (segment, (pos[0] + cell[0], pos[1] + cell[1]))
             if S.sprite_like(frame, cell, self._p["y_offset"]):
                 self.tagged_squares[key] = True

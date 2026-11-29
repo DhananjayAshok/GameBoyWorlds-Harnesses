@@ -13,6 +13,7 @@ from execution.perception.pokemon.navigation import (FURNITURE_OVERHANG_TOP_TAGS
                                                      WALKABLE, Y_RANGE,
                                                      approach_cells,
                                                      describe_target_reachability,
+                                                     filter_cell_npc_quarter_tags,
                                                      in_bounds,
                                                      infer_spatial_patterned_floor_cells,
                                                      is_counter_separator_cell,
@@ -92,6 +93,11 @@ CUTTABLE_OBJECT_PATTERN = re.compile(
 )
 WALKABLE_GROUND_OVERRIDE_PATTERN = re.compile(
     r"^(?:boundary\s+hedge|hedge\s+border|roadside\s+sign)$",
+    re.IGNORECASE,
+)
+DECORATIVE_PROP_OBSTACLE_OVERRIDE_PATTERN = re.compile(
+    r"\b(?:potted\s+plant|flower\s*pot|flowerpot|bicycle\s+display\s+stand"
+    r"|boxed\s+bicycle\s+display|packaged\s+bicycle\s+box|bicycle\s+on\s+display|display\s+bicycle)\b",
     re.IGNORECASE,
 )
 INDOOR_LADDER_SIGN_DESC_PATTERN = re.compile(
@@ -291,6 +297,8 @@ def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional
         return "obstacle"
     if description:
         stripped = description.strip()
+        if tag == "interactable object" and DECORATIVE_PROP_OBSTACLE_OVERRIDE_PATTERN.search(stripped):
+            return "obstacle"
         if tag == "obstacle" and (
             TABLETOP_OBJECT_PATTERN.search(stripped) or CUTTABLE_OBJECT_PATTERN.search(stripped)
         ):
@@ -301,15 +309,16 @@ def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional
 
 
 def filter_cell_warp_quarter_tags(cell_quarter_tags: Dict[str, str]) -> Dict[str, str]:
+    filtered = filter_cell_npc_quarter_tags(cell_quarter_tags)
     warp_counts: Dict[str, int] = {}
-    for tag in cell_quarter_tags.values():
+    for tag in filtered.values():
         if tag in WARP_QUARTER_TAGS:
             warp_counts[tag] = warp_counts.get(tag, 0) + 1
     if not any(count < MIN_WARP_QUARTERS for count in warp_counts.values()):
-        return dict(cell_quarter_tags)
+        return filtered
     return {
         quarter: ("ground" if tag in WARP_QUARTER_TAGS and warp_counts.get(tag, 0) < MIN_WARP_QUARTERS else tag)
-        for quarter, tag in cell_quarter_tags.items()
+        for quarter, tag in filtered.items()
     }
 
 
@@ -916,10 +925,11 @@ class TileRecognizer(StrategistArtifact):
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         for tile in getattr(self, "tiles", ()):
-            new_tag = normalize_tabletop_tag(tile.tag, tile.description, getattr(tile, "image", None))
+            img = getattr(tile, "image", None)
+            new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
             if tile.tag == "sign" and new_tag == "staircase":
                 tile.description = "indoor floor ladder"
-            elif tile.tag == "interactable object" and new_tag == "obstacle":
+            elif tile.tag == "interactable object" and new_tag == "obstacle" and is_plain_tabletop_quarter(tile.tag, tile.description, img):
                 tile.description = "display shelf"
             elif new_tag == "item" and (not tile.description or not ITEM_BALL_DESC_PATTERN.search(tile.description)):
                 tile.description = "Poke Ball on the ground"
@@ -929,10 +939,11 @@ class TileRecognizer(StrategistArtifact):
     @update
     def _add_tiles(self, tiles: List[Tile]) -> None:
         for tile in tiles:
-            new_tag = normalize_tabletop_tag(tile.tag, tile.description, getattr(tile, "image", None))
+            img = getattr(tile, "image", None)
+            new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
             if tile.tag == "sign" and new_tag == "staircase":
                 tile.description = "indoor floor ladder"
-            elif tile.tag == "interactable object" and new_tag == "obstacle":
+            elif tile.tag == "interactable object" and new_tag == "obstacle" and is_plain_tabletop_quarter(tile.tag, tile.description, img):
                 tile.description = "display shelf"
             elif new_tag == "item" and (not tile.description or not ITEM_BALL_DESC_PATTERN.search(tile.description)):
                 tile.description = "Poke Ball on the ground"
