@@ -19,11 +19,13 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_camera_scroll_change,
                                                  is_cutscene_frame_changing,
                                                  is_screen_wide_cutscene_change,
+                                                 is_bottom_dialogue_text_changing,
                                                  is_empty_battle_bag_menu, is_evolution_screen,
                                                  is_false_overworld_menu_state,
                                                  is_gen1_item_list_screen, is_move_selection_screen,
                                                  is_no_pp_dialogue_frame, is_overworld_confirmation_subbox,
                                                  is_overworld_menu_or_ui_screen, is_overworld_pack_menu,
+                                                 read_overworld_confirmation_subbox_options,
                                                  is_pack_action_subbox_screen, is_pack_item_list_screen,
                                                  is_pack_screen, is_party_menu_screen,
                                                  has_party_subbox,
@@ -415,10 +417,27 @@ class InteractionExecutor(PolicyExecutor):
     CARDINAL_DIRECTIONS = {cell: name for name, cell in CheckInteractionAction.cardinals.items()}
     MAX_ALIGN_STEPS = 10
 
-    def __init__(self, env, task, max_steps: int = 3, identified=None, cell_kinds=None, people_fn=None, **kwargs):
+    def __init__(
+        self,
+        env,
+        task,
+        max_steps: int = 3,
+        identified=None,
+        cell_kinds=None,
+        people_fn=None,
+        party_state: Optional[PartyInventoryState] = None,
+        episode_task: Optional[str] = None,
+        guidance: Optional[str] = None,
+        subgoal: Optional[str] = None,
+        **kwargs,
+    ):
         self.identified = identified
         self.cell_kinds = cell_kinds
         self.people_fn = people_fn
+        self._party_state = party_state
+        self._episode_task = episode_task
+        self._guidance = guidance
+        self._subgoal = subgoal
         self.check_result: Optional[dict] = None
         self.dialogue_text: Optional[str] = None
         self.dialogue_crops: List[Any] = []
@@ -463,30 +482,170 @@ class InteractionExecutor(PolicyExecutor):
         )
         return state
 
-    def _task_allows_affirmative_confirmation(self) -> bool:
-        raw = self._task or ""
-        return not bool(
+    def _combined_task_context(self) -> str:
+        return " ".join(
+            part.strip()
+            for part in (self._task, self._subgoal, self._episode_task, self._guidance)
+            if part and str(part).strip()
+        )
+
+    def _task_allows_affirmative_confirmation(self, frame: Optional[np.ndarray] = None) -> bool:
+        raw_local = " ".join(part for part in (self._task, self._subgoal) if part)
+        if re.search(
+            r"\b(?:select\s+no|choose\s+no|say\s+no|decline|refuse|cancel)\b",
+            raw_local,
+            re.IGNORECASE,
+        ):
+            return False
+        return not self._should_decline_interaction_prompt(frame)
+
+    def _is_trade_offer_dialogue(self, frame: Optional[np.ndarray] = None) -> Tuple[bool, Optional[str]]:
+        fr = self._current_frame() if frame is None else frame
+        l1, l2 = read_dialogue_box_lines(fr, tx_start=1, tx_end=15) if fr is not None else ("", "")
+        combined = f"{l1} {l2}".strip()
+        m_for = re.search(
+            r"\b(?:trade\s+)?your\s+([A-Z][A-Z0-9♀♂.'-]{2,11})\s+for\s+(?:my\s+)?([A-Z][A-Z0-9♀♂.'-]{2,11})\b",
+            combined,
+            re.IGNORECASE,
+        )
+        if m_for:
+            return True, m_for.group(1).strip().upper()
+        if re.search(r"\btrade\b", combined, re.IGNORECASE):
+            return True, None
+        return False, None
+
+    def _should_decline_interaction_prompt(self, frame: Optional[np.ndarray] = None) -> bool:
+        fr = self._current_frame() if frame is None else frame
+        opts = read_overworld_confirmation_subbox_options(fr) if fr is not None else None
+        raw_local = " ".join(part for part in (self._task, self._subgoal) if part)
+        raw_all = self._combined_task_context()
+        if re.search(
+            r"\b(?:select\s+no|choose\s+no|say\s+no|decline|refuse|cancel)\b",
+            raw_local,
+            re.IGNORECASE,
+        ):
+            return True
+        is_trade, requested_species = self._is_trade_offer_dialogue(fr)
+        if is_trade:
+            if re.search(
+                r"\b(?:decline|refuse|do\s+not\s+want|cannot\s+complete|close\s+the\s+dialogue)\b",
+                raw_all,
+                re.IGNORECASE,
+            ):
+                return True
+            explicitly_wants_trade = bool(
+                re.search(
+                    r"\b(?:accept|complete|perform|make)\s+(?:the\s+)?trade\b|\btrade\s+(?:your|our|the)\b",
+                    " ".join(part for part in (self._task, self._subgoal, self._episode_task) if part),
+                    re.IGNORECASE,
+                )
+            )
+            if not explicitly_wants_trade:
+                return True
+            if requested_species and self._party_state is not None:
+                known_holders = {
+                    str(h).strip().upper()
+                    for h in (getattr(self._party_state, "learned_move_holders", None) or {}).values()
+                    if h
+                }
+                if known_holders and not any(
+                    h.startswith(requested_species) or requested_species.startswith(h)
+                    for h in known_holders
+                ):
+                    return True
+        if opts == ("HEAL", "CANCEL") and self._party_state is not None:
+            wants_heal = bool(
+                re.search(r"\b(?:heal|restore|rest)\b", raw_local or (self._episode_task or ""), re.IGNORECASE)
+            )
+            cur_hp = getattr(self._party_state, "last_battle_hp", None)
+            already_full = (
+                getattr(self._party_state, "fought_since_heal", 0) <= 0
+                and getattr(self._party_state, "active_pokemon_status", None) is None
+                and not getattr(self._party_state, "zero_pp_moves", None)
+                and (cur_hp is None or cur_hp[0] >= cur_hp[1])
+            )
+            if already_full and not wants_heal:
+                return True
+        return False
+
+    def _task_wants_shop_or_menu_selection(self) -> bool:
+        raw = " ".join(part for part in (self._task, self._subgoal, self._episode_task) if part)
+        return bool(
             re.search(
-                r"\b(?:select\s+no|choose\s+no|say\s+no|decline|refuse|cancel)\b",
+                r"\b(?:buy|purchase|sell|shop|mart|heal|deposit|withdraw|pc|describe|badge\s+description)\b",
                 raw,
                 re.IGNORECASE,
             )
         )
 
-    def _confirm_interaction_prompt_if_applicable(self, records: List[EnvironmentStepRecord]) -> AgentState:
+    def _settle_mid_interaction_typewriter(self, records: List[EnvironmentStepRecord]) -> None:
+        for _ in range(16):
+            if self._last_terminated or self._last_truncated:
+                return
+            if self._agent_state() != AgentState.IN_MENU:
+                return
+            cur_frame = self._current_frame()
+            if not has_bottom_dialogue_box(cur_frame):
+                return
+            w_before, w_after = self._step_wait_record(records)
+            if self._last_terminated or self._last_truncated or self._agent_state() != AgentState.IN_MENU:
+                return
+            l1, l2 = read_dialogue_box_lines(w_after)
+            if not is_bottom_dialogue_text_changing(w_before, w_after) and (l1 or l2):
+                return
+
+    def _dismiss_unrequested_interaction_menu(self, records: List[EnvironmentStepRecord]) -> AgentState:
         state = self._agent_state()
         if (
             state != AgentState.IN_MENU
             or self._last_terminated
             or self._last_truncated
-            or not self._task_allows_affirmative_confirmation()
+            or self._task_wants_shop_or_menu_selection()
         ):
             return state
         frame = self._current_frame()
-        if not is_overworld_confirmation_subbox(frame):
+        if (
+            not has_bottom_dialogue_box(frame)
+            or not has_menu_cursor(frame)
+            or is_overworld_confirmation_subbox(frame)
+            or is_party_menu_screen(frame)
+            or is_pack_screen(frame)
+            or is_start_menu_screen(frame)
+            or is_battle_screen(frame)
+        ):
             return state
-        confirm_rec = self._take_action(MenuAction, menu_action="confirm")
-        records.append(confirm_rec)
+        for _ in range(4):
+            if self._last_terminated or self._last_truncated or self._agent_state() != AgentState.IN_MENU:
+                break
+            cur_frame = self._current_frame()
+            if not has_bottom_dialogue_box(cur_frame):
+                break
+            back_rec = self._take_action(MenuAction, menu_action="back")
+            records.append(back_rec)
+            if self._last_terminated or self._last_truncated:
+                return self._agent_state()
+            if self._agent_state() == AgentState.IN_MENU and has_bottom_dialogue_box(self._current_frame()):
+                if is_bottom_dialogue_text_changing(back_rec.frame_before, back_rec.frame_after) or (
+                    read_dialogue_box_lines(back_rec.frame_after) == ("", "")
+                ):
+                    self._settle_mid_interaction_typewriter(records)
+        state = self._agent_state()
+        if state == AgentState.FREE_ROAM:
+            self._wait_for_interaction(records, settle_wait=INTERACT_POST_DIALOGUE_SETTLE_WAIT)
+            if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
+                self._advance_interaction_overlay(records)
+        return self._agent_state()
+
+    def _confirm_interaction_prompt_if_applicable(self, records: List[EnvironmentStepRecord]) -> AgentState:
+        state = self._agent_state()
+        if state != AgentState.IN_MENU or self._last_terminated or self._last_truncated:
+            return state
+        frame = self._current_frame()
+        if not is_overworld_confirmation_subbox(frame):
+            return self._dismiss_unrequested_interaction_menu(records)
+        menu_act = "back" if self._should_decline_interaction_prompt(frame) else "confirm"
+        act_rec = self._take_action(MenuAction, menu_action=menu_act)
+        records.append(act_rec)
         if self._last_terminated or self._last_truncated:
             return self._agent_state()
         state = self._agent_state()
@@ -6325,6 +6484,92 @@ Press: <one of up, down, left, right, confirm, back>
             return False
         return True
 
+    def _should_settle_mid_menu_typewriter_dialogue(
+        self,
+        before_frame: np.ndarray,
+        after_frame: np.ndarray,
+        press: str,
+    ) -> bool:
+        if press not in ("confirm", "back"):
+            return False
+        if not (has_bottom_dialogue_box(before_frame) and has_bottom_dialogue_box(after_frame)):
+            return False
+        if not has_menu_cursor(after_frame):
+            return False
+        if (
+            is_pack_screen(after_frame)
+            or is_party_menu_screen(after_frame)
+            or is_gen1_item_list_screen(after_frame)
+            or is_item_use_subbox_screen(after_frame)
+            or has_quantity_selector_box(after_frame)
+            or is_overworld_confirmation_subbox(after_frame)
+            or is_battle_screen(after_frame)
+        ):
+            return False
+        if (
+            read_menu_cursor_item_name(before_frame) != read_menu_cursor_item_name(after_frame)
+            and read_dialogue_box_lines(after_frame) != ("", "")
+        ):
+            return False
+        return is_bottom_dialogue_text_changing(before_frame, after_frame) or (
+            read_dialogue_box_lines(before_frame) != ("", "")
+            and read_dialogue_box_lines(after_frame) == ("", "")
+        )
+
+    def _settle_mid_menu_typewriter_dialogue(self, initial_before_frame: np.ndarray, press: str) -> bool:
+        initial_lines = read_dialogue_box_lines(initial_before_frame)
+        initial_cursor = read_menu_cursor_item_name(initial_before_frame)
+        settled_any = False
+        for _ in range(4):
+            for _ in range(16):
+                if self._last_terminated or self._last_truncated:
+                    return settled_any
+                cur_frame = self._get_state()["core"]["current_frame"]
+                if self._effective_menu_state(cur_frame) != AgentState.IN_MENU:
+                    return True
+                if not has_bottom_dialogue_box(cur_frame):
+                    return True
+                wait_rec = self._take_action(WaitAction)
+                drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+                settled_any = True
+                if self._last_terminated or self._last_truncated:
+                    return True
+                after_wait = self._get_state()["core"]["current_frame"]
+                if self._effective_menu_state(after_wait) != AgentState.IN_MENU or not has_bottom_dialogue_box(after_wait):
+                    return True
+                l1, l2 = read_dialogue_box_lines(after_wait)
+                if not is_bottom_dialogue_text_changing(wait_rec.frame_before, wait_rec.frame_after) and (l1 or l2):
+                    break
+            cur_frame = self._get_state()["core"]["current_frame"]
+            if self._effective_menu_state(cur_frame) != AgentState.IN_MENU or not has_bottom_dialogue_box(cur_frame):
+                return True
+            if (
+                not has_menu_cursor(cur_frame)
+                or has_quantity_selector_box(cur_frame)
+                or is_overworld_confirmation_subbox(cur_frame)
+                or is_party_menu_screen(cur_frame)
+                or is_pack_screen(cur_frame)
+            ):
+                break
+            cur_lines = read_dialogue_box_lines(cur_frame)
+            cur_cursor = read_menu_cursor_item_name(cur_frame)
+            if cur_cursor != initial_cursor or cur_lines == initial_lines or cur_lines == ("", ""):
+                break
+            adv_rec = self._take_action(MenuAction, menu_action=press)
+            drop_prefix_crops(captured_dialogue_crops([adv_rec]), self.dialogue_crops)
+            settled_any = True
+            if self._last_terminated or self._last_truncated:
+                return True
+            after_adv = self._get_state()["core"]["current_frame"]
+            if self._effective_menu_state(after_adv) != AgentState.IN_MENU or not has_bottom_dialogue_box(after_adv):
+                return True
+            if not (
+                is_bottom_dialogue_text_changing(adv_rec.frame_before, adv_rec.frame_after)
+                or read_dialogue_box_lines(after_adv) == ("", "")
+            ):
+                break
+        return settled_any
+
     def _settle_menu_dialogue(self) -> None:
         stalled_dismisses = 0
         for _ in range(self.MAX_MENU_DIALOGUE_SETTLE_STEPS):
@@ -6702,6 +6947,18 @@ Press: <one of up, down, left, right, confirm, back>
             if state != AgentState.IN_MENU:
                 code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
                 return self._finish(code, reason)
+            if self._should_settle_mid_menu_typewriter_dialogue(frame, after_frame, press):
+                self._settle_mid_menu_typewriter_dialogue(frame, press)
+                if self._last_terminated:
+                    return self._finish(MENU_TERMINATED, "terminated")
+                if self._last_truncated:
+                    return self._finish(MENU_TRUNCATED, "truncated")
+                after_frame = self._get_state()["core"]["current_frame"]
+                self.press_outcomes[-1] = f"{press} (settled menu dialogue)"
+                state = self._effective_menu_state(after_frame)
+                if state != AgentState.IN_MENU:
+                    code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
+                    return self._finish(code, reason)
             if self._should_settle_menu_dialogue(frame, after_frame, press):
                 self._settle_menu_dialogue()
                 if self._last_terminated:

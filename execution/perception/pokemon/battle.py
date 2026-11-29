@@ -1812,6 +1812,18 @@ def is_gen1_item_list_screen(frame: np.ndarray) -> bool:
         for tx in (13, 14, 15)
     ):
         return False
+    if has_bottom_dialogue_box(img):
+        has_top_right_ui_border = (
+            sum(
+                is_horizontal_border_tile(img[0:TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+                for tx in range(12, 19)
+            ) >= 3
+            and is_vertical_border_tile(img[TILE_SIZE:2 * TILE_SIZE, 10 * TILE_SIZE:11 * TILE_SIZE])
+        )
+        if not has_top_right_ui_border:
+            l1, l2 = read_dialogue_box_lines(img)
+            if (l1 or l2) and not is_tm_hm_startup_dialogue_frame(img):
+                return False
     return True
 
 
@@ -2591,22 +2603,22 @@ def read_party_menu_compatibility(frame: np.ndarray) -> List[Tuple[int, str, Opt
     return out
 
 
-def is_overworld_confirmation_subbox(frame: np.ndarray) -> bool:
-    """Return True if a 2-option YES/NO or HEAL/CANCEL confirmation sub-box is open over an overworld bottom dialogue box with the cursor on the top affirmative option."""
+def read_overworld_confirmation_subbox_options(frame: np.ndarray) -> Optional[Tuple[str, str]]:
+    """Return (top_option, bottom_option) when a 2-option YES/NO or HEAL/CANCEL confirmation sub-box is open over an overworld bottom dialogue box with the cursor on the top affirmative option, or None."""
     if frame is None:
-        return False
+        return None
     img = _grey_frame(frame)
     if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
+        return None
     if not has_bottom_dialogue_box(img):
-        return False
+        return None
     if (
         is_party_menu_screen(img)
         or is_pack_screen(img)
         or is_start_menu_screen(img)
         or is_gen1_item_list_screen(img)
     ):
-        return False
+        return None
     for cursor_ty in (7, 8, 9):
         for cursor_tx in range(11, 17):
             if not is_cursor_tile(
@@ -2621,8 +2633,28 @@ def is_overworld_confirmation_subbox(frame: np.ndarray) -> bool:
                 else ""
             )
             if (top_opt == "YES" and bot_opt == "NO") or (top_opt == "HEAL" and bot_opt == "CANCEL"):
-                return True
-    return False
+                return (top_opt, bot_opt)
+    return None
+
+
+def is_overworld_confirmation_subbox(frame: np.ndarray) -> bool:
+    """Return True if a 2-option YES/NO or HEAL/CANCEL confirmation sub-box is open over an overworld bottom dialogue box with the cursor on the top affirmative option."""
+    return read_overworld_confirmation_subbox_options(frame) is not None
+
+
+def is_bottom_dialogue_text_changing(earlier: Optional[np.ndarray], later: Optional[np.ndarray]) -> bool:
+    """Return True if the text ink region inside the bottom dialogue box (excluding the right-hand blinking prompt arrow) changed between two frames."""
+    if earlier is None or later is None:
+        return False
+    if not (has_bottom_dialogue_box(earlier) and has_bottom_dialogue_box(later)):
+        return False
+    g0 = _grey_frame(earlier)
+    g1 = _grey_frame(later)
+    if g0.shape[0] < 136 or g0.shape[1] < 128 or g1.shape[0] < 136 or g1.shape[1] < 128:
+        return False
+    m0 = g0[104:136, 8:128] < 180
+    m1 = g1[104:136, 8:128] < 180
+    return int((m0 != m1).sum()) >= 6
 
 
 def read_move_learning_dialogue_status(frame: np.ndarray) -> Optional[Tuple[str, str, str]]:

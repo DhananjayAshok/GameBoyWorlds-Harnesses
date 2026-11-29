@@ -1303,8 +1303,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
             log_error(f"Unknown executor tag {tag!r}. Options: {list(self.EXECUTORS)}",
                       self._parameters)
         run_kwargs = dict(self._executor_kwargs)
-        if tag in ("combat", "menu"):
+        if tag in ("combat", "menu", "interaction", "dialogue"):
             run_kwargs.setdefault("party_state", self.party_state)
+        if tag in ("interaction", "dialogue", "menu"):
+            run_kwargs.setdefault("episode_task", self._task)
+            run_kwargs.setdefault("guidance", self._guidance)
+            run_kwargs.setdefault("subgoal", getattr(self, "_active_subgoal", None))
         run_kwargs.update(executor_kwargs)
         run_kwargs["hint"] = hint
         run_kwargs["allow_self_termination"] = allow_self_termination
@@ -3635,6 +3639,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         return summary, ("MoveOff", mapped_next_arg), next_reasoning
 
     def _pursue(self, subgoal: str, subgoal_index: int = 0) -> Tuple[str, List[str], int]:
+        self._active_subgoal = subgoal
         attempts: List[str] = []
         stop_exit_note = self._should_stop_before_returning_exit_subgoal(subgoal, subgoal_index)
         if stop_exit_note is not None:
