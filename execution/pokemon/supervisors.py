@@ -17,7 +17,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_unrevealed_battle_intro_frame,
                                                  read_battle_hud_hp, read_move_learning_dialogue_status,
                                                  read_pokemon_stats_screen_moves, read_tile_text)
-from execution.perception.pokemon.navigation import (DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE, X_RANGE, Y_RANGE,
+from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE, X_RANGE, Y_RANGE,
                                                      approach_cells, boundary_exit_direction, cell_kinds, compress_path, edge_cells,
                                                      edge_runs, filter_open_lane_edge_cells, format_path_runs,
                                                      in_bounds, is_boundary_exit_direction, is_on_edge,
@@ -3992,6 +3992,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if not is_move_action or not handled.get("succeeded"):
                     failed_attempts += 1
                 continue
+
+            if result["succeeded"] and self._effective_state() == AgentState.FREE_ROAM and not self._env_done():
+                step_before_settle = getattr(getattr(self._env, "_emulator", None), "step_count", None)
                 self._settle_free_roam()
                 step_after_settle = getattr(getattr(self._env, "_emulator", None), "step_count", None)
                 if step_after_settle != step_before_settle:

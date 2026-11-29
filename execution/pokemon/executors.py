@@ -1522,11 +1522,13 @@ class GridMoveExecutor(PolicyExecutor):
             taken == 0
             and record.frame_before is not None
             and record.frame_after is not None
-            and not _sprite_turned(record.frame_before, record.frame_after)
         ):
-            from execution.strategist.pokemon.global_map.registration import register
+            from execution.strategist.pokemon.global_map.registration import _sprite_turned, register
 
-            placed = register(record.frame_before, record.frame_after, direction, 1)
+            if not _sprite_turned(record.frame_before, record.frame_after):
+                placed = register(record.frame_before, record.frame_after, direction, 1)
+            else:
+                placed = None
             if placed is not None and (placed[0][0] * dx + placed[0][1] * dy) > 0:
                 taken = 1
                 self._displacement = (self._displacement[0] + dx, self._displacement[1] + dy)
