@@ -1002,8 +1002,55 @@ def has_gen1_item_box_border(frame: np.ndarray) -> bool:
     return float((inner >= LIGHT_BACKGROUND).mean()) >= 0.70
 
 
+def is_pokemon_stats_screen(frame: np.ndarray) -> bool:
+    """Return True if the screen displays a Generation 1 or Generation 2 Pokemon summary/stats screen."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    poke_name = read_tile_text(img, 1, 9, 19)
+    if len(poke_name) >= 2:
+        p1_stats = sum(
+            1
+            for ty, tok in ((9, "ATTACK"), (11, "DEFENSE"), (13, "SPEED"), (15, "SPECIAL"))
+            if tok in read_tile_text(img, ty, 1, 10)
+        )
+        status_hdr = "STATUS" in read_tile_text(img, 6, 9, 19)
+        exp_hdr = "EXP" in read_tile_text(img, 3, 9, 19) or "LEVEL UP" in read_tile_text(img, 5, 9, 19)
+        if p1_stats >= 2 or (p1_stats >= 1 and status_hdr) or exp_hdr:
+            return True
+    stat_hits = 0
+    for ty in range(2, 17):
+        row_txt = read_tile_text(img, ty, 0, 20)
+        if any(k in row_txt for k in ("ATTACK", "DEFENSE", "SPEED", "SPECIAL", "SPCL", "EXP POINTS", "LEVEL UP")):
+            stat_hits += 1
+    return stat_hits >= 2
+
+
+def read_pokemon_stats_screen_moves(frame: np.ndarray) -> Optional[Tuple[str, List[str]]]:
+    """Return (pokemon_name, move_names) when a Pokemon stats/moves summary screen is open and displays learned moves, or None."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return None
+    poke_name = read_tile_text(img, 1, 9, 19)
+    exp_hdr = read_tile_text(img, 3, 9, 19)
+    lvl_hdr = read_tile_text(img, 5, 9, 19)
+    if len(poke_name) >= 2 and ("EXP" in exp_hdr or "LEVEL UP" in lvl_hdr):
+        moves: List[str] = []
+        for ty in (9, 11, 13, 15):
+            mv = read_tile_text(img, ty, 2, 15).strip(" !.?-")
+            if len(mv) >= 3 and re.match(r"^[A-Z][A-Z0-9 -]{2,14}$", mv):
+                moves.append(mv)
+        if moves:
+            return (poke_name, moves)
+    return None
+
+
 def is_overworld_menu_or_ui_screen(frame: np.ndarray) -> bool:
-    """Return True if the screen displays an overworld or full-screen menu/UI layout (party, Pack, Start menu, Gen 1 item list, top box, or modal preview)."""
+    """Return True if the screen displays an overworld or full-screen menu/UI layout (party, Pack, Start menu, Gen 1 item list, Pokemon stats summary, top box, or modal preview)."""
     if frame is None:
         return False
     img = _grey_frame(frame)
@@ -1018,6 +1065,7 @@ def is_overworld_menu_or_ui_screen(frame: np.ndarray) -> bool:
         or is_gen1_item_list_screen(img)
         or is_item_use_subbox_screen(img)
         or has_gen1_item_box_border(img)
+        or is_pokemon_stats_screen(img)
     )
 
 
@@ -2584,23 +2632,24 @@ def read_move_learning_dialogue_status(frame: np.ndarray) -> Optional[Tuple[str,
     l1, l2 = read_dialogue_box_lines(frame, tx_start=1, tx_end=19)
     if not l1 or not l2:
         return None
-    m_learned = re.match(r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+learn(?:ed)?$", l1)
-    if m_learned and re.match(r"^[A-Z][A-Z0-9 -]{2,14}$", l2):
-        return ("learned", m_learned.group(1).strip(), l2.strip())
-    m_knows = re.match(r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+knows$", l1)
-    if m_knows and re.match(r"^[A-Z][A-Z0-9 -]{2,14}$", l2):
-        return ("knows", m_knows.group(1).strip(), l2.strip())
-    m_already = re.match(r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+already$", l1)
+    l2_clean = l2.strip().rstrip("!.?")
+    m_learned = re.match(r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+le(?:a(?:r(?:n(?:e(?:d)?)?)?)?)?$", l1)
+    if m_learned and re.match(r"^[A-Z][A-Z0-9 -]{2,14}$", l2_clean):
+        return ("learned", m_learned.group(1).strip(), l2_clean.strip())
+    m_knows = re.match(r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+kno(?:w(?:s)?)?$", l1)
+    if m_knows and re.match(r"^[A-Z][A-Z0-9 -]{2,14}$", l2_clean):
+        return ("knows", m_knows.group(1).strip(), l2_clean.strip())
+    m_already = re.match(r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+alr(?:e(?:a(?:d(?:y)?)?)?)?$", l1)
     if m_already:
-        m_k2 = re.match(r"^knows\s+([A-Z][A-Z0-9 -]{2,14})$", l2)
+        m_k2 = re.match(r"^knows\s+([A-Z][A-Z0-9 -]{2,14})$", l2_clean)
         if m_k2:
             return ("knows", m_already.group(1).strip(), m_k2.group(1).strip())
-    m_forgot = re.match(r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+forgo(?:t)?$", l1)
-    if m_forgot and re.match(r"^[A-Z][A-Z0-9 -]{2,14}$", l2):
-        return ("forgot", m_forgot.group(1).strip(), l2.strip())
-    m_did_not = re.match(r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+did\s+not$", l1)
+    m_forgot = re.match(r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+fo(?:r(?:g(?:o(?:t)?)?)?)?$", l1)
+    if m_forgot and re.match(r"^[A-Z][A-Z0-9 -]{2,14}$", l2_clean):
+        return ("forgot", m_forgot.group(1).strip(), l2_clean.strip())
+    m_did_not = re.match(r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+did\s+n(?:o(?:t)?)?$", l1)
     if m_did_not:
-        m_dn2 = re.match(r"^learn\s+([A-Z][A-Z0-9 -]{2,14})$", l2)
+        m_dn2 = re.match(r"^learn\s+([A-Z][A-Z0-9 -]{2,14})$", l2_clean)
         if m_dn2:
             return ("did_not_learn", m_did_not.group(1).strip(), m_dn2.group(1).strip())
     return None

@@ -50,9 +50,12 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  read_party_menu_cursor_slot, read_party_menu_hp,
                                                  read_party_menu_level,
                                                  read_party_menu_members, read_party_menu_status,
+                                                 is_pokemon_stats_screen,
                                                  read_move_learning_dialogue_status,
                                                  read_pack_pocket_kind,
-                                                 read_party_move_forget_list, read_quantity_selector_value,
+                                                 read_party_move_forget_list,
+                                                 read_pokemon_stats_screen_moves,
+                                                 read_quantity_selector_value,
                                                  read_tm_hm_pocket_rows)
 from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE, approach_cells,
                                                      boundary_exit_direction, cell_kinds, compress_path,
@@ -4919,6 +4922,12 @@ Press: <one of up, down, left, right, confirm, back>
         )
 
     def _scan_move_learning_frame(self, frame: Optional[np.ndarray]) -> Optional[Tuple[str, str, str]]:
+        if frame is not None and self._party_state is not None:
+            stats_moves = read_pokemon_stats_screen_moves(frame)
+            if stats_moves is not None:
+                st_poke, st_move_list = stats_moves
+                for mv in st_move_list:
+                    self._party_state.record_learned_move(mv, st_poke)
         status_info = read_move_learning_dialogue_status(frame)
         if status_info is None:
             return None
@@ -5322,7 +5331,7 @@ Press: <one of up, down, left, right, confirm, back>
         tm_label: Optional[str] = None,
     ) -> Optional[str]:
         forgotten_move: Optional[str] = None
-        for _ in range(36):
+        for _ in range(72):
             if self._last_terminated or self._last_truncated:
                 return forgotten_move
             cur_frame = self._get_state()["core"]["current_frame"]
@@ -5976,15 +5985,25 @@ Press: <one of up, down, left, right, confirm, back>
             if self._party_state is not None:
                 self._party_state.update_learned_moves_from_text(self.dialogue_text)
             if self._last_move_teaching_outcome is None or self._last_move_teaching_outcome[0] == "did_not_learn":
-                for raw_line in self.dialogue_text.splitlines():
-                    line = raw_line.strip()
+                raw_lines = [ln.strip() for ln in self.dialogue_text.splitlines() if ln.strip()]
+                candidate_lines = list(raw_lines)
+                for i in range(len(raw_lines) - 1):
+                    if re.match(
+                        r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+(?:learn(?:ed)?|(?:already(?:\s+knows)?|knows))$",
+                        raw_lines[i],
+                    ):
+                        candidate_lines.append(f"{raw_lines[i]} {raw_lines[i + 1]}")
+                for line in candidate_lines:
                     m_learn = re.match(
                         r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+(learned|(?:already\s+)?knows)\s+([A-Z][A-Z0-9 -]{2,14})[!.]?$",
                         line,
                     )
                     if m_learn:
                         kind = "learned" if m_learn.group(2).lower() == "learned" else "knows"
-                        self._last_move_teaching_outcome = (kind, m_learn.group(1), m_learn.group(3).strip())
+                        taught_move = m_learn.group(3).strip()
+                        self._last_move_teaching_outcome = (kind, m_learn.group(1), taught_move)
+                        if self._party_state is not None:
+                            self._party_state.record_learned_move(taught_move, m_learn.group(1))
         notes_lines = [f"Presses: {', '.join(self.presses) or 'none'}"]
         if self.dialogue_text:
             notes_lines.append(self.dialogue_text)
@@ -6268,6 +6287,8 @@ Press: <one of up, down, left, right, confirm, back>
             if not (
                 is_pack_screen(cur_frame)
                 or is_gen1_item_list_screen(cur_frame)
+                or is_party_menu_screen(cur_frame)
+                or is_pokemon_stats_screen(cur_frame)
                 or is_start_menu_screen(cur_frame)
             ):
                 return
@@ -6398,6 +6419,7 @@ Press: <one of up, down, left, right, confirm, back>
                     is_pack_screen(frame)
                     or is_gen1_item_list_screen(frame)
                     or is_party_menu_screen(frame)
+                    or is_pokemon_stats_screen(frame)
                     or is_start_menu_screen(frame)
                 ):
                     press = "back"

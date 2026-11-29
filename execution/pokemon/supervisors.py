@@ -16,7 +16,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_party_menu_screen, is_status_heal_item_name,
                                                  is_unrevealed_battle_intro_frame,
                                                  read_battle_hud_hp, read_move_learning_dialogue_status,
-                                                 read_tile_text)
+                                                 read_pokemon_stats_screen_moves, read_tile_text)
 from execution.perception.pokemon.navigation import (DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE, X_RANGE, Y_RANGE,
                                                      approach_cells, boundary_exit_direction, cell_kinds, compress_path, edge_cells,
                                                      edge_runs, filter_open_lane_edge_cells, format_path_runs,
@@ -449,6 +449,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
         return getattr(self.party_state, "learned_moves", [])
 
     def _scan_frame_for_party_move_status(self, frame) -> None:
+        stats_moves = read_pokemon_stats_screen_moves(frame)
+        if stats_moves is not None:
+            st_poke, st_move_list = stats_moves
+            for mv in st_move_list:
+                self.party_state.record_learned_move(mv, st_poke, episode_number=self._episode_number)
         st = read_move_learning_dialogue_status(frame)
         if st is None:
             return
@@ -1742,11 +1747,16 @@ class PokemonPlayThroughSupervisor(Supervisor):
             replan_needed = False
         reached_index = (reached - 1) if (complete and reached is not None) else subgoal_index
         combined_report_text = f"{text}\n{executor_report}"
+        self.party_state.update_learned_moves_from_text(combined_report_text, episode_number=self._episode_number)
         if (
             self._is_unconditional_move_teaching_subgoal(subgoal)
             and "[No move was taught in menu:" in combined_report_text
             and not self._subgoal_target_move_is_learned(subgoal)
             and not re.search(r"\[Move (?:taught|already known) in menu:", combined_report_text, re.IGNORECASE)
+            and not re.search(
+                r"(?:^|\n)\s*[A-Z][A-Z0-9♀♂.'-]{1,10}\s+(?:learned|(?:already\s+)?knows)\s+[A-Z][A-Z0-9 -]{2,14}[!.]?",
+                combined_report_text,
+            )
         ):
             if complete or reached_index > subgoal_index:
                 complete = False

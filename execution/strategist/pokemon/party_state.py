@@ -252,6 +252,14 @@ class PartyInventoryState(StrategistArtifact):
             return False
         if not hasattr(self, "forgotten_moves") or self.forgotten_moves is None:
             self.forgotten_moves = []
+        for ex_f in list(self.forgotten_moves):
+            if ex_f != norm_move:
+                if norm_move.startswith(ex_f):
+                    self.forgotten_moves[self.forgotten_moves.index(ex_f)] = norm_move
+                    break
+                if ex_f.startswith(norm_move):
+                    norm_move = ex_f
+                    break
         if norm_move not in self.forgotten_moves:
             self.forgotten_moves.append(norm_move)
         norm_poke = " ".join(str(pokemon_name or "").strip().strip('!.?"\'').split()).upper()
@@ -304,8 +312,15 @@ class PartyInventoryState(StrategistArtifact):
                 changed = True
             if m_tag.group(1).lower() == "taught":
                 self._consume_tm_by_move_name(taught_move)
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
+        raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        merged_lines: List[str] = list(raw_lines)
+        for i in range(len(raw_lines) - 1):
+            if re.match(
+                r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+(?:forgo(?:t)?|learn(?:ed)?|(?:already(?:\s+knows)?|knows))$",
+                raw_lines[i],
+            ):
+                merged_lines.append(f"{raw_lines[i]} {raw_lines[i + 1]}")
+        for line in merged_lines:
             if not line or line.lower().startswith("presses:") or line.lower().startswith("reasoning:"):
                 continue
             m_forgot = re.match(
@@ -317,12 +332,15 @@ class PartyInventoryState(StrategistArtifact):
                     changed = True
                 continue
             m_learn = re.match(
-                r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+(?:learned|(?:already\s+)?knows)\s+([A-Z][A-Z0-9 -]{2,14})[!.]?$",
+                r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+(learned|(?:already\s+)?knows)\s+([A-Z][A-Z0-9 -]{2,14})[!.]?$",
                 line,
             )
             if m_learn:
-                if self.record_learned_move(m_learn.group(2), m_learn.group(1), episode_number=episode_number):
+                taught_move = m_learn.group(3).strip().upper()
+                if self.record_learned_move(taught_move, m_learn.group(1), episode_number=episode_number):
                     changed = True
+                if m_learn.group(2).lower() == "learned":
+                    self._consume_tm_by_move_name(taught_move)
                 continue
             m_field = re.match(
                 r"^(?!Enemy\b|Wild\b|Foe\b)([A-Z][A-Z0-9♀♂.'-]{1,10})\s+used\s+"
