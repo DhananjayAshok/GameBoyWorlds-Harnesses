@@ -2518,7 +2518,7 @@ class CombatExecutor(PolicyExecutor):
 The image is the current battle screen.
 [HISTORY]
 Choose what to do next:
-- fight: attack, and say which of the four moves to use (1 is the top one; use your strongest non-resisted damaging move with PP left rather than non-damaging accuracy/stat moves against lower-level opponents you can defeat directly, and prefer STAB damaging moves over low-power non-STAB utility HMs like CUT when neither is resisted; if the opponent is using an escalating multi-turn attack like ROLLOUT or FURY CUTTER that doubles in power each consecutive hit and you cannot knock it out in one hit, use an accuracy-lowering move like SMOKESCREEN, SAND-ATTACK, or FLASH immediately if available and not yet applied; if a move was already shown to be "not very effective" or had no effect against the current opponent and another damaging move with PP left is available that is not resisted, switch to that non-resisted damaging move rather than repeating the resisted move, even if a general battle tip prefers the resisted move)
+- fight: attack, and say which of the four moves to use (1 is the top one; use your strongest non-resisted damaging move with PP left rather than non-damaging accuracy/stat moves against lower-level opponents you can defeat directly, and prefer STAB damaging moves over low-power non-STAB utility HMs like CUT when neither is resisted; if your battle instructions or a note below recommend using BIDE against the current opponent—or the opponent boosts its Defense or deals heavy damage while your HP is at or above 50% of max HP and the opponent is not at critical red HP—use BIDE immediately while your HP is still high enough to absorb hits and return 2x fixed damage rather than defaulting to a basic physical attack like Scratch or Tackle; if the opponent is using an escalating multi-turn attack like ROLLOUT or FURY CUTTER that doubles in power each consecutive hit and you cannot knock it out in one hit, use an accuracy-lowering move like SMOKESCREEN, SAND-ATTACK, or FLASH immediately if available and not yet applied; if a move was already shown to be "not very effective" or had no effect against the current opponent and another damaging move with PP left is available that is not resisted, switch to that non-resisted damaging move rather than repeating the resisted move, even if a general battle tip prefers the resisted move)
 - progress: press through battle text, or continue when there is no choice to make
 - run: try to escape. This never works against another trainer
 - bag: open the bag to use an item; choose this in a trainer battle whenever your active Pokemon's HP is at or below 50% of max HP (do not gamble on knocking out a healthy opponent first when your HP is at or below 50%), unless the opponent's HP bar is already at critical red (nearly empty) and you can finish it off immediately on this turn with a damaging move, or the opponent's attack deals as much or more damage per turn than your healing item restores (or leaves you in 1-hit KO range, making bag healing futile/net-negative), or a note below says the bag has no usable item or says not to heal from the bag
@@ -2640,6 +2640,9 @@ Press: <one of up, down, left, right, confirm, back>
         self._immune_moves_for_opponent: Dict[int, str] = {}
         self._opponent_escalating_move: Optional[str] = None
         self._opponent_accuracy_lowered: int = 0
+        self._opponent_defense_boosted: int = 0
+        self._opponent_used_super_effective: bool = False
+        self._used_bide_against_opponent: int = 0
         self._last_opponent_damage: Optional[int] = None
         self._max_opponent_damage: int = 0
         self._last_heal_amount: Optional[int] = None
@@ -2954,9 +2957,82 @@ Press: <one of up, down, left, right, confirm, back>
         self._immune_moves_for_opponent.clear()
         self._opponent_escalating_move = None
         self._opponent_accuracy_lowered = 0
+        self._opponent_defense_boosted = 0
+        self._opponent_used_super_effective = False
+        self._used_bide_against_opponent = 0
         self._last_opponent_damage = None
         self._max_opponent_damage = 0
         self._last_turn_was_net_negative_heal = False
+
+    def _bide_slot(self) -> Optional[int]:
+        for s in sorted(self._move_names):
+            if self._move_names.get(s) == "BIDE" and s not in self._zero_pp_slots:
+                return s
+        return None
+
+    def _task_recommends_bide_for_current_opponent(self) -> bool:
+        task_text = (self._task or "").strip()
+        if not task_text:
+            return False
+        primary = task_text.split("\nYour battle tips:", 1)[0].strip()
+        if not re.search(r"\bbide\b", primary, re.IGNORECASE):
+            return False
+        opp = (self._current_opponent_name or "").strip().upper()
+        if not opp:
+            return True
+        clauses = [
+            c.strip()
+            for c in re.split(
+                r"(?:;\s*|(?<!\bLv)(?<!\bvs)\.\s+|,\s*(?=(?:then|and|when|while|against|for|once)\b)"
+                r"|\b(?:then|and\s+then|and\s+when|and\s+against|and\s+while|and\s+once)\b"
+                r"|\band\s+(?=(?:use|open\s+with|start\s+with|lead\s+with|defeat|finish)\b))",
+                primary,
+                flags=re.IGNORECASE,
+            )
+            if c and c.strip()
+        ]
+        opp_clauses = [c for c in clauses if re.search(rf"\b{re.escape(opp)}\b", c, re.IGNORECASE)]
+        if opp_clauses:
+            return any(re.search(r"\bbide\b", c, re.IGNORECASE) for c in opp_clauses)
+        bide_clauses = [c for c in clauses if re.search(r"\bbide\b", c, re.IGNORECASE)]
+        if bide_clauses and all(
+            re.search(
+                r"\b(?:against|when|on|vs\.?)\s+(?:Lv\.?\s*\d+\s+|L\d+\s+|level\s+\d+\s+)?[A-Z][A-Za-z0-9♀♂.'-]{2,11}\b",
+                c,
+                re.IGNORECASE,
+            )
+            for c in bide_clauses
+        ):
+            return False
+        return True
+
+    def _should_prefer_bide_now(
+        self,
+        cur_hp: Optional[int],
+        max_hp: Optional[int],
+        cur_frame: Optional[np.ndarray],
+    ) -> Optional[int]:
+        bide_slot = self._bide_slot()
+        if bide_slot is None or self._used_bide_against_opponent > 0:
+            return None
+        if cur_frame is not None and is_battle_opponent_critical_hp(cur_frame):
+            return None
+        hp_high_enough = (
+            cur_hp is None
+            or max_hp is None
+            or max_hp <= 0
+            or cur_hp * 2 >= max_hp
+        )
+        can_survive_hit = hp_high_enough or (
+            cur_hp is not None
+            and self._last_opponent_damage is not None
+            and cur_hp > self._last_opponent_damage
+        )
+        if self._task_recommends_bide_for_current_opponent() and (hp_high_enough or self._opponent_defense_boosted > 0):
+            return bide_slot
+        if self._opponent_defense_boosted > 0 and can_survive_hit:
+            return bide_slot
+        return None
 
     def _update_opponent_tracking(self, frame: Optional[np.ndarray] = None, texts: Optional[List[str]] = None) -> None:
         if texts:
@@ -2976,6 +3052,18 @@ Press: <one of up, down, left, right, confirm, back>
                 re.IGNORECASE,
             ):
                 self._opponent_accuracy_lowered += 1
+            if re.search(
+                r"\b(?:Enemy|Wild|Foe)\s+[A-Z0-9♀♂.'-]+(?:'s|’s)?\s+DEFENSE\s+(?:greatly\s+)?rose!|\bused\s+X\s+DEFEND\b",
+                joined,
+                re.IGNORECASE,
+            ):
+                self._opponent_defense_boosted += 1
+            if re.search(
+                r"(?:^|\n)\s*(?!Enemy\b|Wild\b|Foe\b)[A-Z0-9♀♂.'-]+\s+used\s+BIDE!",
+                joined,
+                re.IGNORECASE,
+            ):
+                self._used_bide_against_opponent += 1
         if frame is not None:
             lvl = read_battle_hud_level(frame) or read_party_menu_level(frame)
             if lvl is not None and self._party_state is not None:
@@ -3638,6 +3726,10 @@ Press: <one of up, down, left, right, confirm, back>
                     details.append(f"type: {self._move_types[s]}")
                 if m_name in self.LOW_POWER_UTILITY_HM_MOVES:
                     details.append("low-power utility HM — prefer STAB damaging moves when unresisted")
+                if m_name == "BIDE":
+                    details.append(
+                        "absorbs hits for 2-3 turns and returns 2x fixed damage, bypassing opponent Defense boosts and type resistance"
+                    )
                 if s in self._move_pp:
                     details.append(f"PP: {self._move_pp[s][0]}/{self._move_pp[s][1]}")
                 elif s in self._zero_pp_slots:
@@ -3649,6 +3741,26 @@ Press: <one of up, down, left, right, confirm, back>
                 detail_str = f" [{', '.join(details)}]" if details else ""
                 move_Descs.append(f"Move {s}: {m_name}{detail_str}")
             lines.append(f"Known active Pokemon moves: {'; '.join(move_Descs)}.")
+        bide_pref_slot = self._should_prefer_bide_now(
+            live_hp[0] if live_hp is not None else None,
+            live_hp[1] if live_hp is not None else None,
+            cur_frame,
+        )
+        if bide_pref_slot is not None:
+            opp_label = self._current_opponent_name or "the current opponent"
+            hp_str = f" ({live_hp[0]}/{live_hp[1]} HP)" if live_hp is not None else ""
+            if self._opponent_defense_boosted > 0:
+                lines.append(
+                    f"Note: {opp_label}'s Defense is boosted — physical attacks deal reduced damage, whereas "
+                    f"Move {bide_pref_slot} (BIDE) reflects 2x fixed damage and bypasses Defense boosts; "
+                    f"choose fight with Move: {bide_pref_slot} (BIDE) now."
+                )
+            else:
+                lines.append(
+                    f"Note: Move {bide_pref_slot} (BIDE) is available and recommended against {opp_label} — "
+                    f"while your HP is high{hp_str}, choose fight with Move: {bide_pref_slot} (BIDE) immediately "
+                    f"to absorb incoming hits and return 2x fixed damage (bypassing Defense boosts) before your HP drops too low."
+                )
         if self._opponent_escalating_move and not is_battle_opponent_critical_hp(cur_frame):
             acc_slots = [
                 f"Move {s} ({self._move_names[s]})"
@@ -3916,10 +4028,35 @@ Press: <one of up, down, left, right, confirm, back>
         return move
 
     def _choose_move(self, output: str, *, prompt_if_missing: bool = False) -> Optional[int]:
-        self._scan_move_menu_frame(self._current_frame())
+        cur_frame = self._current_frame()
+        self._scan_move_menu_frame(cur_frame)
+        live_hp = (
+            read_battle_hud_hp(cur_frame)
+            or read_party_menu_hp(cur_frame)
+            or self._last_seen_player_hp()
+        )
+        bide_pref = self._should_prefer_bide_now(
+            live_hp[0] if live_hp is not None else None,
+            live_hp[1] if live_hp is not None else None,
+            cur_frame,
+        )
         move = self._reconcile_move_with_reasoning(parse_int(output, "Move", lo=1, hi=4), output)
         for attempt_idx in range(self.MOVE_ATTEMPTS):
             if move is not None and move not in self._zero_pp_slots:
+                if (
+                    bide_pref is not None
+                    and move != bide_pref
+                    and self._move_names.get(move) in (
+                        "SCRATCH",
+                        "TACKLE",
+                        "POUND",
+                        "CUT",
+                        "GROWL",
+                        "LEER",
+                        "TAIL WHIP",
+                    )
+                ):
+                    return bide_pref
                 return move
             if not (prompt_if_missing and attempt_idx == 0 and move is None):
                 reason = "move has 0 PP left" if (move is not None and move in self._zero_pp_slots) else "no move number"
@@ -4500,6 +4637,8 @@ Press: <one of up, down, left, right, confirm, back>
                         elif move in self._move_pp and self._move_pp[move][0] > 1:
                             self._move_pp[move] = (self._move_pp[move][0] - 1, self._move_pp[move][1])
                         used_move_slot = move
+                        if self._move_names.get(move) == "BIDE":
+                            self._used_bide_against_opponent += 1
                         consecutive_failures = 0
                         presses, dismisses = self._advance_until_decision(turn_records)
                         if self._last_terminated:
@@ -4598,7 +4737,7 @@ Press: <one of up, down, left, right, confirm, back>
                                 pre_pp = self._move_pp.get(move)
                     elif record.action_success == -1:
                         move = parse_int(output, "Move", lo=1, hi=4)
-                        if move is not None and move in self._zero_pp_slots:
+                        if move is not None:
                             move = self._choose_move(output)
                         if move is not None:
                             pre_pp = self._move_pp.get(move)
@@ -4635,6 +4774,8 @@ Press: <one of up, down, left, right, confirm, back>
                             elif move in self._move_pp and self._move_pp[move][0] > 1:
                                 self._move_pp[move] = (self._move_pp[move][0] - 1, self._move_pp[move][1])
                             used_move_slot = move
+                            if self._move_names.get(move) == "BIDE":
+                                self._used_bide_against_opponent += 1
                             presses, dismisses = self._advance_until_decision(turn_records)
                             if self._last_terminated:
                                 return self._fail(BATTLE_TERMINATED, "terminated")
@@ -4926,8 +5067,7 @@ Press: <one of up, down, left, right, confirm, back>
             stats_moves = read_pokemon_stats_screen_moves(frame)
             if stats_moves is not None:
                 st_poke, st_move_list = stats_moves
-                for mv in st_move_list:
-                    self._party_state.record_learned_move(mv, st_poke)
+                self._party_state.record_stats_screen_moves(st_poke, st_move_list)
         status_info = read_move_learning_dialogue_status(frame)
         if status_info is None:
             return None

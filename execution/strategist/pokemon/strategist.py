@@ -871,6 +871,9 @@ class PokemonStrategist:
                 else ""
             )
             parts.append(f"\nBag items currently known: {', '.join(self._known_bag_items)}{complete_note}.")
+        active_moves_str = self.party.format_active_moves()
+        if active_moves_str:
+            parts.append(f"\nActive Pokemon current battle moves: {active_moves_str}.")
         if getattr(self.party, "learned_moves", None):
             formatted_moves = self.party.format_learned_moves()
             parts.append(
@@ -1044,6 +1047,7 @@ class PokemonStrategist:
                         self.party.record_active_level(lvl, episode_number=ep.n)
                     if self.party.is_real_battle_loss(ep):
                         self.party.record_defeat(episode_number=ep.n)
+                    self.party.update_learned_moves_from_text(digest, episode_number=ep.n)
                 if n in keep_from:
                     episodes.append(ep)
             except Exception as e:  # noqa: BLE001

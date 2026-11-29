@@ -452,8 +452,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         stats_moves = read_pokemon_stats_screen_moves(frame)
         if stats_moves is not None:
             st_poke, st_move_list = stats_moves
-            for mv in st_move_list:
-                self.party_state.record_learned_move(mv, st_poke, episode_number=self._episode_number)
+            self.party_state.record_stats_screen_moves(st_poke, st_move_list, episode_number=self._episode_number)
         st = read_move_learning_dialogue_status(frame)
         if st is None:
             return
@@ -1262,6 +1261,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
             self._current_tag = None
 
     def process_executor_return(self, report: ExecutorReport) -> Any:
+        for step_rec in getattr(report, "steps", None) or ():
+            for fr in (getattr(step_rec, "frame_before", None), getattr(step_rec, "frame_after", None)):
+                if fr is not None:
+                    self._scan_frame_for_party_move_status(fr)
         processors = {
             "interaction": self._process_interaction,
             "on_screen_move": self._process_on_screen_move,
@@ -1338,6 +1341,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             and not self._zero_pp_moves
             and not self._known_bag_items
             and not self._learned_moves
+            and not getattr(self.party_state, "active_move_names", None)
         ):
             return ""
         lines: List[str] = []
@@ -1394,6 +1398,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if self._known_bag_items:
             complete_note = " (all bag slots checked)" if self._known_bag_complete else ""
             lines.append(f"Bag items currently known: {', '.join(self._known_bag_items)}{complete_note}.")
+        active_moves_str = self.party_state.format_active_moves()
+        if active_moves_str:
+            lines.append(f"Active Pokemon current battle moves: {active_moves_str}.")
         if self._learned_moves:
             formatted_moves = self.party_state.format_learned_moves()
             lines.append(

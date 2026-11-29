@@ -184,6 +184,7 @@ class PartyInventoryState(StrategistArtifact):
             self.tm_pocket_checked = False
         for it in getattr(self, "items", ()) or ():
             self._register_tm_move_from_label(it)
+        self._reconcile_active_move_slots()
 
     @staticmethod
     def normalize_move_name(move_name: Optional[str]) -> str:
@@ -237,6 +238,7 @@ class PartyInventoryState(StrategistArtifact):
                 self.learned_move_since_defeat = True
         if norm_poke:
             self.learned_move_holders[norm_move] = norm_poke
+        self._reconcile_active_move_slots()
         if episode_number is not None:
             self.last_written = episode_number
         return True
@@ -271,9 +273,84 @@ class PartyInventoryState(StrategistArtifact):
                     self.learned_moves.remove(existing)
                     self.learned_move_holders.pop(existing, None)
                     removed = True
+        if self._reconcile_active_move_slots():
+            removed = True
         if removed and episode_number is not None:
             self.last_written = episode_number
         return removed
+
+    def _reconcile_active_move_slots(self) -> bool:
+        if not getattr(self, "active_move_names", None):
+            return False
+        forgotten = [self.normalize_move_name(f) for f in (getattr(self, "forgotten_moves", None) or ())]
+        forgotten = [f for f in forgotten if f]
+        learned = [self.normalize_move_name(m) for m in (getattr(self, "learned_moves", None) or ())]
+        learned = [m for m in learned if m]
+        changed = False
+        current_vals = set(self.active_move_names.values())
+        unslotted = [
+            m
+            for m in learned
+            if m not in current_vals
+            and not any(m == fg or m.startswith(fg) or fg.startswith(m) for fg in forgotten)
+        ]
+        if forgotten:
+            for slot in sorted(self.active_move_names):
+                cur_m = self.active_move_names.get(slot, "")
+                if cur_m and any(cur_m == fg or cur_m.startswith(fg) or fg.startswith(cur_m) for fg in forgotten):
+                    if unslotted:
+                        replacement = unslotted.pop(0)
+                        self.active_move_names[slot] = replacement
+                        if getattr(self, "active_move_types", None) is not None:
+                            self.active_move_types.pop(slot, None)
+                        changed = True
+        if unslotted and 0 < len(self.active_move_names) < 4:
+            for slot in (1, 2, 3, 4):
+                if slot not in self.active_move_names and unslotted:
+                    self.active_move_names[slot] = unslotted.pop(0)
+                    changed = True
+        return changed
+
+    def record_stats_screen_moves(
+        self,
+        pokemon_name: Optional[str],
+        move_names: Iterable[str],
+        episode_number: Optional[int] = None,
+    ) -> bool:
+        clean_moves = [self.normalize_move_name(mv) for mv in (move_names or ())]
+        clean_moves = [mv for mv in clean_moves if mv][:4]
+        if not clean_moves:
+            return False
+        changed = False
+        for mv in clean_moves:
+            if self.record_learned_move(mv, pokemon_name, episode_number=episode_number):
+                changed = True
+        if not hasattr(self, "active_move_names") or self.active_move_names is None:
+            self.active_move_names = {}
+        if not hasattr(self, "active_move_types") or self.active_move_types is None:
+            self.active_move_types = {}
+        for slot, mv in enumerate(clean_moves, 1):
+            if self.active_move_names.get(slot) != mv:
+                self.active_move_names[slot] = mv
+                self.active_move_types.pop(slot, None)
+                changed = True
+        for extra_slot in [s for s in list(self.active_move_names) if s > len(clean_moves)]:
+            self.active_move_names.pop(extra_slot, None)
+            self.active_move_types.pop(extra_slot, None)
+            changed = True
+        if changed and episode_number is not None:
+            self.last_written = episode_number
+        return changed
+
+    def format_active_moves(self) -> str:
+        if not getattr(self, "active_move_names", None):
+            return ""
+        parts: List[str] = []
+        for slot in sorted(self.active_move_names):
+            name = self.active_move_names[slot]
+            if name:
+                parts.append(f"Move {slot}: {name}")
+        return ", ".join(parts)
 
     def format_learned_moves(self) -> List[str]:
         out: List[str] = []
@@ -350,6 +427,8 @@ class PartyInventoryState(StrategistArtifact):
             if m_field:
                 if self.record_learned_move(m_field.group(2), m_field.group(1), episode_number=episode_number):
                     changed = True
+        if self._reconcile_active_move_slots():
+            changed = True
         return changed
 
     def touch(self, episode_number: Optional[int]) -> None:
