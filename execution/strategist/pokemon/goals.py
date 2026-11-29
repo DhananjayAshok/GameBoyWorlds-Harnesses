@@ -435,12 +435,7 @@ def _should_decide_goal(subtree: GoalSubtree, episode_number: int,
         return False
     if episode_status == "completed":
         since = subtree.root.frontier_since
-        cadence = (
-            min(subgoal_every, 2)
-            if is_broad_area_exploration_goal(subtree.root.description, subtree.root.details)
-            else subgoal_every
-        )
-        if since is None or episode_number - since < cadence:
+        if since is None or episode_number - since < subgoal_every:
             return False
     return True
 

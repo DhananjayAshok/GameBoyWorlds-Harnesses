@@ -2817,14 +2817,60 @@ class PokemonStrategist:
         ]
         replaced_goal = False
         for idx, ln in enumerate(lines):
-            if re.match(r"^\s*-\s*Current\s+Goal\s*:", ln, re.IGNORECASE):
-                lines[idx] = f"- Current Goal: {goal_line}."
+            if re.match(r"^\s*(?:-\s*Current\s+Goal|Goal)\s*:", ln, re.IGNORECASE):
+                prefix = "- Current Goal" if ln.lstrip().startswith("-") else "Goal"
+                lines[idx] = f"{prefix}: {goal_line}."
                 replaced_goal = True
-                break
+            elif re.match(r"^\s*-\s*Location\s*:", ln, re.IGNORECASE):
+                lines[idx] = f"- Location: {place}."
         if not replaced_goal and not lines:
             lines.append(f"- Current Goal: {goal_line}.")
         lines.append(latest_line)
         self.notepad.update("\n".join(lines), episode_number=n)
+
+    def _should_skip_goal_check_vlm(
+        self,
+        record: EpisodeRecord,
+        report: SupervisorReport,
+        conversation_digest: str,
+        new_warps: List[Any],
+    ) -> bool:
+        gmap = self.global_map
+        if not gmap.current:
+            return False
+        subtree = self.goals.frontier()
+        if subtree is None:
+            return True
+        cur_seg, _ = gmap.resolve(gmap.segment, gmap.pos)
+        seg_kind = gmap.info(cur_seg).kind
+        desc_low = (subtree.root.description or "").lower()
+        if is_broad_area_exploration_goal(subtree.root.description, subtree.root.details):
+            if seg_kind == "building":
+                return True
+            if self._prioritized_town_progression_targets() and not gmap.new_entrances(self.guide.towns):
+                return True
+        has_combat = any(
+            getattr(r, "executor_name", None) == CombatExecutor.__name__
+            for r in (getattr(report, "executor_reports", None) or ())
+        )
+        if record.status == "completed" and not conversation_digest.strip() and not has_combat:
+            if seg_kind == "building" and new_warps:
+                parent_seg = gmap.parent(cur_seg)
+                if (
+                    parent_seg is not None
+                    and not gmap.branch_exploration(parent_seg, cur_seg)["exhausted"]
+                    and not any(k in desc_low for k in ("enter the", "step inside"))
+                ):
+                    return True
+            elif seg_kind == "outdoors" and len(new_warps) == 1:
+                from_seg = gmap.resolve(new_warps[0][1][0], (0, 0))[0]
+                if (
+                    gmap.info(from_seg).kind == "building"
+                    and gmap.branch_exploration(cur_seg, from_seg)["exhausted"]
+                    and any(k in desc_low for k in ("visit the city", "obtain badge", "defeat the gym", "reach"))
+                ):
+                    return True
+        return False
     def _update_notepad(self, digest: str, summary: str, n: int) -> None:
         prompt = (self._fill(P.NOTEPAD_UPDATE_PROMPT)
                   .replace("[DIGEST]", digest)
@@ -3048,34 +3094,37 @@ class PokemonStrategist:
         self.global_map.refresh(self.tiles._by_hash)
 
         self._record_party_episode(record)
+        conversation_digest = self._conversation_digest(n)
         if record.status == "lost_battle":
             closed = []
         else:
             self._sync_excursion_goal(n)
-            closed = check_goals(
-                self.goals,
-                report.digest,
-                self.notepad.text,
-                self._vlm_caller,
-                self._game,
-                n,
-                current=self._current_place(),
-                parameters=self._parameters,
-                episode_status=record.status,
-                subgoal_every=self._subgoal_every,
-                explore=self._explore_context_block(),
-                knowledge_block=self._knowledge_context_block(),
-                has_unentered_terminus_door=(self._route_terminus_unentered_door() is not None),
-                has_unvisited_pokecenter_in_area=(self._unvisited_pokemon_center_door_in_area() is not None),
-                has_pending_post_defeat_prep=self._needs_post_gym_defeat_preparation(),
-            )
-            self._sync_excursion_goal(n)
+            if self._should_skip_goal_check_vlm(record, report, conversation_digest, new_warps):
+                closed = []
+            else:
+                closed = check_goals(
+                    self.goals,
+                    report.digest,
+                    self.notepad.text,
+                    self._vlm_caller,
+                    self._game,
+                    n,
+                    current=self._current_place(),
+                    parameters=self._parameters,
+                    episode_status=record.status,
+                    subgoal_every=self._subgoal_every,
+                    explore=self._explore_context_block(),
+                    knowledge_block=self._knowledge_context_block(),
+                    has_unentered_terminus_door=(self._route_terminus_unentered_door() is not None),
+                    has_unvisited_pokecenter_in_area=(self._unvisited_pokemon_center_door_in_area() is not None),
+                    has_pending_post_defeat_prep=self._needs_post_gym_defeat_preparation(),
+                )
+                self._sync_excursion_goal(n)
         summary, town = self._review(report.digest, fallback_summary=supervisor_summary)
         record.summary = summary or record.summary
         town_event = record_new_town(self.guide, town, self._current_place(), n, self._parameters)
         if town_event is not None:
             events.append(town_event)
-        conversation_digest = self._conversation_digest(n)
         extracted = False
         if self._should_extract_knowledge(report, conversation_digest, closed, town_event, record.status, n):
             self._extract_knowledge(report.digest + conversation_digest, before, frame, n)
@@ -3091,9 +3140,7 @@ class PokemonStrategist:
         if (
             record.status == "completed"
             and not extracted
-            and not named_new_segment
             and not new_blocked_moves
-            and not new_warps
             and not closed
             and self.notepad.text.strip()
         ):
