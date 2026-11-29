@@ -2,6 +2,8 @@ from collections import deque
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
+import numpy as np
+
 from execution.game_api import AgentState, WaitAction
 
 from execution.executors import Executor
@@ -21,7 +23,7 @@ from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE,
                                                      approach_cells, boundary_exit_direction, cell_kinds, compress_path, edge_cells,
                                                      edge_runs, filter_open_lane_edge_cells, format_path_runs,
                                                      in_bounds, is_boundary_exit_direction, is_on_edge,
-                                                     parse_all_cells, parse_edge_direction, shortest_path,
+                                                     parse_all_cells, parse_cell, parse_edge_direction, shortest_path,
                                                      verbalize_edges, warp_cells)
 from execution.perception.pokemon.tiles import TileRecognizer, describe_state_screen, verbalize_tiles
 from execution.pokemon.executors import (CombatExecutor, DialogueExecutor, FreeExecutor,

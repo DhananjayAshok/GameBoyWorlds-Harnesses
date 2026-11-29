@@ -3246,7 +3246,8 @@ class PokemonStrategist:
                 ):
                     return True
             elif seg_kind == "outdoors" and len(new_warps) == 1:
-                from_seg = gmap.resolve(new_warps[0][1][0], (0, 0))[0]
+                raw_from = new_warps[0][1]
+                from_seg = gmap.resolve(raw_from[0] if isinstance(raw_from, (tuple, list)) else int(raw_from), (0, 0))[0]
                 if (
                     gmap.info(from_seg).kind == "building"
                     and gmap.branch_exploration(cur_seg, from_seg)["exhausted"]
