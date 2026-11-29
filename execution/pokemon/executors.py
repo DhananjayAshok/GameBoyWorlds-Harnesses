@@ -384,8 +384,8 @@ def settle_overworld_free_roam(
             if saw_fade and has_bottom_location_banner(after_frame):
                 post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
             elif pure_move_settle and not saw_emote_or_dialogue:
-                if fade_now or screen_wide:
-                    post_motion_remaining = max(post_motion_remaining, post_motion_wait)
+                if is_blank_or_fade_frame(after_frame):
+                    post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 2))
                 else:
                     post_motion_remaining = max(post_motion_remaining - 1, 1)
             else:
@@ -1384,49 +1384,7 @@ class GridMoveExecutor(PolicyExecutor):
         identified: Optional[Dict[Any, Any]] = None,
         people: Optional[Dict[Tuple[int, int], str]] = None,
     ) -> bool:
-        from execution.perception.pokemon.navigation import FRONT_TARGET_TAGS, QUARTERS
-
-        cur_facing = getattr(env, "facing", None)
-        if cur_facing == move_direction:
-            return False
-        if cur_facing in DIRECTIONS:
-            check_dirs = [cur_facing]
-        else:
-            check_dirs = [d for d in DIRECTIONS if d != move_direction]
-        gmap = getattr(env, "_map", None)
-        seg = None
-        px = py = 0
-        stat_npcs = set()
-        if gmap is not None and getattr(gmap, "current", None) and getattr(gmap, "pos", None) is not None:
-            try:
-                si, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
-                seg = gmap.current
-                if hasattr(gmap, "stationary_npc_squares"):
-                    stat_npcs = set(gmap.stationary_npc_squares(si))
-            except Exception:  # noqa: BLE001
-                seg = None
-        dx0, dy0 = displacement
-        for d in check_dirs:
-            fdx, fdy = DIRECTIONS[d]
-            if seg is not None:
-                abs_adj = (px + fdx, py + fdy)
-                if abs_adj in stat_npcs:
-                    return True
-                mc = seg.get(abs_adj)
-                if mc is not None and (
-                    getattr(mc, "kind", None) == "occupied"
-                    or bool(set(getattr(mc, "tags", ())) & FRONT_TARGET_TAGS)
-                ):
-                    return True
-            if (dx0, dy0) == (0, 0):
-                rel_adj = (fdx, fdy)
-                if people and rel_adj in people:
-                    return True
-                if identified is not None and (kinds is None or kinds.get(rel_adj) != WALKABLE):
-                    for q in QUARTERS:
-                        t = identified.get((fdx, fdy, q))
-                        if t is not None and getattr(t, "tag", None) in FRONT_TARGET_TAGS:
-                            return True
+        del env, move_direction, displacement, kinds, identified, people
         return False
 
     def _needs_safe_pre_turn(self, direction: str) -> bool:
@@ -1918,7 +1876,7 @@ class OffScreenMoveExecutor(GridMoveExecutor):
 
         include_direct = self._task_targets_front_entity()
         gmap = getattr(self._env, "_map", None)
-        if has_offscreen_front_target(gmap, (0, 0), direction, include_direct=include_direct):
+        if has_offscreen_front_target(gmap, (0, 0), direction, include_direct=include_direct or self._steps_taken > 0):
             return True
         if kinds is None and identified is None:
             kinds, identified = self._live_perception()
@@ -1926,7 +1884,7 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         dx, dy = DIRECTIONS[direction]
         first = (dx, dy)
         second = (2 * dx, 2 * dy)
-        if include_direct and _is_npc_target_cell(first, identified, people):
+        if (include_direct or self._steps_taken > 0) and _is_npc_target_cell(first, identified, people):
             return True
         if kinds is not None and kinds.get(first) == BLOCKED and _is_npc_target_cell(second, identified, people):
             return True
@@ -2327,7 +2285,28 @@ Location: <(x, y) or Not Found>
                 and self._get_state()["pokemon_core"]["agent_state"] == AgentState.FREE_ROAM
                 and not has_bottom_dialogue_box(self._get_state()["core"]["current_frame"])
             ):
+                from execution.perception.pokemon.navigation import _is_npc_target_cell
+
                 dx_d, dy_d = self._displacement
+                shifted_target = (target[0] - dx_d, target[1] - dy_d)
+                _, live_id_block = self._live_perception()
+                live_people_block = self._people_now()
+                if (
+                    self._steps_taken > 0
+                    and abs(shifted_target[0]) + abs(shifted_target[1]) == 1
+                    and _is_npc_target_cell(shifted_target, live_id_block, live_people_block)
+                ):
+                    state = self._settle_free_roam()
+                    if self._last_terminated:
+                        return self._fail(MOVE_TERMINATED, "terminated")
+                    if self._last_truncated:
+                        return self._fail(MOVE_TRUNCATED, "truncated")
+                    interrupted = self._check_post_settle_interruption(state, f"at {self._displacement} adjacent to {target}")
+                    if interrupted is not None:
+                        return interrupted
+                    self.report.termination_reason = "left_screen"
+                    self.report.notes = f"Walked to {self._displacement} adjacent to person at {target}"
+                    return MOVE_OK
                 fallback_map = {
                     (oc[0] - dx_d, oc[1] - dy_d): oc
                     for oc in initial_open

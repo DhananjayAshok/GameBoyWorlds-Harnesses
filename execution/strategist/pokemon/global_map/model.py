@@ -1778,7 +1778,8 @@ class GlobalMap(StrategistArtifact):
         self.lost += 1
         if direction in DIRECTIONS and self.pending is None:
             self.pending = (direction, max_steps, reported)
-        if self.lost < LOST_PATIENCE:
+        patience = 2 if (self.faded and not is_blank_or_fade_frame(frame)) else LOST_PATIENCE
+        if self.lost < patience:
             self.stats["lost_frames"] += 1
             return "lost"
         prev_segment = self.segment
