@@ -2213,7 +2213,8 @@ class NPCRegistry(StrategistArtifact):
             if gmap.info(r_seg).kind != "outdoors":
                 continue
             for d in gmap.door_list(r_seg):
-                if d.get("leads_to") is None and any(
+                leads = d.get("leads_to")
+                if (leads is None or leads > src) and any(
                     abs(c[0] - r_off[0]) + abs(c[1] - r_off[1]) <= 1 for c in d["cells"]
                 ):
                     pruned_unlinked_doors.setdefault(r_seg, set()).add(r_off)
