@@ -15,6 +15,7 @@ from execution.perception.pokemon.battle import (
     has_bottom_location_banner,
     has_modal_preview_box,
     is_battle_screen,
+    is_blank_or_fade_frame,
     is_wavy_scanline_wipe_against,
 )
 from execution.perception.pokemon.grid import GRID_SKIP
