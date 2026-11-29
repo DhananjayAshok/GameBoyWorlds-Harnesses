@@ -2652,7 +2652,7 @@ class GlobalMap(StrategistArtifact):
                                 same_dest = True
                             else:
                                 ov = self.overlap(max(s1, s2), min(s1, s2))
-                                if ov and ov.get("matches", 0) >= 60 and ov.get("agreement", 0.0) >= 0.9:
+                                if ov and ov.get("matches", 0) >= CONSOLIDATE_MIN_CELLS and ov.get("agreement", 0.0) >= 0.9:
                                     same_dest = True
                     if not same_dest:
                         continue
@@ -2678,27 +2678,33 @@ class GlobalMap(StrategistArtifact):
                     ]
                     if nb_grounds:
                         ref = nb_grounds[0]
+                    elif nb_obs:
+                        ref = nb_obs[0]
+                    else:
+                        continue
+                    new_warps = []
+                    for t, a, pa, b, pb in self.warps:
+                        ra, rpa = self.resolve(a, pa)
+                        rb, rpb = self.resolve(b, pb)
+                        hit_a = ra == target and (rpa == aliased or self._door_at(target, rpa) == aliased)
+                        hit_b = rb == target and (rpb == aliased or self._door_at(target, rpb) == aliased)
+                        new_warps.append((
+                            t,
+                            target if hit_a else a,
+                            canonical if hit_a else pa,
+                            target if hit_b else b,
+                            canonical if hit_b else pb,
+                        ))
+                    self.warps = new_warps
+                    if nb_grounds:
                         seg[aliased] = MapCell(
                             WALKABLE, ("ground",), ref.hashes, ref.first_seen, ref.last_seen, ref.pixels
                         )
-                    elif nb_obs:
-                        ref = nb_obs[0]
+                    else:
                         seg[aliased] = MapCell(
                             BLOCKED, ("obstacle",), ref.hashes, ref.first_seen, ref.last_seen, ref.pixels
                         )
                         self.visits[target].pop(aliased, None)
-                    else:
-                        continue
-                    self.warps = [
-                        (
-                            t,
-                            (target if self.resolve(a, pa)[0] == target and self._door_at(target, self.resolve(a, pa)[1]) == aliased else a),
-                            (canonical if self.resolve(a, pa)[0] == target and self._door_at(target, self.resolve(a, pa)[1]) == aliased else pa),
-                            (target if self.resolve(b, pb)[0] == target and self._door_at(target, self.resolve(b, pb)[1]) == aliased else b),
-                            (canonical if self.resolve(b, pb)[0] == target and self._door_at(target, self.resolve(b, pb)[1]) == aliased else pb),
-                        )
-                        for t, a, pa, b, pb in self.warps
-                    ]
                     warp_doors.discard(aliased)
                     warp_doors.add(canonical)
                     healed += 1
@@ -2751,27 +2757,33 @@ class GlobalMap(StrategistArtifact):
                         ]
                         if nb_grounds:
                             ref = nb_grounds[0]
+                        elif nb_obs:
+                            ref = nb_obs[0]
+                        else:
+                            continue
+                        new_warps = []
+                        for t, a, pa, b, pb in self.warps:
+                            ra, rpa = self.resolve(a, pa)
+                            rb, rpb = self.resolve(b, pb)
+                            hit_a = ra == target and (rpa == wd or self._door_at(target, rpa) == wd)
+                            hit_b = rb == target and (rpb == wd or self._door_at(target, rpb) == wd)
+                            new_warps.append((
+                                t,
+                                target if hit_a else a,
+                                d if hit_a else pa,
+                                target if hit_b else b,
+                                d if hit_b else pb,
+                            ))
+                        self.warps = new_warps
+                        if nb_grounds:
                             seg[wd] = MapCell(
                                 WALKABLE, ("ground",), ref.hashes, ref.first_seen, ref.last_seen, ref.pixels
                             )
-                        elif nb_obs:
-                            ref = nb_obs[0]
+                        else:
                             seg[wd] = MapCell(
                                 BLOCKED, ("obstacle",), ref.hashes, ref.first_seen, ref.last_seen, ref.pixels
                             )
                             self.visits[target].pop(wd, None)
-                        else:
-                            continue
-                        self.warps = [
-                            (
-                                t,
-                                (target if self.resolve(a, pa)[0] == target and self._door_at(target, self.resolve(a, pa)[1]) == wd else a),
-                                (d if self.resolve(a, pa)[0] == target and self._door_at(target, self.resolve(a, pa)[1]) == wd else pa),
-                                (target if self.resolve(b, pb)[0] == target and self._door_at(target, self.resolve(b, pb)[1]) == wd else b),
-                                (d if self.resolve(b, pb)[0] == target and self._door_at(target, self.resolve(b, pb)[1]) == wd else pb),
-                            )
-                            for t, a, pa, b, pb in self.warps
-                        ]
                         warp_doors.discard(wd)
                         warp_doors.add(d)
                         healed += 1

@@ -1319,8 +1319,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
         )
 
     def _party_hp_block(self) -> str:
+        fully_healed = (
+            self.party_state.fought_since_heal <= 0
+            and (self._last_seen_battle_hp is None or self._last_seen_battle_hp[0] >= self._last_seen_battle_hp[1])
+            and not self._active_pokemon_status
+            and not self._zero_pp_moves
+        )
         if (
-            self._last_seen_battle_hp is None
+            not fully_healed
+            and self._last_seen_battle_hp is None
             and not self._healing_bag_empty
             and not self._active_pokemon_status
             and not self._zero_pp_moves
@@ -1329,6 +1336,14 @@ class PokemonPlayThroughSupervisor(Supervisor):
         ):
             return ""
         lines: List[str] = []
+        if fully_healed:
+            last_heal_ep = self.party_state.last_heal_episode
+            heal_ref = f" in episode {last_heal_ep}" if last_heal_ep is not None else ""
+            lines.append(
+                f"Party health status: Fully healed (0 battles fought since last heal{heal_ref} — "
+                f"party is at full HP and PP; do NOT interact with a Pokemon Center nurse to heal again unless "
+                f"Your task explicitly asks to heal at the counter)."
+            )
         status_note = ""
         if self._active_pokemon_status:
             if self._status_heal_bag_empty:

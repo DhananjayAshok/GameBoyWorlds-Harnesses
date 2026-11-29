@@ -463,11 +463,20 @@ def sanitize_stale_notepad_routes(
         return "route blocked by wall — use live mapped routes below"
 
     text = pattern.sub(repl, text)
-    frontiers_here = gmap.frontier(gmap.segment)
-    cur_label = gmap.area_label(gmap.segment)
+    cur_seg = gmap.resolve(gmap.segment, (0, 0))[0]
+    frontiers_here = gmap.frontier(cur_seg)
+    cur_label = gmap.area_label(cur_seg)
+    merged_into_cur = {
+        src for src in getattr(gmap, "merged_into", {})
+        if gmap.resolve(src, (0, 0))[0] == cur_seg
+    }
+    if merged_into_cur:
+        for src in sorted(merged_into_cur):
+            text = re.sub(rf"\barea\s+#{src}\b", cur_label, text, flags=re.IGNORECASE)
     m_num = re.match(r"^area\s+#(\d+)\b", cur_label, re.IGNORECASE)
-    cur_num = int(m_num.group(1)) if m_num else gmap.segment
+    cur_num = int(m_num.group(1)) if m_num else cur_seg
     cleaned: List[str] = []
+    skipping_unexplored_list = False
     for line in text.splitlines():
         if re.match(r"^\s*-\s*Inside\s+area\s+#(\d+)\b", line, re.IGNORECASE):
             m_in = re.match(r"^\s*-\s*Inside\s+area\s+#(\d+)\b", line, re.IGNORECASE)
@@ -477,6 +486,17 @@ def sanitize_stale_notepad_routes(
             if re.search(r"\b0\s+unexplored\s+edges?(?:\s+squares?)?\b", line, re.IGNORECASE):
                 continue
             if re.match(r"^\s*1\.\s+Step\b.*\bexit\s+(?:door|mat)\b", line, re.IGNORECASE):
+                continue
+        elif merged_into_cur:
+            if re.search(r"\b[1-9]\d*\s+unexplored\s+edges?(?:\s+squares?)?\s+remaining\b", line, re.IGNORECASE):
+                cleaned.append("- 0 unexplored edge squares remaining (already fully explored).")
+                skipping_unexplored_list = True
+                continue
+            if skipping_unexplored_list:
+                if re.match(r"^\s*-\s+(?:North|South|East|West)\b", line, re.IGNORECASE):
+                    continue
+                skipping_unexplored_list = False
+            if re.match(r"^\s*\d+\.\s+Reveal\s+the\s+remaining\b.*\bunexplored\s+edge", line, re.IGNORECASE):
                 continue
         cleaned.append(line)
     text = "\n".join(cleaned)
@@ -626,6 +646,11 @@ class PokemonStrategist:
         if self.npcs is not None:
             self.npcs.attach_model(self._vlm_caller)
             self.global_map.attach_npcs(self.npcs)
+            try:
+                self.npcs._gmap = self.global_map
+                self.npcs.consolidate()
+            except Exception as e:  # noqa: BLE001
+                log_warn(f"NPC registry initial consolidation skipped: {type(e).__name__}: {e}", self._parameters)
         self._map_placed = True
         # How people are described in the prompt: see npc_map.WHERE_NOTES.
         self._people_where = "here"
@@ -1767,6 +1792,49 @@ class PokemonStrategist:
         cur_seg, cur_pos = gmap.resolve(gmap.segment, gmap.pos)
         seg_kind = gmap.info(cur_seg).kind
         if seg_kind == "building":
+            parent_seg = gmap.parent(cur_seg)
+            if (
+                parent_seg is not None
+                and gmap.info(parent_seg).kind == "outdoors"
+                and gmap.branch_exploration(parent_seg, cur_seg)["exhausted"]
+                and is_broad_area_exploration_goal(subtree.root.description, subtree.root.details)
+            ):
+                doors_here = gmap.reachable_door_list(cur_seg)
+                exit_doors = [
+                    d for d in doors_here
+                    if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] == parent_seg
+                ]
+                if exit_doors and exit_doors[0].get("cells"):
+                    from execution.strategist.pokemon.global_map.routes import _snap, compress_moves, path_in_segment, walked_squares
+
+                    ec = min(exit_doors[0]["cells"], key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]))
+                    edx, edy = ec[0] - cur_pos[0], ec[1] - cur_pos[1]
+                    walked_c = walked_squares(gmap, cur_seg)
+                    snapped_c = _snap(gmap, cur_seg, ec, walked_c)
+                    found_c = (
+                        path_in_segment(gmap, cur_seg, cur_pos, snapped_c, walked_c, blocked_moves=self._current_segment_blocked_moves())
+                        if snapped_c is not None
+                        else None
+                    )
+                    r_note = (
+                        f" ({len(found_c[1])} moves: {compress_moves(found_c[1])})"
+                        if (found_c is not None and found_c[1])
+                        else ""
+                    )
+                    parent_label = gmap.area_label(parent_seg)
+                    cur_label = gmap.area_label(cur_seg)
+                    new_details = (
+                        f"{cur_label} has already been visited and has 0 unexplored edges or unentered interior doors. "
+                        f"Exit {cur_label} immediately via the exit door at ({edx}, {edy}){r_note} back into "
+                        f"{parent_label} to resume exploring the remaining unentered doorways and unexplored perimeter edges."
+                    )
+                    if subtree.root.details != new_details:
+                        self.goals.edit(
+                            path,
+                            details=new_details,
+                            achievable_without_subgoals=n,
+                            episode_number=n,
+                        )
             return
 
         doors_here = gmap.reachable_door_list(cur_seg)
