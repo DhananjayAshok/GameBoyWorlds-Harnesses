@@ -423,8 +423,9 @@ def create_subgoals(goals: GoalTree, knowledge: KnowledgeTree, current: str, exp
 def is_broad_area_exploration_goal(description: Optional[str], details: Optional[str] = None) -> bool:
     text = f"{description or ''} {details or ''}".lower()
     return (
-        ("unexplored edge" in text and "unentered" in text)
+        ("unexplored" in text and ("edge" in text or "perimeter" in text) and ("unentered" in text or "find the route" in text or "find the way" in text))
         or ("explore the unexplored" in text)
+        or ("explore the remaining unexplored" in text)
         or ("uncover the remaining" in text and ("unentered" in text or "find the way" in text))
     )
 

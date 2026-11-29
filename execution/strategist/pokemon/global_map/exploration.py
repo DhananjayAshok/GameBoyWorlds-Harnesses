@@ -290,14 +290,21 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
             if hasattr(gmap, "_unexplored_indoor_people_count")
             else 0
         )
-        if here.kind == "building" and unentered_here == 0 and len(doors_here) == 1 and 1 <= untalked_here <= 2:
+        is_indoor_here = gmap.is_indoor_building_segment(gmap.segment) if hasattr(gmap, "is_indoor_building_segment") else (here.kind == "building")
+        if is_indoor_here and unentered_here == 0 and len(doors_here) == 1 and 1 <= untalked_here <= 2:
             lines.append(
                 f"Important: All walls of this room are mapped with 0 unentered interior doors/stairs and only "
                 f"{untalked_here} untalked-to {'person' if untalked_here == 1 else 'people'} remaining. Task the player "
                 f"with talking to the remaining untalked-to {'person' if untalked_here == 1 else 'people'}/clerk and then "
                 f"walking to the exit mat/door to exit back outside in the same episode."
             )
-        elif here.kind == "building" and unentered_here == 1 and len(doors_here) == 2 and 1 <= untalked_here <= 2:
+        elif is_indoor_here and unentered_here == 0 and len(doors_here) == 1 and untalked_here == 0:
+            lines.append(
+                "Important: All walls of this room are mapped, all people inside have been talked to, and there are "
+                "0 unentered interior doors or stairs. Task the player with walking directly to the exit mat/door to "
+                "leave the building back outside."
+            )
+        elif is_indoor_here and unentered_here == 1 and len(doors_here) == 2 and 1 <= untalked_here <= 2:
             lines.append(
                 f"Important: All walls of this room/gatehouse are mapped with 1 unentered outgoing doorway and only "
                 f"{untalked_here} untalked-to {'person' if untalked_here == 1 else 'people'} remaining. Task the player "

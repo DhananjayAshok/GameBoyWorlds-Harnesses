@@ -619,6 +619,23 @@ def sanitize_stale_notepad_routes(
                 continue
             if re.match(r"^\s*1\.\s+Step\b.*\bexit\s+(?:door|mat)\b", line, re.IGNORECASE):
                 continue
+        elif is_indoor_cur and not frontiers_here:
+            if re.search(r"\bRemaining\s+unexplored\s+edge\s+squares\s+in\s+this\s+indoor\s+room\b", line, re.IGNORECASE):
+                skipping_unexplored_list = True
+                continue
+            if skipping_unexplored_list:
+                if re.match(r"^\s*-\s+(?:North|South|East|West)\b", line, re.IGNORECASE):
+                    continue
+                skipping_unexplored_list = False
+            m_rev_exit = re.match(
+                r"^(\s*1\.\s+)Reveal\s+the\s+remaining\b[^\n]*?\bthen\s+(exit\s+through\b.*)",
+                line,
+                re.IGNORECASE,
+            )
+            if m_rev_exit:
+                tail = m_rev_exit.group(2)
+                cleaned.append(f"{m_rev_exit.group(1)}{tail[0].upper()}{tail[1:]}")
+                continue
         elif merged_into_cur:
             if re.search(r"\b[1-9]\d*\s+unexplored\s+edges?(?:\s+squares?)?\s+remaining\b", line, re.IGNORECASE):
                 cleaned.append("- 0 unexplored edge squares remaining (already fully explored).")
@@ -2167,7 +2184,10 @@ class PokemonStrategist:
                 parent_seg is not None
                 and gmap.info(parent_seg).kind == "outdoors"
                 and gmap.branch_exploration(parent_seg, cur_seg)["exhausted"]
-                and is_broad_area_exploration_goal(subtree.root.description, subtree.root.details)
+                and (
+                    is_broad_area_exploration_goal(subtree.root.description, subtree.root.details)
+                    or "visit the city with the" in (subtree.root.description or "").lower()
+                )
             ):
                 doors_here = gmap.reachable_door_list(cur_seg)
                 exit_doors = [
@@ -2496,8 +2516,9 @@ class PokemonStrategist:
             landmark_details = (
                 f"You have reached an unentered building doorway at ({dx}, {dy}) ({steps} steps {sec} "
                 f"from current position {cur_pos}, while previously visited town buildings are {min_ent}+ "
-                f"steps away). Enter ({dx}, {dy}) and talk to the person or complete the event inside "
-                f"before backtracking toward town or the Gym.{story_suffix}"
+                f"steps away). Enter ({dx}, {dy}), talk to the person or complete the event inside, and "
+                f"if it is a small single-room house with no other doorway or staircase, exit back outside "
+                f"in the same episode before backtracking toward town or the Gym.{story_suffix}"
             )
             if subtree.root.source == "excursion":
                 if subtree.root.description != landmark_desc or subtree.root.details != landmark_details:

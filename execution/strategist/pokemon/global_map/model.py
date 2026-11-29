@@ -4714,7 +4714,7 @@ class GlobalMap(StrategistArtifact):
             len(self.merged_into),
             len(getattr(self, "defeats", ())),
         )
-        if changed:
+        if changed or prev_seg_sigs is None:
             self.mark_explored(0)
 
         self._refresh_seg_sigs = {
@@ -5498,6 +5498,21 @@ class GlobalMap(StrategistArtifact):
                 has_south_void = any(w_xmin <= vx <= w_xmax and vy < w_ymin for vx, vy in void_cells)
                 has_west_void = any(w_ymin <= vy <= w_ymax and vx < w_xmin for vx, vy in void_cells)
                 has_east_void = any(w_ymin <= vy <= w_ymax and vx > w_xmax for vx, vy in void_cells)
+                if not has_east_void and has_west_void and has_south_void:
+                    c_tl = seg.get((w_xmin, w_ymax))
+                    c_tr = seg.get((w_xmax, w_ymax))
+                    c_bl = seg.get((w_xmin, w_ymin))
+                    c_br = seg.get((w_xmax, w_ymin))
+                    if (
+                        6 <= (w_xmax - w_xmin + 1) <= 10
+                        and 5 <= (w_ymax - w_ymin + 1) <= 8
+                        and c_tl is not None and c_tl.kind == BLOCKED
+                        and c_tr is not None and c_tr.kind == BLOCKED
+                        and c_bl is not None and c_bl.kind == BLOCKED
+                        and c_br is not None and c_br.kind == BLOCKED
+                        and any(vx == w_xmax and vy < w_ymin for vx, vy in void_cells)
+                    ):
+                        has_east_void = True
             if visits:
                 v_xs = [g[0] for g in visits]
                 v_ys = [g[1] for g in visits]

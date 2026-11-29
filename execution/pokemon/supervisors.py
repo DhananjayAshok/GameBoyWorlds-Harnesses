@@ -1275,10 +1275,39 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 f"the subgoal target ({tx}, {ty}) relative to episode start {s_pos} (area coordinate {rel_target}) "
                 f"is blocked by an obstacle while the player is at area coordinate {cur_pos}"
             )
-        reached_any_target = any(
-            cur_pos == cand or visits.get(cand, 0) > 0
-            for cand in candidate_targets
+        is_frontier_reveal_subgoal = bool(
+            not m_area
+            and re.search(r"\b(?:explor(?:e|ed|ing)|reveal(?:ed|ing)?|uncover(?:ed|ing)?)\b", subgoal, re.IGNORECASE)
+            and re.search(r"\b(?:edges?|frontiers?|borders?|corners?)\b", subgoal, re.IGNORECASE)
         )
+        if is_frontier_reveal_subgoal:
+            after_at = re.split(r"\b(?:edges?|frontiers?|borders?|corners?)\b", subgoal, maxsplit=1, flags=re.IGNORECASE)[-1]
+            extra_pairs = [
+                (int(mx.group(1)), int(mx.group(2)))
+                for mx in re.finditer(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", after_at)
+            ]
+            rel_targets = [(s_pos[0] + px, s_pos[1] + py) for px, py in (extra_pairs or [(tx, ty)])]
+            for rt in rel_targets:
+                candidate_targets.add(rt)
+            cur_frontiers = set(gmap.frontier(cur_seg))
+            if (
+                all(rt in seg and rt not in cur_frontiers for rt in rel_targets)
+                and any(
+                    cur_pos == rt or visits.get(rt, 0) > 0 or (abs(cur_pos[0] - rt[0]) + abs(cur_pos[1] - rt[1]) <= 1)
+                    for rt in rel_targets
+                )
+            ):
+                reached_any_target = True
+            else:
+                reached_any_target = any(
+                    cur_pos == cand or visits.get(cand, 0) > 0
+                    for cand in candidate_targets
+                )
+        else:
+            reached_any_target = any(
+                cur_pos == cand or visits.get(cand, 0) > 0
+                for cand in candidate_targets
+            )
         if not reached_any_target and not self._is_satisfied_room_reveal_subgoal(subgoal):
             return (
                 f"the player is at area coordinate {cur_pos} and has not reached the subgoal target ({tx}, {ty})"
@@ -3266,8 +3295,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if gmap is None or self._start_place is None:
             return None
         cur_seg, _ = gmap.resolve(gmap.segment, gmap.pos)
-        start_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
-        if cur_seg != start_seg or gmap.info(cur_seg).kind in ("outdoors", "cave"):
+        is_indoor = (
+            gmap.is_indoor_building_segment(cur_seg)
+            if hasattr(gmap, "is_indoor_building_segment")
+            else (gmap.info(cur_seg).kind not in ("outdoors", "cave"))
+        )
+        if not is_indoor:
             return None
         unentered_doors = [
             d for d in gmap.reachable_door_list(cur_seg)
@@ -3309,8 +3342,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if gmap is None or self._start_place is None:
             return False
         cur_seg, cur_pos = gmap.resolve(gmap.segment, gmap.pos)
-        start_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
-        if cur_seg != start_seg or gmap.info(cur_seg).kind in ("outdoors", "cave"):
+        is_indoor = (
+            gmap.is_indoor_building_segment(cur_seg)
+            if hasattr(gmap, "is_indoor_building_segment")
+            else (gmap.info(cur_seg).kind not in ("outdoors", "cave"))
+        )
+        if not is_indoor:
             return False
         auto_inserted = getattr(self, "_auto_inserted_room_npcs", None)
         if auto_inserted is None:
