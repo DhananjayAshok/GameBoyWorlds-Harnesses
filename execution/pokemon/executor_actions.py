@@ -110,6 +110,7 @@ Cell: <(x, y) of the target, or None>
             cell_kinds as compute_cell_kinds,
             in_bounds,
             is_counter_separator_cell,
+            is_empty_walkable_cell_for_interaction,
             neighbours,
             parse_all_cells,
             shortest_path,
@@ -120,7 +121,9 @@ Cell: <(x, y) of the target, or None>
         explicit = [c for c in parse_all_cells(target) if c in self.cardinals.values() or c in self.counter_cardinals.values()]
         if len(explicit) == 1 and identified is not None:
             ec = explicit[0]
-            if ec in self.cardinals.values():
+            if ec in self.cardinals.values() and not is_empty_walkable_cell_for_interaction(
+                ec, kinds=kinds, identified=identified
+            ):
                 cell = ec
             elif any((ec[0], ec[1], q) in identified and identified[(ec[0], ec[1], q)].tag == "npc"
                      for q in ("top_left", "top_right", "bottom_left", "bottom_right")):

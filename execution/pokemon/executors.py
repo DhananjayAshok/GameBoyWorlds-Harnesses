@@ -59,11 +59,14 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  read_pokemon_stats_screen_moves,
                                                  read_quantity_selector_value,
                                                  read_tm_hm_pocket_rows)
-from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE, approach_cells,
+from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE,
+                                                     _is_npc_target_cell, approach_cells,
                                                      boundary_exit_direction, cell_kinds, compress_path,
                                                      diagonal_barrier_pairs, edge_cells, edge_runs,
-                                                     filter_forward_edge_cells, filter_open_lane_edge_cells, in_bounds,
+                                                     filter_forward_edge_cells, filter_open_lane_edge_cells,
+                                                     find_unique_adjacent_npc_target, in_bounds,
                                                      is_bottom_edge_overhang_only_cell, is_boundary_exit_direction,
+                                                     is_empty_walkable_cell_for_interaction,
                                                      is_ledge_roofed_edge_cell, is_on_edge, parse_all_cells,
                                                      parse_avoided_cells, parse_cell, parse_edge_direction,
                                                      resolve_interaction_target_and_constraints, shortest_path,
@@ -895,6 +898,7 @@ class InteractionExecutor(PolicyExecutor):
         facing = goals[end_cell]
         self._begin_scripted(f"walk to {end_cell} to align with {self._task} at {target_cell}")
         disp_x, disp_y = 0, 0
+        self._last_align_displacement = (0, 0)
         for move_dir, n_steps, _ in runs:
             pre_taken = 0
             if GridMoveExecutor._has_adjacent_interactable_hazard(
@@ -910,6 +914,7 @@ class InteractionExecutor(PolicyExecutor):
                     mdx, mdy = DIRECTIONS[move_dir]
                     disp_x += mdx * pre_taken
                     disp_y += mdy * pre_taken
+                    self._last_align_displacement = (disp_x, disp_y)
                 if self._last_terminated or self._last_truncated:
                     return facing
                 if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay() or has_emote_bubble(self._current_frame()):
@@ -934,6 +939,7 @@ class InteractionExecutor(PolicyExecutor):
                     mdx, mdy = DIRECTIONS[move_dir]
                     disp_x += mdx * taken
                     disp_y += mdy * taken
+                    self._last_align_displacement = (disp_x, disp_y)
                 remaining -= taken
                 if (
                     step_rec.action_success == 2
@@ -1016,6 +1022,102 @@ class InteractionExecutor(PolicyExecutor):
                 return goals[(0, 0)]
         return None
 
+    def _compute_walk_delta(
+        self,
+        before_place: Optional[Tuple[int, Tuple[int, int]]],
+        after_place: Optional[Tuple[int, Tuple[int, int]]],
+    ) -> Tuple[int, int]:
+        if (
+            before_place is not None
+            and after_place is not None
+            and before_place[0] == after_place[0]
+        ):
+            return (
+                after_place[1][0] - before_place[1][0],
+                after_place[1][1] - before_place[1][1],
+            )
+        return getattr(self, "_last_align_displacement", (0, 0))
+
+    def _update_target_and_realign_after_walk(
+        self,
+        target_cell: Optional[Tuple[int, int]],
+        direction: Optional[str],
+        before_place: Optional[Tuple[int, Tuple[int, int]]],
+        records: List[EnvironmentStepRecord],
+        *,
+        allowed_facings: Optional[set] = None,
+        preferred_stand_cell: Optional[Tuple[int, int]] = None,
+    ) -> Tuple[Optional[Tuple[int, int]], Optional[str], dict, Optional[Dict[Tuple[int, int], str]], Optional[Dict[Tuple[int, int], str]]]:
+        after_place = self._current_map_place()
+        dx, dy = self._compute_walk_delta(before_place, after_place)
+        if target_cell is not None and (dx, dy) != (0, 0):
+            target_cell = (target_cell[0] - dx, target_cell[1] - dy)
+        if preferred_stand_cell is not None and (dx, dy) != (0, 0):
+            preferred_stand_cell = (preferred_stand_cell[0] - dx, preferred_stand_cell[1] - dy)
+        info, kinds, people = self._refresh_live_perception()
+        gmap = getattr(self._env, "_map", None)
+        if target_cell is not None and is_empty_walkable_cell_for_interaction(
+            target_cell, kinds=kinds, identified=self.identified, people=people, global_map=gmap
+        ):
+            shifted_npc = find_unique_adjacent_npc_target(
+                target_cell, kinds=kinds, identified=self.identified, people=people
+            )
+            if shifted_npc is not None:
+                target_cell = shifted_npc
+                direction = self._resolve_post_walk_direction(
+                    target_cell, kinds, people, allowed_facings=allowed_facings
+                )
+                if direction is None:
+                    before_realign = self._current_map_place()
+                    rec_before_realign = len(records)
+                    direction = self._align_to_target(
+                        target_cell,
+                        records,
+                        allowed_facings=allowed_facings,
+                        preferred_stand_cell=preferred_stand_cell,
+                    )
+                    if (
+                        not (self._last_terminated or self._last_truncated)
+                        and self._agent_state() == AgentState.FREE_ROAM
+                        and not self._has_interaction_overlay()
+                        and len(records) > rec_before_realign
+                    ):
+                        after_realign = self._current_map_place()
+                        dx2, dy2 = self._compute_walk_delta(before_realign, after_realign)
+                        if (dx2, dy2) != (0, 0):
+                            target_cell = (target_cell[0] - dx2, target_cell[1] - dy2)
+                        info, kinds, people = self._refresh_live_perception()
+                        if direction is None:
+                            direction = self._resolve_post_walk_direction(
+                                target_cell, kinds, people, allowed_facings=allowed_facings
+                            )
+            elif direction is not None:
+                adj_cell = DIRECTIONS.get(direction)
+                if is_empty_walkable_cell_for_interaction(
+                    adj_cell, kinds=kinds, identified=self.identified, people=people, global_map=gmap
+                ):
+                    direction = None
+        elif direction is None:
+            direction = self._resolve_post_walk_direction(
+                target_cell, kinds, people, allowed_facings=allowed_facings
+            )
+        return target_cell, direction, info, kinds, people
+
+    def _recover_direction_after_walkable_step(
+        self,
+        allowed_facings: Optional[set] = None,
+    ) -> Tuple[Optional[str], Optional[Tuple[int, int]]]:
+        _, kinds, people = self._refresh_live_perception()
+        adj_npc = find_unique_adjacent_npc_target(
+            (0, 0), kinds=kinds, identified=self.identified, people=people
+        )
+        if adj_npc is None:
+            return None, None
+        new_dir = self.CARDINAL_DIRECTIONS.get(adj_npc)
+        if new_dir is None or (allowed_facings and new_dir not in allowed_facings):
+            return None, None
+        return new_dir, adj_npc
+
     def _execute(self) -> int:
         self._last_terminated = False
         self._last_truncated = False
@@ -1077,20 +1179,24 @@ class InteractionExecutor(PolicyExecutor):
                     self._clear_interaction_dialogue(records)
                 return self._finish(records)
             if records:
-                after_place = self._current_map_place()
-                if (
-                    before_place is not None
-                    and after_place is not None
-                    and before_place[0] == after_place[0]
-                ):
-                    dx = after_place[1][0] - before_place[1][0]
-                    dy = after_place[1][1] - before_place[1][1]
-                    target_cell = (target_cell[0] - dx, target_cell[1] - dy)
-                info, kinds, people = self._refresh_live_perception()
-                if direction is None:
-                    direction = self._resolve_post_walk_direction(
-                        target_cell, kinds, people, allowed_facings=allowed_facings
-                    )
+                target_cell, direction, info, kinds, people = self._update_target_and_realign_after_walk(
+                    target_cell,
+                    direction,
+                    before_place,
+                    records,
+                    allowed_facings=allowed_facings,
+                    preferred_stand_cell=preferred_stand_cell,
+                )
+                if self._last_terminated or self._last_truncated:
+                    return self._finish(records)
+                if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
+                    if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
+                        self._advance_interaction_overlay(records)
+                    if self._agent_state() == AgentState.IN_MENU:
+                        self._settle_interaction_menu_state(records)
+                    if self._agent_state() == AgentState.IN_DIALOGUE:
+                        self._clear_interaction_dialogue(records)
+                    return self._finish(records)
 
         if direction is None:
             if records:
@@ -1143,20 +1249,24 @@ class InteractionExecutor(PolicyExecutor):
                             self._clear_interaction_dialogue(records)
                         return self._finish(records)
                     if len(records) > rec_before:
-                        after_place = self._current_map_place()
-                        if (
-                            before_place is not None
-                            and after_place is not None
-                            and before_place[0] == after_place[0]
-                        ):
-                            dx = after_place[1][0] - before_place[1][0]
-                            dy = after_place[1][1] - before_place[1][1]
-                            target_cell = (cell[0] - dx, cell[1] - dy)
-                        info, kinds, people = self._refresh_live_perception()
-                        if direction is None:
-                            direction = self._resolve_post_walk_direction(
-                                target_cell, kinds, people, allowed_facings=allowed_facings
-                            )
+                        target_cell, direction, info, kinds, people = self._update_target_and_realign_after_walk(
+                            cell,
+                            direction,
+                            before_place,
+                            records,
+                            allowed_facings=allowed_facings,
+                            preferred_stand_cell=preferred_stand_cell,
+                        )
+                        if self._last_terminated or self._last_truncated:
+                            return self._finish(records)
+                        if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
+                            if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
+                                self._advance_interaction_overlay(records)
+                            if self._agent_state() == AgentState.IN_MENU:
+                                self._settle_interaction_menu_state(records)
+                            if self._agent_state() == AgentState.IN_DIALOGUE:
+                                self._clear_interaction_dialogue(records)
+                            return self._finish(records)
                 if direction is None:
                     return self._fail("target_only_diagonal",
                                       f"Target found at {result['found_cells_str']}, which cannot be faced")
@@ -1187,13 +1297,28 @@ class InteractionExecutor(PolicyExecutor):
                         self._clear_interaction_dialogue(records)
                     return self._finish(records)
                 if pre_taken:
-                    found_cells_str = (
-                        (self.check_result or {}).get("found_cells_str")
-                        or coords_to_string([target_cell] if target_cell is not None else [])
-                    )
-                    return self._fail("target_cell_walkable",
-                                      f"Pressed {direction} to face the target at {found_cells_str}, "
-                                      "but the player walked onto that cell instead, so nothing is there")
+                    rec_dir, rec_cell = self._recover_direction_after_walkable_step(allowed_facings)
+                    if rec_dir is not None:
+                        direction = rec_dir
+                        target_cell = rec_cell
+                        if getattr(self._env, "facing", None) != direction:
+                            pre_taken2 = self._pre_turn_align(direction, records)
+                            if self._last_terminated or self._last_truncated:
+                                return self._finish(records)
+                            if self._agent_state() != AgentState.FREE_ROAM:
+                                if self._agent_state() == AgentState.IN_DIALOGUE:
+                                    self._clear_interaction_dialogue(records)
+                                return self._finish(records)
+                            if pre_taken2:
+                                rec_dir = None
+                    if rec_dir is None:
+                        found_cells_str = (
+                            (self.check_result or {}).get("found_cells_str")
+                            or coords_to_string([target_cell] if target_cell is not None else [])
+                        )
+                        return self._fail("target_cell_walkable",
+                                          f"Pressed {direction} to face the target at {found_cells_str}, "
+                                          "but the player walked onto that cell instead, so nothing is there")
             else:
                 turn = self._take_action(MoveStepsAction, direction=direction, steps=1)
                 records.append(turn)
@@ -1210,13 +1335,28 @@ class InteractionExecutor(PolicyExecutor):
                     and steps_taken == 1
                     and target_cell in CheckInteractionAction.counter_cardinals.values()
                 ):
-                    found_cells_str = (
-                        (self.check_result or {}).get("found_cells_str")
-                        or coords_to_string([target_cell] if target_cell is not None else [])
-                    )
-                    return self._fail("target_cell_walkable",
-                                      f"Pressed {direction} to face the target at {found_cells_str}, "
-                                      "but the player walked onto that cell instead, so nothing is there")
+                    rec_dir, rec_cell = self._recover_direction_after_walkable_step(allowed_facings)
+                    if rec_dir is not None:
+                        direction = rec_dir
+                        target_cell = rec_cell
+                        if getattr(self._env, "facing", None) != direction:
+                            pre_taken2 = self._pre_turn_align(direction, records)
+                            if self._last_terminated or self._last_truncated:
+                                return self._finish(records)
+                            if self._agent_state() != AgentState.FREE_ROAM:
+                                if self._agent_state() == AgentState.IN_DIALOGUE:
+                                    self._clear_interaction_dialogue(records)
+                                return self._finish(records)
+                            if pre_taken2:
+                                rec_dir = None
+                    if rec_dir is None:
+                        found_cells_str = (
+                            (self.check_result or {}).get("found_cells_str")
+                            or coords_to_string([target_cell] if target_cell is not None else [])
+                        )
+                        return self._fail("target_cell_walkable",
+                                          f"Pressed {direction} to face the target at {found_cells_str}, "
+                                          "but the player walked onto that cell instead, so nothing is there")
 
         interact = self._take_action(InteractAction)
         records.append(interact)
@@ -1370,6 +1510,11 @@ class GridMoveExecutor(PolicyExecutor):
             blocked_list = self._blocked_at_place.setdefault(place, [])
             if direction not in blocked_list:
                 blocked_list.append(direction)
+        if direction in DIRECTIONS:
+            step_cell = DIRECTIONS[direction]
+            self._refresh_local_perception()
+            if _is_npc_target_cell(step_cell, self.identified, self._people_now()):
+                return
         recorder = getattr(self._env, "record_blocked_step", None)
         if callable(recorder):
             try:
@@ -1625,6 +1770,15 @@ class GridMoveExecutor(PolicyExecutor):
                 return None
             remaining = max(0, remaining - taken)
             if (taken > 0 or action_return.get("rotated")) and remaining > 0 and self._n_moves < self._max_steps and attempts < steps + 3:
+                step_cell = DIRECTIONS.get(direction)
+                if step_cell is not None and self._refresh_local_perception():
+                    if _is_npc_target_cell(step_cell, self.identified, self._people_now()):
+                        self._record_empirical_block(direction)
+                        return self._fail(
+                            MOVE_BLOCKED,
+                            "move_blocked",
+                            f"Blocked moving {direction} with {remaining} steps left",
+                        )
                 continue
             if (taken == 0 and not action_return.get("rotated")) or (
                     record.action_success in (-1, 1) and remaining > 0 and taken > 0):
@@ -1734,7 +1888,27 @@ class GridMoveExecutor(PolicyExecutor):
             walk_before_place = self._current_map_place()
             failed_code = None
             failed_dir = None
-            for direction, n_steps, move in self.plan:
+            for run_idx, (direction, n_steps, move) in enumerate(self.plan):
+                if run_idx > 0 and self._refresh_local_perception():
+                    step_cell = DIRECTIONS.get(direction)
+                    if step_cell is not None:
+                        if move == "jump":
+                            landing = (2 * step_cell[0], 2 * step_cell[1])
+                            can_advance = (
+                                (self.cell_kinds.get(step_cell) == LEDGE and direction == "down")
+                                or (self.cell_kinds.get(step_cell) == LEDGE_LEFT and direction == "left")
+                            ) and self.cell_kinds.get(landing) == WALKABLE
+                        else:
+                            can_advance = self.cell_kinds.get(step_cell) == WALKABLE
+                        if not can_advance:
+                            self._record_empirical_block(direction)
+                            failed_code = self._fail(
+                                MOVE_BLOCKED,
+                                "move_blocked",
+                                f"Blocked moving {direction} with {n_steps} steps left",
+                            )
+                            failed_dir = direction
+                            break
                 code = self._step(direction, n_steps, move_kind=move)
                 if code is not None:
                     failed_code = code
@@ -1744,15 +1918,19 @@ class GridMoveExecutor(PolicyExecutor):
                     break
             if failed_code is not None:
                 leg_taken = self._steps_taken - leg_steps_before
+                blocked_by_npc = bool(
+                    failed_dir in DIRECTIONS
+                    and _is_npc_target_cell(DIRECTIONS[failed_dir], self.identified, self._people_now())
+                )
                 if (failed_code == MOVE_BLOCKED
-                        and leg_taken > 0
+                        and (leg_taken > 0 or blocked_by_npc)
                         and reroutes < self.MAX_REROUTES
                         and self._n_moves < self._max_steps
                         and self._get_state()["pokemon_core"]["agent_state"] == AgentState.FREE_ROAM
                         and not has_bottom_dialogue_box(self._get_state()["core"]["current_frame"])):
                     dx = self._displacement[0] - start_disp[0]
                     dy = self._displacement[1] - start_disp[1]
-                    if (dx, dy) != (0, 0):
+                    if (dx, dy) != (0, 0) or blocked_by_npc:
                         shifted_goals = {
                             (gx - dx, gy - dy): f
                             for (gx, gy), f in current_goals.items()

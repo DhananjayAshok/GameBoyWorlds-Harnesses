@@ -1336,6 +1336,96 @@ def is_bottom_edge_overhang_only_cell(
     return is_npc_head_overhang_floor_cell(cell, q_tags, quarter_images=q_imgs, global_map=global_map)
 
 
+NON_NPC_INTERACT_TARGET_PATTERN = re.compile(
+    r"\b(?:"
+    r"sign(?:post)?|board|plaque|poster|notice"
+    r"|book(?:shelf|case)?|shelf|shelves|cabinet|drawer"
+    r"|pc|computer|machine|console|monitor|television|tv|radio|phone"
+    r"|trash(?:\s*can)?|bin|statue|monument|pillar|altar|shrine|fountain|well"
+    r"|map|chart|painting|picture|window|clock|bed|stove|sink|fridge|table|desk"
+    r"|door(?:way)?|stair(?:s|case)?|ladder|warp|hole|elevator|exit|entrance"
+    r"|boulder|rock|tree|bush|plant|pot|planter"
+    r"|item|ball|chest|box"
+    r")\b",
+    re.IGNORECASE,
+)
+
+NPC_INTERACT_TARGET_PATTERN = re.compile(
+    r"\b(?:"
+    r"person|people|npc|character|someone|anyone"
+    r"|girl|boy|man|woman|lady|gentleman|lass|lad|child|kid|twin|baby"
+    r"|trainer|clerk|nurse|attendant|receptionist|shopkeeper|vendor|cashier|merchant"
+    r"|guard|officer|police|sailor|captain|pilot|driver|conductor"
+    r"|scientist|researcher|doctor|professor|teacher|student"
+    r"|hiker|fisher(?:man)?|camper|picnicker|swimmer|biker|burglar|juggler"
+    r"|elder|monk|sage|medium|channeler|psychic|beauty|dancer"
+    r"|grunt|executive|boss|leader|champion|rival|mom|mother|father|dad|brother|sister"
+    r"|talk|speak|chat|battle|challenge|confront|ask"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_empty_walkable_cell_for_interaction(
+    cell: Optional[Cell],
+    kinds: Optional[Dict[Cell, str]] = None,
+    identified: Optional[Dict[Tuple[int, int, str], Any]] = None,
+    people: Optional[Dict[Cell, str]] = None,
+    global_map: Optional[Any] = None,
+) -> bool:
+    if cell is None or kinds is None or (identified is None and people is None):
+        return False
+    if kinds.get(cell) != WALKABLE:
+        return False
+    if _is_npc_target_cell(cell, identified, people):
+        return False
+    if people and cell in people:
+        return False
+    if is_bottom_edge_overhang_only_cell(cell, identified=identified, global_map=global_map):
+        return False
+    if cell in warp_cells(identified, global_map):
+        return False
+    if identified is not None:
+        for q in QUARTERS:
+            tile = identified.get((cell[0], cell[1], q))
+            if tile is not None and getattr(tile, "tag", None) in (
+                "npc",
+                "sign",
+                "obstacle",
+                "counter",
+                "entrance",
+                "staircase",
+                "door",
+            ):
+                return False
+    return True
+
+
+def find_unique_adjacent_npc_target(
+    cell: Cell,
+    kinds: Optional[Dict[Cell, str]] = None,
+    identified: Optional[Dict[Tuple[int, int, str], Any]] = None,
+    people: Optional[Dict[Cell, str]] = None,
+) -> Optional[Cell]:
+    if identified is None and people is None:
+        return None
+    candidates: List[Cell] = []
+    for _, nb in neighbours(cell):
+        if nb == (0, 0):
+            continue
+        if not (
+            in_bounds(nb)
+            or (kinds is not None and bool(approach_cells(kinds, nb, identified=identified, people=people)))
+        ):
+            continue
+        if _is_npc_target_cell(nb, identified, people):
+            if nb not in candidates:
+                candidates.append(nb)
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
 def resolve_interaction_target_and_constraints(
     task: Optional[str],
     kinds: Optional[Dict[Cell, str]] = None,
@@ -1376,6 +1466,30 @@ def resolve_interaction_target_and_constraints(
     stand_cell: Optional[Cell] = None
     if len(valid_cells) == 1:
         target_cell = valid_cells[0]
+        task_str = task or ""
+        if (
+            is_empty_walkable_cell_for_interaction(
+                target_cell, kinds=kinds, identified=identified, people=people, global_map=global_map
+            )
+            and (
+                NPC_INTERACT_TARGET_PATTERN.search(task_str)
+                or not NON_NPC_INTERACT_TARGET_PATTERN.search(task_str)
+            )
+        ):
+            snapped_npc = find_unique_adjacent_npc_target(
+                target_cell, kinds=kinds, identified=identified, people=people
+            )
+            if snapped_npc is not None:
+                for m in COORDINATE_PATTERN.finditer(task_str):
+                    c = (int(m.group(1)), int(m.group(2)))
+                    if is_bottom_edge_overhang_only_cell(c, identified=identified, global_map=global_map):
+                        c = (c[0], c[1] - 1)
+                    if c == target_cell:
+                        prefix = task_str[max(0, m.start() - 32):m.start()]
+                        if STAND_AT_COORD_PREFIX_PATTERN.search(prefix):
+                            stand_cell = target_cell
+                        break
+                target_cell = snapped_npc
     elif len(valid_cells) >= 2:
         # Check if one cell is an explicit stand/walk-to cell and another is the target adjacent to it.
         coord_matches = list(COORDINATE_PATTERN.finditer(task or ""))
