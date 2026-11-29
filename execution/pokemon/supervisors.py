@@ -2491,7 +2491,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
     def _tips_text(self) -> str:
         return "\n".join(f"- {tip}" for tip in self._battle_tips)
 
-    MAX_BATTLE_INTRO_SETTLE_TICKS = 10
+    MAX_BATTLE_INTRO_SETTLE_TICKS = 16
 
     def _settle_battle_intro_frame(
         self,
@@ -2515,7 +2515,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             drop_prefix_crops([crop], crops)
         return frame, (crops if crops else pending_crops)
 
-    def _battle_instructions(self, frame) -> str:
+    def _battle_instructions(self, frame, *, direct_from_free_roam: bool = False) -> str:
         if self._agent_state() == AgentState.IN_BATTLE and is_unrevealed_battle_intro_frame(frame):
             frame, _ = self._settle_battle_intro_frame(frame)
         self._scan_frame_for_party_move_status(frame)
@@ -2523,6 +2523,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
         hp_line = self._party_hp_block()
         if hp_line:
             tips = f"\n{hp_line}\n" + tips
+        if direct_from_free_roam:
+            wild_note = (
+                "Note: This battle interrupted overworld movement directly from free roam without any trainer "
+                "challenge dialogue, so it is a wild Pokemon encounter (NOT a trainer battle)."
+            )
+            tips = f"\n{wild_note}\n" + tips
         output = self._vlm_call("battle_instructions",
                                 texts=self._fill_prompt(PLAYTHROUGH_BATTLE_INSTRUCTIONS_PROMPT)
                                 .replace("[BATTLE_TIPS_BLOCK]", tips),
@@ -2854,7 +2860,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
 
     def _handle_interruption(self, *, dialogue_task: str = "clear the dialogue that interrupted what the player was doing",
                              initial_dialogue_crops: Optional[List[Any]] = None,
-                             initial_battle_instructions: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
+                             initial_battle_instructions: Optional[str] = None,
+                             from_move_interruption: bool = False) -> Tuple[str, Dict[str, Any]]:
         states_seen: List[str] = []
         combined: Optional[Dict[str, Any]] = None
         pending_crops = list(initial_dialogue_crops) if initial_dialogue_crops else None
@@ -2897,9 +2904,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
             elif state == AgentState.IN_BATTLE:
                 if is_unrevealed_battle_intro_frame(frame):
                     frame, pending_crops = self._settle_battle_intro_frame(frame, pending_crops)
+                direct_wild_interrupt = bool(
+                    from_move_interruption
+                    and not pre_battle_dialogue
+                    and "in_dialogue" not in states_seen
+                )
                 is_wild_flee = (
                     (
-                        self._is_wild_encounter_dialogue(pre_battle_dialogue)
+                        direct_wild_interrupt
+                        or self._is_wild_encounter_dialogue(pre_battle_dialogue)
                         or self._is_wild_encounter_crops(pending_crops, frame)
                     )
                     and not self._task_wants_wild_battles()
@@ -2908,7 +2921,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 instructions = (
                     self.WILD_FLEE_INSTRUCTION
                     if is_wild_flee
-                    else self._battle_instructions(frame)
+                    else self._battle_instructions(frame, direct_from_free_roam=direct_wild_interrupt)
                 )
                 active_battle_instructions = instructions
                 handled = self._combat(
@@ -3993,7 +4006,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     and not has_menu_cursor(interrupt_frame)
                 )
                 seed_crops = getattr(self.last_executor, "dialogue_crops", None)
-                state, handled = self._handle_interruption(initial_dialogue_crops=seed_crops)
+                state, handled = self._handle_interruption(
+                    initial_dialogue_crops=seed_crops,
+                    from_move_interruption=True,
+                )
                 if leg_initial_state is not None:
                     handled["report"].initial_state = leg_initial_state
                 after_place = self._record_map_stop()
@@ -4152,6 +4168,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 state, handled = self._handle_interruption(
                     initial_dialogue_crops=seed_crops,
                     initial_battle_instructions=seed_battle_instructions,
+                    from_move_interruption=bool(is_move_action),
                 )
                 combined_text = "\n".join(filter(None, [result.get("dialogue"), handled.get("dialogue")]))
                 if combined_text:

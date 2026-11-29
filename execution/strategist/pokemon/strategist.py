@@ -514,6 +514,19 @@ def sanitize_stale_notepad_routes(
                 continue
         cleaned.append(line)
     text = "\n".join(cleaned)
+    has_live_cuttable = any(
+        "interactable object" in getattr(c, "tags", ())
+        for c in seg.values()
+        if getattr(c, "kind", None) == BLOCKED
+    )
+    if not has_live_cuttable and "cuttable tree" in text.lower():
+        text = re.sub(
+            r"\s*\(\s*using\s+CUT\s+on\s+any\s+blocking\s+cuttable\s+tree(?:\s+if\s+needed)?\s*\)",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"\bcuttable\s+tree\b", "fruit-bearing tree", text, flags=re.IGNORECASE)
     return text
 
 def sanitize_false_loss_notepad(text: str) -> str:
@@ -1190,16 +1203,31 @@ class PokemonStrategist:
         self._screen_tiles = verbalize_tiles(self._identified)
         return self._screen_tiles
 
+    def _sanitize_episode_summary(self, summary: Optional[str]) -> Optional[str]:
+        if not summary or not self.global_map.current:
+            return summary
+        if "cuttable tree" not in summary.lower():
+            return summary
+        has_live_cuttable = any(
+            "interactable object" in getattr(c, "tags", ())
+            for c in self.global_map.current.values()
+            if getattr(c, "kind", None) == "blocked"
+        )
+        if not has_live_cuttable:
+            return re.sub(r"\bcuttable\s+tree\b", "fruit-bearing tree", summary, flags=re.IGNORECASE)
+        return summary
+
     def _recent_block(self) -> str:
         recent = self.report.episodes[-self.RECENT_EPISODES:]
         if not recent:
             return ""
         lines = [f"- episode {e.n}, task \"{e.task}\" "
-                 f"[{e.status}]: {e.summary or 'no summary'}" for e in recent]
+                 f"[{e.status}]: {self._sanitize_episode_summary(e.summary) or 'no summary'}" for e in recent]
         return P.STRATEGIST_RECENT_BLOCK.replace("[RECENT]", "\n".join(lines))
 
     def _episode_lines(self) -> str:
-        return "\n".join(f"- episode {e.n}: {e.task} [{e.status}]" + (f": {e.summary}" if e.summary else "")
+        return "\n".join(f"- episode {e.n}: {e.task} [{e.status}]"
+                         + (f": {self._sanitize_episode_summary(e.summary)}" if e.summary else "")
                          for e in self.report.episodes[-self.RECENT_EPISODES:])
 
     def _goal_completed_since_building_entry(self) -> bool:

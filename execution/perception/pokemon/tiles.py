@@ -124,6 +124,65 @@ STAIR_OR_STEP_DESC_PATTERN = re.compile(
     r"\b(?:step|steps|stair|stairs|ladder)\b",
     re.IGNORECASE,
 )
+FRUIT_TREE_QUARTER_SIGNATURES: Dict[Tuple[Tuple[int, ...], ...], str] = {
+    (
+        (2, 3, 1, 2, 0, 2, 2, 0),
+        (3, 1, 0, 2, 2, 2, 3, 2),
+        (1, 0, 2, 0, 2, 2, 2, 2),
+        (1, 0, 2, 2, 2, 2, 3, 2),
+        (1, 0, 0, 2, 2, 3, 2, 2),
+        (3, 1, 0, 0, 0, 2, 2, 2),
+        (3, 3, 1, 1, 0, 0, 0, 0),
+        (3, 3, 3, 2, 0, 1, 1, 0),
+    ): "top_left",
+    (
+        (0, 2, 2, 0, 2, 1, 3, 3),
+        (2, 2, 2, 2, 2, 0, 1, 2),
+        (2, 2, 0, 0, 2, 3, 0, 1),
+        (0, 2, 0, 0, 2, 2, 0, 1),
+        (2, 2, 2, 2, 2, 0, 0, 1),
+        (2, 2, 2, 0, 0, 0, 1, 2),
+        (0, 0, 0, 0, 1, 1, 2, 3),
+        (1, 1, 1, 0, 3, 2, 3, 3),
+    ): "top_right",
+    (
+        (2, 3, 2, 3, 2, 3, 0, 1),
+        (3, 2, 0, 2, 2, 2, 0, 1),
+        (2, 3, 2, 2, 2, 1, 1, 0),
+        (3, 3, 3, 2, 2, 2, 0, 1),
+        (2, 3, 2, 3, 2, 3, 2, 3),
+        (3, 2, 3, 2, 3, 2, 0, 2),
+        (3, 3, 3, 3, 2, 3, 2, 3),
+        (3, 3, 3, 2, 3, 2, 3, 3),
+    ): "bottom_left",
+    (
+        (1, 1, 2, 3, 2, 3, 3, 3),
+        (1, 1, 2, 2, 2, 2, 3, 2),
+        (1, 1, 1, 2, 2, 2, 2, 3),
+        (1, 0, 2, 2, 2, 2, 3, 3),
+        (2, 3, 2, 3, 2, 3, 2, 3),
+        (3, 2, 3, 2, 3, 2, 0, 2),
+        (3, 3, 3, 3, 2, 3, 2, 3),
+        (3, 3, 3, 2, 3, 2, 3, 3),
+    ): "bottom_right",
+}
+
+
+def fruit_tree_quarter_role(image: Optional[np.ndarray]) -> Optional[str]:
+    if image is None or image.size == 0:
+        return None
+    arr = np.squeeze(np.asarray(image))
+    if arr.shape != (8, 8):
+        return None
+    vals, inv = np.unique(arr, return_inverse=True)
+    if len(vals) != 4:
+        return None
+    sig = tuple(tuple(int(v) for v in row) for row in inv.reshape(8, 8))
+    return FRUIT_TREE_QUARTER_SIGNATURES.get(sig)
+
+
+def is_fruit_tree_quarter(image: Optional[np.ndarray]) -> bool:
+    return fruit_tree_quarter_role(image) is not None
 
 
 def is_solid_shade_piece(image: Optional[np.ndarray]) -> bool:
@@ -285,6 +344,8 @@ def is_plain_tabletop_quarter(
 def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional[np.ndarray] = None) -> str:
     if tag in WARP_QUARTER_TAGS and is_solid_shade_piece(image):
         return "ground"
+    if is_fruit_tree_quarter(image):
+        return "obstacle"
     if is_indoor_floor_ladder_quarter(tag, description, image):
         return "staircase"
     if is_overworld_item_ball_quarter(tag, description, image):
@@ -927,7 +988,9 @@ class TileRecognizer(StrategistArtifact):
         for tile in getattr(self, "tiles", ()):
             img = getattr(tile, "image", None)
             new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
-            if tile.tag == "sign" and new_tag == "staircase":
+            if is_fruit_tree_quarter(img):
+                tile.description = "fruit-bearing tree"
+            elif tile.tag == "sign" and new_tag == "staircase":
                 tile.description = "indoor floor ladder"
             elif tile.tag == "interactable object" and new_tag == "obstacle" and is_plain_tabletop_quarter(tile.tag, tile.description, img):
                 tile.description = "display shelf"
@@ -941,7 +1004,9 @@ class TileRecognizer(StrategistArtifact):
         for tile in tiles:
             img = getattr(tile, "image", None)
             new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
-            if tile.tag == "sign" and new_tag == "staircase":
+            if is_fruit_tree_quarter(img):
+                tile.description = "fruit-bearing tree"
+            elif tile.tag == "sign" and new_tag == "staircase":
                 tile.description = "indoor floor ladder"
             elif tile.tag == "interactable object" and new_tag == "obstacle" and is_plain_tabletop_quarter(tile.tag, tile.description, img):
                 tile.description = "display shelf"
