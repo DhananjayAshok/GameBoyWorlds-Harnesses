@@ -3622,10 +3622,30 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 and not re.search(r"\b(?:any\s+(?:undefeated\s+)?(?:subordinate\s+)?(?:gym\s+)?trainers?|along\s+the\s+way)\b", subgoal or "", re.IGNORECASE)
             )
         )
-        if targets_specific_person and after_people:
+        later_subgoals_text = " ".join(self.plan[subgoal_index + 1:]) if self.plan else ""
+        stops_for_untalked_person = bool(
+            not has_explicit_offscreen_target
+            and (
+                re.search(
+                    r"\buntil\b[^.]*\b(?:person|people|npc|trainer|clerk|anyone|someone)\b[^.]*\b(?:in\s+view|visible|on\s+screen)\b",
+                    subgoal or "",
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r"\b(?:talk(?:ed|ing)?\s+to|speak(?:ing)?\s+(?:to|with)|spoke\s+(?:to|with)|interact(?:ed|ing)?\s+with)\b",
+                    f"{self._task or ''} {subgoal or ''} {later_subgoals_text}",
+                    re.IGNORECASE,
+                )
+            )
+        )
+        if (targets_specific_person or stops_for_untalked_person) and after_people:
             for p_cell, p_label in after_people.items():
                 if p_cell == (0, 0) or not in_bounds(p_cell) or str(p_label or "").startswith("sign:"):
                     continue
+                if not targets_specific_person:
+                    lower_p_lbl = str(p_label or "").lower()
+                    if "talked to here" in lower_p_lbl and "not talked to here" not in lower_p_lbl:
+                        continue
                 p_goals = approach_cells(after_kinds, p_cell, identified=after_identified, people=after_people)
                 if p_goals and shortest_path(after_kinds, (0, 0), p_goals, people=after_people) is not None:
                     return None
@@ -3708,9 +3728,19 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if not open_runs_by_dir:
             return None
 
+        open_edge_cell_set = {
+            c
+            for d_cand, d_runs in open_runs_by_dir.items()
+            if d_cand != opposite_dir
+            for r in d_runs
+            for c in r
+        }
         targets, _ = frontier_targets(gmap, after_kinds, blocked_moves=self._current_segment_blocked_moves())
         if not has_explicit_offscreen_target and any(
-            t.get("on_screen") and (t.get("path_steps") or t.get("steps") or 0) <= 4 for t in targets
+            t.get("on_screen")
+            and (t.get("path_steps") or t.get("steps") or 0) <= 4
+            and (t.get("dx"), t.get("dy")) not in open_edge_cell_set
+            for t in targets
         ):
             return None
 
@@ -3789,6 +3819,29 @@ class PokemonPlayThroughSupervisor(Supervisor):
 
         if mapped_next_arg is None or next_dir is None:
             return None
+
+        avoids_tall_grass = bool(
+            re.search(
+                r"\b(?:avoid(?:ing)?[^.]*\b(?:tall\s+)?grass|without\s+(?:cutting\s+through|stepping\s+in(?:to)?)[^.]*\b(?:tall\s+)?grass"
+                r"|rather\s+than\s+(?:cutting\s+through\s+)?(?:the\s+)?(?:\w+\s+)?(?:tall\s+)?grass"
+                r"|stay(?:ing)?\s+(?:on\s+the\s+(?:outer\s+)?(?:paved\s+)?(?:walkways?|paths?)|out\s+of\s+(?:the\s+)?(?:tall\s+)?grass))\b",
+                f"{self._task or ''} {self._guidance or ''} {movement_window_text or ''}",
+                re.IGNORECASE,
+            )
+        )
+        if avoids_tall_grass:
+            exit_c = parse_cell(mapped_next_arg)
+            if exit_c is not None and in_bounds(exit_c):
+                path_to_exit = shortest_path(after_kinds, (0, 0), [exit_c], people=after_people)
+                if path_to_exit is not None:
+                    dx_n, dy_n = DIRECTIONS[next_dir]
+                    beyond_c = (a_pos[0] + exit_c[0] + dx_n, a_pos[1] + exit_c[1] + dy_n)
+                    crosses_mapped_grass = any(
+                        "tall grass" in getattr(seg_map.get((a_pos[0] + px_s, a_pos[1] + py_s)), "tags", ())
+                        for _, _, (px_s, py_s) in path_to_exit
+                    ) or ("tall grass" in getattr(seg_map.get(beyond_c), "tags", ()))
+                    if crosses_mapped_grass:
+                        return None
 
         dx, dy = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
         steps_taken = abs(dx) + abs(dy)

@@ -165,6 +165,7 @@ def path_in_segment(
             nxt_cell = seg.get(nxt)
             nxt_tags = getattr(nxt_cell, "tags", ()) if nxt_cell is not None else ()
             if "tall grass" in nxt_tags:
+                step += 2
                 step_pen = 2
             elif nxt not in walked and visits.get(nxt, 0) == 0:
                 step_pen = 1
