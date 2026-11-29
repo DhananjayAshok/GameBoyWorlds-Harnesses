@@ -22,8 +22,8 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
 from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE, X_RANGE, Y_RANGE,
                                                      approach_cells, boundary_exit_direction, cell_kinds, compress_path, edge_cells,
                                                      edge_runs, filter_open_lane_edge_cells, format_path_runs,
-                                                     in_bounds, is_boundary_exit_direction, is_on_edge,
-                                                     parse_all_cells, parse_cell, parse_edge_direction, shortest_path,
+                                                     in_bounds, is_boundary_exit_direction, is_corner_wall_closed_unmapped_cell,
+                                                     is_on_edge, parse_all_cells, parse_cell, parse_edge_direction, shortest_path,
                                                      verbalize_edges, warp_cells)
 from execution.perception.pokemon.tiles import TileRecognizer, describe_state_screen, verbalize_tiles
 from execution.pokemon.executors import (CombatExecutor, DialogueExecutor, FreeExecutor,
@@ -747,9 +747,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     if nxt not in seeds:
                         continue
                 if not in_half_plane(nxt):
-                    if nc is None or nc.kind in (WALKABLE, UNKNOWN) or _is_open_door_cell(nxt, nc):
+                    if (
+                        (nc is None and not is_corner_wall_closed_unmapped_cell(seg, nxt, direction))
+                        or (nc is not None and nc.kind in (WALKABLE, UNKNOWN))
+                        or _is_open_door_cell(nxt, nc)
+                    ):
                         half_plane_open = True
                         break
+                    continue
+                if nc is None and is_corner_wall_closed_unmapped_cell(seg, nxt, direction):
                     continue
                 if nc is None or nc.kind == UNKNOWN or _is_open_door_cell(nxt, nc) or _has_unvisited_offscreen_entity(nxt):
                     half_plane_open = True
@@ -800,6 +806,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         nxt = (nxt[0] + nx_d, nxt[1] + ny_d)
                         nc = seg.get(nxt)
                     if nxt in blocked_targets or not in_forward_offset(nxt):
+                        continue
+                    if nc is None and is_corner_wall_closed_unmapped_cell(seg, nxt, direction):
                         continue
                     if nc is None or nc.kind == UNKNOWN or _is_open_door_cell(nxt, nc) or _has_unvisited_offscreen_entity(nxt):
                         open2 = True
@@ -3353,6 +3361,98 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return False
         return True
 
+    def _auto_small_building_traversal_or_exit_subgoal(self) -> Optional[str]:
+        if (
+            getattr(self, "_auto_appended_small_building_exit", False)
+            or self._out_of_calls()
+            or self._env_done()
+            or max(0, self._max_steps - self._calls) < 2
+            or self._agent_state() != AgentState.FREE_ROAM
+            or self._is_in_dialogue()
+        ):
+            return None
+        gmap = self._global_map()
+        place = self._current_map_place()
+        if gmap is None or place is None or self._start_place is None:
+            return None
+        cur_seg, cur_pos = place
+        s_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
+        if cur_seg == s_seg:
+            return None
+        is_indoor = (
+            gmap.is_indoor_building_segment(cur_seg)
+            if hasattr(gmap, "is_indoor_building_segment")
+            else (gmap.info(cur_seg).kind == "building")
+        )
+        if not is_indoor or gmap.frontier(cur_seg):
+            return None
+        seg_cells = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else {}
+        walk_cells = [g for g, mc in seg_cells.items() if mc.kind == WALKABLE]
+        if not walk_cells or len(walk_cells) > 64:
+            return None
+        w_xmin, w_xmax = min(g[0] for g in walk_cells), max(g[0] for g in walk_cells)
+        w_ymin, w_ymax = min(g[1] for g in walk_cells), max(g[1] for g in walk_cells)
+        if (w_xmax - w_xmin + 1) > 10 or (w_ymax - w_ymin + 1) > 8:
+            return None
+        interacted_here: set = set()
+        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
+            try:
+                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
+                if r_seg == cur_seg:
+                    interacted_here.add(r_pos)
+            except Exception:  # noqa: BLE001
+                pass
+        if not interacted_here:
+            return None
+        npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
+        if npc_reg is not None and hasattr(npc_reg, "map_people"):
+            try:
+                marks = list(npc_reg.map_people(gmap, cur_seg))
+            except Exception:  # noqa: BLE001
+                marks = []
+            if len(marks) > 2:
+                return None
+            talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"} | interacted_here
+            for m in marks:
+                if getattr(m, "talked", "no") != "no":
+                    continue
+                if not any(abs(m.square[0] - ts[0]) + abs(m.square[1] - ts[1]) <= 1 for ts in talked_squares):
+                    return None
+        doors_here = gmap.reachable_door_list(cur_seg)
+        unentered_doors = [d for d in doors_here if d.get("leads_to") is None and d.get("cells")]
+        entered_doors = [
+            d for d in doors_here
+            if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] == s_seg and d.get("cells")
+        ]
+        if len(doors_here) == 2 and len(unentered_doors) == 1:
+            target_cell = min(
+                unentered_doors[0]["cells"],
+                key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]),
+            )
+            rel_c = (target_cell[0] - cur_pos[0], target_cell[1] - cur_pos[1])
+            mc = seg_cells.get(target_cell)
+            is_stairs = mc is not None and "staircase" in getattr(mc, "tags", ())
+            portal_word = "staircase" if is_stairs else "outgoing doorway"
+            self._auto_appended_small_building_exit = True
+            return (
+                f"The player has walked to the unentered {portal_word} at {rel_c} "
+                f"(area coordinate {target_cell}) and stepped onto it to enter the area beyond."
+            )
+        if len(doors_here) == 1 and len(unentered_doors) == 0 and len(entered_doors) == 1:
+            if re.search(r"\b(?:buy|purchase|shop|mart|heal|nurse|pc|computer)\b", self._task or "", re.IGNORECASE):
+                return None
+            target_cell = min(
+                entered_doors[0]["cells"],
+                key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]),
+            )
+            rel_c = (target_cell[0] - cur_pos[0], target_cell[1] - cur_pos[1])
+            self._auto_appended_small_building_exit = True
+            return (
+                f"The player has walked to the exit mat at {rel_c} "
+                f"(area coordinate {target_cell}) and exited the building back outside."
+            )
+        return None
+
     def _should_stop_before_returning_exit_subgoal(self, subgoal: str, subgoal_index: int) -> Optional[str]:
         if self._total_calls <= 0 or subgoal_index <= 0 or not self._is_returning_exit_subgoal(subgoal):
             return None
@@ -3687,7 +3787,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
             action != "MoveOff"
             or not result.get("succeeded")
             or result.get("reason") != "left_screen"
-            or not made_progress
             or chain_count >= self.MAX_DETERMINISTIC_CORRIDOR_CHAIN
             or self._out_of_calls()
             or max(0, self._max_steps - self._calls) < 1
@@ -3917,6 +4016,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
 
         if not open_runs_by_dir:
             return None
+        if not made_progress:
+            if a_pos == b_pos or opposite_dir in open_runs_by_dir or move_dir not in open_runs_by_dir:
+                return None
 
         open_edge_cell_set = {
             c
@@ -4590,6 +4692,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     return self._finish("lost_battle", "The player lost a battle and blacked out.")
                 frame = self._current_frame()
                 self._perceive(frame)
+                auto_building_sg = self._auto_small_building_traversal_or_exit_subgoal()
+                if auto_building_sg is not None:
+                    self.plan.append(auto_building_sg)
+                    all_subgoals_judged = True
+                    continue
                 can_continue = (
                     continuation_replans < self.MAX_CONTINUATION_REPLANS
                     and not self._out_of_calls()

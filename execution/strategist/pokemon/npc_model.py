@@ -101,6 +101,13 @@ GIFT_OR_QUEST_PATTERN = re.compile(
 NAMED_SPEAKER_INTRO_PATTERN = re.compile(
     r"(?:\b(?:I'm|I\s+am|My\s+name's|My\s+name\s+is)\s+(?!OK\b)(?:[A-Z]{2,}\b|\?{2,})|(?i:\b(?:GYM\s+LEADER|ELITE\s+FOUR|CHAMPION)\b))"
 )
+DECLINED_TRADE_PATTERN = re.compile(
+    r"(?is)(?:"
+    r"\b(?:want\s+to\s+trade|would\s+you\s+like\s+to\s+trade|looking\s+for\s+(?:a\s+|an\s+)?[A-Z0-9.'♂♀\-]+\s*[?!.]?\s*want\s+to\s+trade)\b"
+    r".*\b(?:too\s+bad|don't\s+want\s+to|if\s+you\s+don't|you\s+don't\s+have)\b"
+    r"|\bdo\s+you\s+have\s+(?:a\s+|an\s+)?[A-Z0-9.'♂♀\-]+\?\s*(?:want\s+to\s+trade[\s\S]*?)?(?:that's\s+too\s+bad|aw,?\s+too\s+bad|well,?\s+if\s+you\s+don't)"
+    r")"
+)
 
 
 def _clean_dialogue_lines(text: str) -> List[str]:
@@ -133,12 +140,44 @@ def _match_item_pickup(text: str) -> Optional[re.Match[str]]:
     return ITEM_PICKUP_PATTERN.match(" ".join(lines))
 
 
+def _match_declined_trade_summary(text: str) -> Optional[Tuple[str, str]]:
+    if not text or not text.strip():
+        return None
+    if GIFT_OR_QUEST_PATTERN.search(text):
+        return None
+    joined = " ".join(_clean_dialogue_lines(text))
+    if not DECLINED_TRADE_PATTERN.search(joined):
+        return None
+    m_pair = re.search(
+        r"\b(?:trade\s+(?:it|your\s+([A-Z0-9.'♂♀\-]+))\s+for\s+(?:my\s+|a\s+|an\s+)?([A-Z0-9.'♂♀\-]+)"
+        r"|have\s+(?:a\s+|an\s+)?([A-Z0-9.'♂♀\-]+)\?\s*want\s+to\s+trade\s+it\s+for\s+(?:my\s+|a\s+|an\s+)?([A-Z0-9.'♂♀\-]+))",
+        joined,
+        re.IGNORECASE,
+    )
+    if m_pair:
+        want_mon = m_pair.group(1) or m_pair.group(3)
+        offer_mon = m_pair.group(2) or m_pair.group(4)
+        if want_mon and offer_mon:
+            return (
+                f"The speaker offered an in-game Pokémon trade ({offer_mon} for {want_mon}), which was not completed.",
+                "choice",
+            )
+    m_have = re.search(r"\bdo\s+you\s+have\s+(?:a\s+|an\s+)?([A-Z0-9.'♂♀\-]+)\?", joined, re.IGNORECASE)
+    if m_have:
+        want_mon = m_have.group(1)
+        return (
+            f"The speaker asked if the player had {want_mon} for an in-game trade, which was not completed.",
+            "choice",
+        )
+    return ("The speaker offered an in-game Pokémon trade, which was not completed.", "choice")
+
+
 def is_routine_service_text(text: str) -> bool:
     if not text or not text.strip():
         return False
     if GIFT_OR_QUEST_PATTERN.search(text):
         return False
-    if _match_item_pickup(text) is not None:
+    if _match_item_pickup(text) is not None or _match_declined_trade_summary(text) is not None:
         return True
     return bool(HEALING_SERVICE_PATTERN.search(text) or SHOP_SERVICE_PATTERN.search(text))
 
@@ -150,6 +189,9 @@ def routine_service_summary(text: str) -> Optional[Tuple[str, str]]:
     if item_match is not None:
         item_name = " ".join(item_match.group(1).split())
         return (f"The player found {item_name}.", "gift")
+    trade_summary = _match_declined_trade_summary(text)
+    if trade_summary is not None:
+        return trade_summary
     if HEALING_SERVICE_PATTERN.search(text):
         return ("The Pokémon Center nurse welcomed the player and healed their Pokémon to full health.", "other")
     if SHOP_SERVICE_PATTERN.search(text):

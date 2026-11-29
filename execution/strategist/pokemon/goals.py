@@ -512,6 +512,12 @@ def check_goals(goals: GoalTree, digest: str, notepad: str, vlm_caller: VLMCalle
         ):
             child_desc = (completed_node.description or "").lower()
             parent_desc = (subtree.root.description or "").lower()
+            if completed_node.source == "excursion":
+                break
+            if "(inside " in (current or "").lower() and any(
+                kw in parent_desc for kw in ("visit the city", "reach", "follow the", "route", "travel")
+            ):
+                break
             if subtree.root.source == "initial" and "visit the city" in parent_desc and (
                 has_unvisited_pokecenter_in_area
                 or not any(

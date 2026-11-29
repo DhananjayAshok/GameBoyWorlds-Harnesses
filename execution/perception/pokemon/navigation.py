@@ -2219,6 +2219,103 @@ def _straight_offscreen_depth(
     return min(depth, max_depth)
 
 
+def is_corner_wall_closed_unmapped_cell(
+    seg: Dict[Cell, Any],
+    cell: Cell,
+    direction: str,
+) -> bool:
+    x, y = cell
+    if seg.get(cell) is not None:
+        return False
+    if direction in ("right", "left"):
+        dx = 1 if direction == "right" else -1
+        for v_sign in (1, -1):
+            for gap in (1, 2, 3):
+                wy = y + v_sign * gap
+                if not all(seg.get((x, y + s * v_sign)) is None for s in range(1, gap)):
+                    continue
+                first_w = seg.get((x, wy))
+                first_h = getattr(first_w, "hashes", None) if first_w is not None else None
+                if not first_h or None in first_h or len(set(first_h)) <= 1:
+                    continue
+                if not all(
+                    (mc := seg.get((x + ox * dx, wy + k * v_sign))) is not None
+                    and getattr(mc, "kind", None) == BLOCKED
+                    and getattr(mc, "hashes", None) == first_h
+                    for k in range(6)
+                    for ox in (0, 1)
+                ):
+                    continue
+                if not all(
+                    seg.get((x - dx, wy + k * v_sign)) is not None
+                    and getattr(seg.get((x - dx, wy + k * v_sign)), "kind", None) != BLOCKED
+                    for k in range(3)
+                ):
+                    continue
+                for p in range(0, 4 - gap):
+                    yb = y - p * v_sign
+                    if not all(
+                        seg.get((x - dx, y + s * v_sign)) is not None
+                        and getattr(seg.get((x - dx, y + s * v_sign)), "kind", None) == WALKABLE
+                        for s in range(-p + 1, gap)
+                    ):
+                        continue
+                    if all(
+                        seg.get((x - dx * m, yb)) is not None
+                        and getattr(seg.get((x - dx * m, yb)), "kind", None) == BLOCKED
+                        for m in range(1, 7)
+                    ) and all(
+                        seg.get((x - dx * m, yb + v_sign)) is not None
+                        and getattr(seg.get((x - dx * m, yb + v_sign)), "kind", None) == WALKABLE
+                        for m in range(1, 5)
+                    ):
+                        return True
+    elif direction in ("up", "down"):
+        dy = 1 if direction == "up" else -1
+        for h_sign in (1, -1):
+            for gap in (1, 2, 3):
+                wx = x + h_sign * gap
+                if not all(seg.get((x + s * h_sign, y)) is None for s in range(1, gap)):
+                    continue
+                first_w = seg.get((wx, y))
+                first_h = getattr(first_w, "hashes", None) if first_w is not None else None
+                if not first_h or None in first_h or len(set(first_h)) <= 1:
+                    continue
+                if not all(
+                    (mc := seg.get((wx + k * h_sign, y + oy * dy))) is not None
+                    and getattr(mc, "kind", None) == BLOCKED
+                    and getattr(mc, "hashes", None) == first_h
+                    for k in range(6)
+                    for oy in (0, 1)
+                ):
+                    continue
+                if not all(
+                    seg.get((wx + k * h_sign, y - dy)) is not None
+                    and getattr(seg.get((wx + k * h_sign, y - dy)), "kind", None) != BLOCKED
+                    for k in range(3)
+                ):
+                    continue
+                for p in range(0, 4 - gap):
+                    xb = x - p * h_sign
+                    if not all(
+                        seg.get((x + s * h_sign, y - dy)) is not None
+                        and getattr(seg.get((x + s * h_sign, y - dy)), "kind", None) == WALKABLE
+                        for s in range(-p + 1, gap)
+                    ):
+                        continue
+                    if all(
+                        seg.get((xb, y - dy * m)) is not None
+                        and getattr(seg.get((xb, y - dy * m)), "kind", None) == BLOCKED
+                        for m in range(1, 7)
+                    ) and all(
+                        seg.get((xb - h_sign, y - dy * m)) is not None
+                        and getattr(seg.get((xb - h_sign, y - dy * m)), "kind", None) == WALKABLE
+                        for m in range(1, 5)
+                    ):
+                        return True
+    return False
+
+
 def run_pocket_bounds(
     global_map: Optional[Any],
     direction: str,
@@ -2319,9 +2416,15 @@ def run_pocket_bounds(
                 if nxt not in seeds:
                     continue
             if not in_half_plane(nxt):
-                if nc is None or getattr(nc, "kind", None) in (WALKABLE, "unknown") or _is_door_cell(nxt, nc):
+                if (
+                    (nc is None and not is_corner_wall_closed_unmapped_cell(seg, nxt, direction))
+                    or getattr(nc, "kind", None) in (WALKABLE, "unknown")
+                    or _is_door_cell(nxt, nc)
+                ):
                     half_plane_open = True
                     break
+                continue
+            if nc is None and is_corner_wall_closed_unmapped_cell(seg, nxt, direction):
                 continue
             if nc is None or getattr(nc, "kind", None) == "unknown" or _is_door_cell(nxt, nc):
                 half_plane_open = True
@@ -2369,6 +2472,8 @@ def run_pocket_bounds(
                     nxt = (nxt[0] + nx_d, nxt[1] + ny_d)
                     nc = seg.get(nxt)
                 if not in_forward_offset(nxt):
+                    continue
+                if nc is None and is_corner_wall_closed_unmapped_cell(seg, nxt, direction):
                     continue
                 if nc is None or getattr(nc, "kind", None) == "unknown" or _is_door_cell(nxt, nc):
                     open2 = True

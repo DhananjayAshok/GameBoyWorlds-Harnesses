@@ -1505,6 +1505,9 @@ class PokemonStrategist:
             )
             if not has_known_gym:
                 return None
+        nearby_unentered = [item for item in unentered_candidates if item[0] <= 25]
+        if len(nearby_unentered) > 1 or self._unvisited_pokemon_center_door_in_area() is not None:
+            return None
         unentered_candidates.sort(key=lambda item: item[0])
         nearest_dist, nearest_cell, _ = unentered_candidates[0]
         if nearest_dist > 15 or nearest_dist == 0:
@@ -2485,11 +2488,12 @@ class PokemonStrategist:
 
         terminus = self._route_terminus_unentered_door()
         if subtree.root.source == "excursion" and terminus is None:
-            if min_entered_dist is not None and min_entered_dist <= 25:
+            unentered_here = [d for d in doors_here if d.get("leads_to") is None and d.get("cells")]
+            if (min_entered_dist is not None and min_entered_dist <= 25) or len(unentered_here) >= 2:
                 self.goals.set_status(
                     path,
                     "complete",
-                    "Returned to town after completing the route excursion.",
+                    "Completed the route excursion and arrived at the next destination.",
                     episode_number=n,
                 )
                 next_sub = self.goals.frontier()
@@ -2497,7 +2501,12 @@ class PokemonStrategist:
                     next_path = self.goals.path_to(next_sub)
                     if next_path is not None:
                         self.goals.set_frontier(next_path, n, episode_number=n)
-                return
+                subtree = self.goals.frontier()
+                if subtree is None:
+                    return
+                path = self.goals.path_to(subtree)
+                if path is None:
+                    return
 
         if self._is_party_hp_low():
             return
@@ -2510,15 +2519,16 @@ class PokemonStrategist:
             steps, sec = terminus["steps"], terminus["sector"]
             min_ent = terminus["min_entered_dist"]
             landmark_desc = (
-                f"Enter the unentered building doorway at ({dx}, {dy}) at the end of the route "
-                f"and interact with the person inside"
+                f"Enter the unentered building doorway at ({dx}, {dy}) at the end of the route, "
+                f"talk to the person inside, and take any outgoing staircase/doorway or exit back outside"
             )
             landmark_details = (
                 f"You have reached an unentered building doorway at ({dx}, {dy}) ({steps} steps {sec} "
                 f"from current position {cur_pos}, while previously visited town buildings are {min_ent}+ "
                 f"steps away). Enter ({dx}, {dy}), talk to the person or complete the event inside, and "
-                f"if it is a small single-room house with no other doorway or staircase, exit back outside "
-                f"in the same episode before backtracking toward town or the Gym.{story_suffix}"
+                f"then take the outgoing staircase/doorway inside (if it is a connector/gatehouse building) "
+                f"or exit back out the front entrance mat (if it is a small 1-door single-room house) in the "
+                f"same episode.{story_suffix}"
             )
             if subtree.root.source == "excursion":
                 if subtree.root.description != landmark_desc or subtree.root.details != landmark_details:
@@ -2773,8 +2783,9 @@ class PokemonStrategist:
             tdx, tdy = terminus["dx"], terminus["dy"]
             t_note = (
                 f"- Route terminus priority: You are currently {terminus['steps']} steps {terminus['sector']} "
-                f"from the unentered building doorway at ({tdx}, {tdy}) (`NOT entered yet`). Enter ({tdx}, {tdy}) "
-                f"and talk to the person inside before backtracking across the route toward town."
+                f"from the unentered building doorway at ({tdx}, {tdy}) (`NOT entered yet`). Enter ({tdx}, {tdy}), "
+                f"talk to the person inside, and take the outgoing staircase/doorway inside (or exit back outside "
+                f"if it is a 1-door room) in the same episode before backtracking across the route toward town."
             )
             if f"({tdx}, {tdy})" not in notepad_text or re.search(
                 r"Immediate plan:\s*\n\s*1\.\s*(?:Walk|Return|Head|Go)\s+(?:west|south|back)",
