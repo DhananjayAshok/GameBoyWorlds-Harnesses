@@ -2204,7 +2204,54 @@ class NPCRegistry(StrategistArtifact):
                                              or npc_model.is_routine_conversation(self, conv)):
                     npc.needs = None
 
+    def _prune_cross_map_indoor_sightings(self, gmap: GlobalMap) -> None:
+        pruned_unlinked_doors: Dict[int, Set[Cell]] = {}
+        for src in getattr(gmap, "merged_into", {}):
+            if 0 <= src < len(gmap.segments) and gmap.segments[src]:
+                continue
+            r_seg, r_off = gmap.resolve(src, (0, 0))
+            if gmap.info(r_seg).kind != "outdoors":
+                continue
+            for d in gmap.door_list(r_seg):
+                if d.get("leads_to") is None and any(
+                    abs(c[0] - r_off[0]) + abs(c[1] - r_off[1]) <= 1 for c in d["cells"]
+                ):
+                    pruned_unlinked_doors.setdefault(r_seg, set()).add(r_off)
+                    break
+        if not pruned_unlinked_doors:
+            return
+        trail_at: Dict[int, Tuple[int, Cell]] = {}
+        for t, s, p in getattr(gmap, "trail", ()):
+            trail_at[t] = gmap.resolve(s, p)
+        for npc in self.live_npcs():
+            if not npc.sightings:
+                continue
+            kept: List[Sighting] = []
+            for s in npc.sightings:
+                rseg, rsq = self.place(gmap, s)
+                if rseg in pruned_unlinked_doors:
+                    from_pruned = (
+                        s.segment in gmap.merged_into
+                        and (not (0 <= s.segment < len(gmap.segments)) or not gmap.segments[s.segment])
+                    )
+                    t_sp = trail_at.get(s.map_step)
+                    at_door_off = (
+                        t_sp is not None
+                        and t_sp[0] == rseg
+                        and t_sp[1] in pruned_unlinked_doors[rseg]
+                        and -4 <= rsq[0] - t_sp[1][0] <= 5
+                        and 0 <= rsq[1] - t_sp[1][1] <= 4
+                    )
+                    if from_pruned or at_door_off:
+                        continue
+                kept.append(s)
+            if len(kept) != len(npc.sightings):
+                npc.sightings = kept
+                if not npc.sightings and not npc.conversations:
+                    npc.needs = None
+
     def _normalize_coordinates(self, gmap: GlobalMap) -> None:
+        self._prune_cross_map_indoor_sightings(gmap)
         for npc in self.npcs.values():
             for s in npc.sightings:
                 s.segment, s.square = gmap.resolve(s.segment, s.square)

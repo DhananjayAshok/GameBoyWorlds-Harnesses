@@ -567,6 +567,20 @@ def _leads_to_description(gmap: GlobalMap, leads_to: int) -> str:
                 f"(dead-end branch, fully explored — no unentered doors or unexplored exits)"
             )
         return f"leads to {label} (dead-end branch, fully explored — no unentered doors or unexplored exits)"
+    target_seg = gmap.resolve(leads_to, (0, 0))[0]
+    if gmap.info(target_seg).kind not in ("outdoors", "cave") and len(branch.get("segments", ())) <= 6:
+        rem_parts = []
+        f_cnt = int(branch.get("frontiers", 0) or 0)
+        d_cnt = int(branch.get("unentered_doors", 0) or 0)
+        p_cnt = int(branch.get("untalked_people", 0) or 0)
+        if f_cnt > 0:
+            rem_parts.append(f"{f_cnt} unexplored edge square{'s' if f_cnt != 1 else ''}")
+        if d_cnt > 0:
+            rem_parts.append(f"{d_cnt} unentered door{'s' if d_cnt != 1 else ''}/stairs")
+        if p_cnt > 0:
+            rem_parts.append(f"{p_cnt} untalked-to {'person' if p_cnt == 1 else 'people'}")
+        if rem_parts:
+            return f"leads to {label} (not fully explored: {', '.join(rem_parts)} inside)"
     if gmap.info(leads_to).explored is not None and not gmap.frontier(leads_to):
         return f"leads to {label}, fully explored"
     return f"leads to {label}"
@@ -667,7 +681,17 @@ def elsewhere_lines(gmap: GlobalMap, groups: List[Dict[str, Any]]) -> List[str]:
         areas = []
         for si, plan in g["areas"]:
             n = len(gmap.frontier(si))
-            edge = f"{n} unexplored edge square{'s' if n != 1 else ''}"
+            reach = gmap.reachable_cells(si)
+            u_doors = sum(1 for d in gmap.reachable_door_list(si, reach) if d.get("leads_to") is None)
+            u_people = gmap._unexplored_indoor_people_count(si) if hasattr(gmap, "_unexplored_indoor_people_count") else 0
+            parts = []
+            if n > 0 or (u_doors == 0 and u_people == 0):
+                parts.append(f"{n} unexplored edge square{'s' if n != 1 else ''}")
+            if u_doors > 0:
+                parts.append(f"{u_doors} unentered door{'s' if u_doors != 1 else ''}/stairs")
+            if u_people > 0:
+                parts.append(f"{u_people} untalked-to {'person' if u_people == 1 else 'people'}")
+            edge = ", ".join(parts)
             if plan is None:
                 areas.append(f"{gmap.area_label(si)} ({edge})")
                 continue

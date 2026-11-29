@@ -4363,23 +4363,47 @@ class GlobalMap(StrategistArtifact):
         reach = self.reachable_cells(si) if reachable is None else reachable
         return [d for d in self.door_list(si) if self.is_door_reachable(si, d, reach)]
 
+    def _unexplored_indoor_people_count(self, segment: int) -> int:
+        npcs = getattr(self, "_npcs", None)
+        if npcs is None or not hasattr(npcs, "map_people"):
+            return 0
+        if self.info(segment).kind in (OUTDOORS, CAVE):
+            return 0
+        try:
+            marks = list(npcs.map_people(self, segment))
+        except Exception:  # noqa: BLE001
+            return 0
+        if not marks:
+            return 0
+        talked_n = sum(1 for m in marks if getattr(m, "talked", "no") != "no")
+        untalked_n = sum(1 for m in marks if getattr(m, "talked", "no") == "no")
+        return untalked_n if talked_n == 0 else 0
+
     def branch_exploration(self, from_segment: int, target_segment: int) -> Dict[str, Any]:
         from collections import deque
 
         start_seg = self.resolve(from_segment, (0, 0))[0]
         root_target = self.resolve(target_segment, (0, 0))[0]
         if root_target == start_seg or not (0 <= root_target < len(self.segments)) or not self.segments[root_target]:
-            return {"exhausted": False, "segments": [], "frontiers": 0, "unentered_doors": 0}
+            return {
+                "exhausted": False,
+                "segments": [],
+                "frontiers": 0,
+                "unentered_doors": 0,
+                "untalked_people": 0,
+            }
         seen = {start_seg, root_target}
         queue = deque([root_target])
         order: List[int] = []
         total_frontiers = 0
         total_unentered = 0
+        total_untalked = 0
         while queue:
             si = queue.popleft()
             order.append(si)
             reach = self.reachable_cells(si)
             total_frontiers += len(self.frontier(si, reachable=reach))
+            total_untalked += self._unexplored_indoor_people_count(si)
             for d in self.reachable_door_list(si, reach):
                 leads = d.get("leads_to")
                 if leads is None:
@@ -4390,10 +4414,11 @@ class GlobalMap(StrategistArtifact):
                         seen.add(nxt)
                         queue.append(nxt)
         return {
-            "exhausted": total_frontiers == 0 and total_unentered == 0,
+            "exhausted": total_frontiers == 0 and total_unentered == 0 and total_untalked == 0,
             "segments": order,
             "frontiers": total_frontiers,
             "unentered_doors": total_unentered,
+            "untalked_people": total_untalked,
         }
 
     def frontier(self, segment: Optional[int] = None, reachable: Optional[set] = None) -> List[Cell]:
@@ -4405,9 +4430,9 @@ class GlobalMap(StrategistArtifact):
         info = self.info(si)
         visits = self.visits[si] if si < len(self.visits) else Counter()
         check_void = info.kind not in (OUTDOORS, CAVE) and len(visits) > 1
-        void_cols = (
+        void_cells = (
             {
-                g[0]
+                g
                 for g, mc in seg.items()
                 if mc.pixels is not None
                 and int(mc.pixels.max()) <= BLACK_LEVEL
@@ -4416,18 +4441,27 @@ class GlobalMap(StrategistArtifact):
             if check_void
             else set()
         )
-        void_rows = (
-            {
-                g[1]
-                for g, mc in seg.items()
-                if mc.pixels is not None
-                and int(mc.pixels.max()) <= BLACK_LEVEL
-                and int(mc.pixels.min()) == int(mc.pixels.max())
-            }
-            if check_void
-            else set()
-        )
-        has_void = bool(void_cols)
+        void_cols = {g[0] for g in void_cells}
+        void_rows = {g[1] for g in void_cells}
+        has_void = bool(void_cells)
+        has_north_void = has_south_void = has_west_void = has_east_void = False
+        v_xspan = v_yspan = 0
+        if has_void:
+            walk_cells = [g for g, mc in seg.items() if mc.kind == WALKABLE]
+            if walk_cells:
+                w_xmin = min(g[0] for g in walk_cells)
+                w_xmax = max(g[0] for g in walk_cells)
+                w_ymin = min(g[1] for g in walk_cells)
+                w_ymax = max(g[1] for g in walk_cells)
+                has_north_void = any(w_xmin <= vx <= w_xmax and vy > w_ymax for vx, vy in void_cells)
+                has_south_void = any(w_xmin <= vx <= w_xmax and vy < w_ymin for vx, vy in void_cells)
+                has_west_void = any(w_ymin <= vy <= w_ymax and vx < w_xmin for vx, vy in void_cells)
+                has_east_void = any(w_ymin <= vy <= w_ymax and vx > w_xmax for vx, vy in void_cells)
+            if visits:
+                v_xs = [g[0] for g in visits]
+                v_ys = [g[1] for g in visits]
+                v_xspan = max(v_xs) - min(v_xs)
+                v_yspan = max(v_ys) - min(v_ys)
         cave_void_cells = (
             [
                 g
@@ -4464,9 +4498,21 @@ class GlobalMap(StrategistArtifact):
                     continue
                 if has_void and visits.get(g, 0) == 0:
                     if dx != 0 and (g[0] in void_cols or u[0] in void_cols):
-                        continue
+                        side_bounded = (
+                            (has_east_void if dx > 0 else has_west_void)
+                            or (has_north_void and has_south_void and (v_yspan >= 2 or len(visits) >= 4))
+                            or (v_yspan >= 4 and len(visits) >= 4)
+                        )
+                        if side_bounded:
+                            continue
                     if dy != 0 and (g[1] in void_rows or u[1] in void_rows):
-                        continue
+                        side_bounded = (
+                            (has_north_void if dy > 0 else has_south_void)
+                            or (has_west_void and has_east_void and (v_xspan >= 2 or v_yspan >= 1) and len(visits) >= 3)
+                            or (v_xspan >= 4 and len(visits) >= 4)
+                        )
+                        if side_bounded:
+                            continue
                 if cave_void_cells and visits.get(g, 0) == 0:
                     f_void = sum(
                         1

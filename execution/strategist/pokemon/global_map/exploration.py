@@ -16,11 +16,24 @@ FAILURE_EPISODES = 3
 EXPLORE_EPISODES = 3
 
 
+def _segment_needs_elsewhere_exploration(gmap: GlobalMap, si: int) -> bool:
+    if gmap.frontier(si):
+        return True
+    if gmap.info(si).kind in ("outdoors", "cave"):
+        return False
+    reach = gmap.reachable_cells(si)
+    if any(d.get("leads_to") is None for d in gmap.reachable_door_list(si, reach)):
+        return True
+    if hasattr(gmap, "_unexplored_indoor_people_count") and gmap._unexplored_indoor_people_count(si) > 0:
+        return True
+    return False
+
+
 def explore_elsewhere(gmap: GlobalMap) -> List[Dict[str, Any]]:
     groups: Dict[Any, Dict[str, Any]] = {}
     unreachable = []
     for si, seg in enumerate(gmap.segments):
-        if not seg or si in gmap.merged_into or si == gmap.segment or not gmap.frontier(si):
+        if not seg or si in gmap.merged_into or si == gmap.segment or not _segment_needs_elsewhere_exploration(gmap, si):
             continue
         plan = plan_route(gmap, [si])
         if plan is None or not plan["hops"]:
@@ -75,12 +88,28 @@ def explore_text(
         if leads_to is None or gmap.resolve(leads_to, (0, 0))[0] == gmap.segment:
             continue
         branch = gmap.branch_exploration(gmap.segment, leads_to)
+        chain = " -> ".join(gmap.area_label(si) for si in branch["segments"])
         if branch["exhausted"]:
-            chain = " -> ".join(gmap.area_label(si) for si in branch["segments"])
             lines.append(
                 f"- Door/stairs in {here} leading to {chain}: dead-end branch, fully explored "
                 f"(0 unexplored edges, 0 unentered doors)."
             )
+        elif gmap.info(gmap.resolve(leads_to, (0, 0))[0]).kind not in ("outdoors", "cave") and len(branch.get("segments", ())) <= 6:
+            rem_parts = []
+            f_cnt = int(branch.get("frontiers", 0) or 0)
+            d_cnt = int(branch.get("unentered_doors", 0) or 0)
+            p_cnt = int(branch.get("untalked_people", 0) or 0)
+            if f_cnt > 0:
+                rem_parts.append(f"{f_cnt} unexplored edge square{'s' if f_cnt != 1 else ''}")
+            if d_cnt > 0:
+                rem_parts.append(f"{d_cnt} unentered door{'s' if d_cnt != 1 else ''}/stairs")
+            if p_cnt > 0:
+                rem_parts.append(f"{p_cnt} untalked-to {'person' if p_cnt == 1 else 'people'}")
+            if rem_parts:
+                lines.append(
+                    f"- Door/stairs in {here} leading to {chain}: partially explored building branch "
+                    f"({', '.join(rem_parts)} inside)."
+                )
     groups = explore_elsewhere(gmap)
     if groups:
         lines.append("Other areas with unexplored edges, grouped by the way out of here:")
