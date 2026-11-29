@@ -3,7 +3,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 
 from .routes import _snap, compress_moves, path_in_segment, plan_route, walked_squares
-from .text import (LEGEND, _mapped_paths_from_start, _obstacle_detour_info, ascii_window, blocked_moves_lines,
+from .text import (LEGEND, _door_priority_tier, _mapped_paths_from_start, _obstacle_detour_info,
+                   _outdoor_town_door_context, _unentered_door_cues, ascii_window, blocked_moves_lines,
                    door_lines, elsewhere_lines, frontier_targets, project_route_next_leg, route_lines, sector)
 
 if TYPE_CHECKING:
@@ -83,6 +84,59 @@ def explore_text(
             lines.append("  - most unexplored edge lies: " + ", ".join(f"{s} ({n} squares)" for s, n in mass.most_common(3)) + ".")
     if unentered:
         lines.append(f"- {here}, where you are: {unentered} door(s) or stairs not entered yet.")
+        px, py = gmap.pos
+        walked_here = walked_squares(gmap, gmap.segment)
+        reached_here = _mapped_paths_from_start(gmap, blocked_moves=blocked_moves, local_kinds=local_kinds)
+        ctx = _outdoor_town_door_context(gmap, gmap.segment, doors=doors)
+        unentered_items = []
+        for door in doors:
+            if door.get("leads_to") is not None:
+                continue
+            goal_cell = min(door["cells"], key=lambda g: abs(g[0] - px) + abs(g[1] - py))
+            dx, dy = goal_cell[0] - px, goal_cell[1] - py
+            steps = abs(dx) + abs(dy)
+            snapped = _snap(gmap, gmap.segment, goal_cell, walked_here)
+            found = (
+                path_in_segment(gmap, gmap.segment, (px, py), snapped, walked_here, blocked_moves=blocked_moves)
+                if snapped is not None
+                else None
+            )
+            p_moves = compress_moves(found[1]) if (found is not None and found[1]) else None
+            p_steps = len(found[1]) if found is not None else None
+            next_leg = (
+                project_route_next_leg(gmap, found[1], local_kinds=local_kinds, goal_rel=(dx, dy))
+                if (found is not None and found[1])
+                else None
+            )
+            detour_info = (
+                _obstacle_detour_info(gmap, goal_cell, local_kinds, reached=reached_here, blocked_moves=blocked_moves)
+                if p_moves is None
+                else None
+            )
+            cues = _unentered_door_cues(gmap, door["cells"], ctx=ctx)
+            tier = _door_priority_tier(gmap, None, door["cells"], cues, ctx, gmap.segment)
+            unentered_items.append((tier, steps, dx, dy, cues, p_steps, p_moves, next_leg, detour_info))
+        for _tier, steps, dx, dy, cues, p_steps, p_moves, next_leg, detour_info in sorted(unentered_items, key=lambda x: x[:4])[:8]:
+            leg_note = f" [next on-screen leg: {next_leg}]" if next_leg else ""
+            if p_moves:
+                route_note = f" (mapped route, {p_steps} moves: {p_moves}{leg_note})"
+            elif detour_info is not None and detour_info.get("frontier_rel") is not None and detour_info.get("frontier_moves"):
+                f_rel = detour_info["frontier_rel"]
+                f_dist = detour_info.get("frontier_door_dist")
+                f_steps = detour_info.get("frontier_steps")
+                f_moves = detour_info.get("frontier_moves")
+                f_leg = detour_info.get("frontier_next_leg")
+                f_leg_note = f" [next on-screen leg: {f_leg}]" if f_leg else ""
+                route_note = (
+                    f" (no direct mapped path yet; nearest reachable unexplored edge toward this door is {f_rel}, "
+                    f"{f_dist} step{'s' if f_dist != 1 else ''} from door; mapped route, {f_steps} moves: {f_moves}{f_leg_note})"
+                )
+            else:
+                route_note = ""
+            lines.append(
+                f"  - unentered door/stairs at ({dx}, {dy}), {steps} steps {sector(dx, dy) if steps else 'here'}: "
+                f"NOT entered yet{cues}{route_note}"
+            )
     for door in doors:
         leads_to = door["leads_to"]
         if leads_to is None or gmap.resolve(leads_to, (0, 0))[0] == gmap.segment:

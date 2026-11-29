@@ -420,13 +420,27 @@ def create_subgoals(goals: GoalTree, knowledge: KnowledgeTree, current: str, exp
         return
 
 
+def is_broad_area_exploration_goal(description: Optional[str], details: Optional[str] = None) -> bool:
+    text = f"{description or ''} {details or ''}".lower()
+    return (
+        ("unexplored edge" in text and "unentered" in text)
+        or ("explore the unexplored" in text)
+        or ("uncover the remaining" in text and ("unentered" in text or "find the way" in text))
+    )
+
+
 def _should_decide_goal(subtree: GoalSubtree, episode_number: int,
                         episode_status: Optional[str] = None, subgoal_every: int = 5) -> bool:
     if subtree.root.source == "override":
         return False
     if episode_status == "completed":
         since = subtree.root.frontier_since
-        if since is None or episode_number - since < subgoal_every:
+        cadence = (
+            min(subgoal_every, 2)
+            if is_broad_area_exploration_goal(subtree.root.description, subtree.root.details)
+            else subgoal_every
+        )
+        if since is None or episode_number - since < cadence:
             return False
     return True
 

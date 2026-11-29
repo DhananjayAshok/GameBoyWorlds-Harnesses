@@ -393,7 +393,147 @@ def route_lines(gmap: GlobalMap) -> List[str]:
     return lines
 
 
-MAX_DOOR_LINES = 8
+MAX_DOOR_LINES = 12
+
+
+def _outdoor_town_door_context(
+    gmap: GlobalMap,
+    segment: Optional[int] = None,
+    doors: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    si = gmap.segment if segment is None else segment
+    si = gmap.resolve(si, (0, 0))[0]
+    seg = gmap.segments[si] if 0 <= si < len(gmap.segments) else {}
+    is_outdoor = gmap.info(si).kind == "outdoors"
+    doors_list = list(doors) if doors is not None else gmap.reachable_door_list(si)
+    hub_cells: List[Cell] = []
+    if is_outdoor and seg:
+        for d in doors_list:
+            lt = d.get("leads_to")
+            cells = d.get("cells") or []
+            if lt is not None:
+                lname = (gmap.info(gmap.resolve(lt, (0, 0))[0]).name or "").lower()
+                if "center" in lname or "gym" in lname:
+                    hub_cells.extend(cells)
+            else:
+                for dc in cells:
+                    for ox in range(-3, 4):
+                        for oy in range(-1, 2):
+                            nb = (dc[0] + ox, dc[1] + oy)
+                            c = seg.get(nb)
+                            if c is not None and "sign" in c.tags and hasattr(gmap, "cell_facility_sign_label"):
+                                lbl = gmap.cell_facility_sign_label(si, nb)
+                                if lbl in ("Pokémon Center sign", "Gym sign"):
+                                    hub_cells.append(dc)
+    town_doors: List[Dict[str, Any]] = []
+    for d in doors_list:
+        cells = d.get("cells") or []
+        if not cells:
+            continue
+        c0 = cells[0]
+        if not hub_cells or min(abs(c0[0] - hc[0]) + abs(c0[1] - hc[1]) for hc in hub_cells) <= 35:
+            town_doors.append(d)
+    if not town_doors:
+        town_doors = list(doors_list)
+    town_ys = [c[1] for d in town_doors for c in (d.get("cells") or [])] or [0]
+    town_xs = [c[0] for d in town_doors for c in (d.get("cells") or [])] or [0]
+    return {
+        "is_outdoor": is_outdoor,
+        "hub_cells": hub_cells,
+        "town_doors": town_doors,
+        "min_ty": min(town_ys),
+        "max_ty": max(town_ys),
+        "min_tx": min(town_xs),
+        "max_tx": max(town_xs),
+    }
+
+
+def _perimeter_road_exit_direction(
+    gmap: GlobalMap,
+    door_cells: List[Cell],
+    ctx: Optional[Dict[str, Any]] = None,
+    segment: Optional[int] = None,
+) -> Optional[str]:
+    if not door_cells:
+        return None
+    si = gmap.segment if segment is None else segment
+    si = gmap.resolve(si, (0, 0))[0]
+    seg = gmap.segments[si] if 0 <= si < len(gmap.segments) else {}
+    if not seg:
+        return None
+    if ctx is None:
+        ctx = _outdoor_town_door_context(gmap, si)
+    if not ctx.get("is_outdoor") or len(ctx.get("town_doors") or ()) < 4:
+        return None
+    c0 = door_cells[0]
+    hub_cells = ctx.get("hub_cells") or []
+    in_hub = not hub_cells or min(abs(c0[0] - hc[0]) + abs(c0[1] - hc[1]) for hc in hub_cells) <= 35
+    if not in_hub:
+        return None
+    min_ty, max_ty = int(ctx["min_ty"]), int(ctx["max_ty"])
+    min_tx, max_tx = int(ctx["min_tx"]), int(ctx["max_tx"])
+    south_road = 0
+    for step in range(1, 20):
+        if any(
+            seg.get((c0[0] + ox, c0[1] - step)) is not None
+            and seg[(c0[0] + ox, c0[1] - step)].kind == WALKABLE
+            for ox in (-1, 0, 1)
+        ):
+            south_road += 1
+        else:
+            break
+    if c0[1] >= max_ty - 2 and max_ty - min_ty >= 12 and south_road >= 8:
+        return "northern"
+    is_side_gate = len(door_cells) >= 2 and any(c[1] != c0[1] for c in door_cells)
+    if c0[0] <= min_tx + 2 and max_tx - min_tx >= 12 and is_side_gate:
+        return "western"
+    if c0[0] >= max_tx - 2 and max_tx - min_tx >= 12 and is_side_gate:
+        return "eastern"
+    return None
+
+
+def _door_priority_tier(
+    gmap: GlobalMap,
+    leads_to: Optional[int],
+    door_cells: List[Cell],
+    cues: str,
+    ctx: Dict[str, Any],
+    segment: Optional[int] = None,
+) -> int:
+    si = gmap.segment if segment is None else segment
+    si = gmap.resolve(si, (0, 0))[0]
+    if not ctx.get("is_outdoor"):
+        if leads_to is None:
+            return 0
+        branch = gmap.branch_exploration(si, leads_to)
+        return 2 if branch["exhausted"] else 1
+    c0 = door_cells[0] if door_cells else (0, 0)
+    hub_cells = ctx.get("hub_cells") or []
+    in_hub = not hub_cells or min(abs(c0[0] - hc[0]) + abs(c0[1] - hc[1]) for hc in hub_cells) <= 35
+    if leads_to is None:
+        if "perimeter road exit/gatehouse candidate" in cues:
+            return 0
+        if any(lbl in cues for lbl in ("Poké Mart sign", "Pokémon Center sign", "Gym sign")):
+            return 0
+        if "sign" in cues and in_hub:
+            return 1
+        if in_hub:
+            return 2
+        return 3
+    branch = gmap.branch_exploration(si, leads_to)
+    if branch["exhausted"]:
+        return 5
+    target_seg = gmap.resolve(leads_to, (0, 0))[0]
+    is_local_building = (
+        gmap.info(target_seg).kind not in ("outdoors", "cave")
+        and len(branch.get("segments", ())) <= 6
+    )
+    if is_local_building:
+        if int(branch.get("unentered_doors", 0) or 0) > 0:
+            return 1
+        if int(branch.get("frontiers", 0) or 0) > 0 or int(branch.get("untalked_people", 0) or 0) > 0:
+            return 2
+    return 4
 
 
 def _obstacle_detour_info(
@@ -551,7 +691,11 @@ def _obstacle_detour_edge(
     return info.get("leave_edge") if info is not None else None
 
 
-def _unentered_door_cues(gmap: GlobalMap, door_cells: List[Cell]) -> str:
+def _unentered_door_cues(
+    gmap: GlobalMap,
+    door_cells: List[Cell],
+    ctx: Optional[Dict[str, Any]] = None,
+) -> str:
     seg = gmap.current
     if not seg:
         return ""
@@ -570,6 +714,9 @@ def _unentered_door_cues(gmap: GlobalMap, door_cells: List[Cell]) -> str:
                 if c is not None and "sign" in c.tags:
                     sign_cells.add(nb)
     cues = []
+    perim_dir = _perimeter_road_exit_direction(gmap, door_cells, ctx=ctx)
+    if perim_dir:
+        cues.append(f"perimeter road exit/gatehouse candidate at {perim_dir} end of road")
     if sign_cells:
         nearest = min(sign_cells, key=lambda s: abs(s[0] - px) + abs(s[1] - py))
         facility_label = None
@@ -629,8 +776,10 @@ def door_lines(
     px, py = gmap.pos
     walked = walked_squares(gmap, gmap.segment)
     reached = _mapped_paths_from_start(gmap, blocked_moves=blocked_moves, local_kinds=local_kinds)
+    raw_doors = gmap.reachable_door_list()
+    ctx = _outdoor_town_door_context(gmap, gmap.segment, doors=raw_doors)
     doors = []
-    for door in gmap.reachable_door_list():
+    for door in raw_doors:
         leads_to = door["leads_to"]
         if leads_to is not None and gmap.resolve(leads_to, (0, 0))[0] == gmap.segment:
             continue
@@ -666,12 +815,13 @@ def door_lines(
             if (path_moves is None or on_screen_blocked)
             else None
         )
-        cues = _unentered_door_cues(gmap, door["cells"]) if leads_to is None else ""
-        doors.append((abs(dx) + abs(dy), dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues))
+        cues = _unentered_door_cues(gmap, door["cells"], ctx=ctx) if leads_to is None else ""
+        tier = _door_priority_tier(gmap, leads_to, door["cells"], cues, ctx, gmap.segment)
+        doors.append((tier, abs(dx) + abs(dy), dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues))
     if not doors:
         return []
     lines = ["Doors and stairs in this area (x = steps to the right, y = steps up, measured from you):"]
-    for steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues in sorted(doors, key=lambda d: d[:3])[:MAX_DOOR_LINES]:
+    for _tier, steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues in sorted(doors, key=lambda d: d[:4])[:MAX_DOOR_LINES]:
         behind = (_leads_to_description(gmap, leads_to)
                   if leads_to is not None else f"NOT entered yet{cues}")
         leg_note = f" [next on-screen leg: {next_leg}]" if next_leg else ""

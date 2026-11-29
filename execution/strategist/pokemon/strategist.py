@@ -23,7 +23,8 @@ from execution.run_record import RunRecord
 from execution.strategist.pokemon import prompts as P
 from execution.strategist.pokemon.asking import ask, single_value
 from execution.strategist.pokemon.goals import (GoalNode, GoalSubtree, PokemonGoalTree, check_goals,
-                                                create_subgoals, frontier_text, goal_path_text)
+                                                create_subgoals, frontier_text, goal_path_text,
+                                                is_broad_area_exploration_goal)
 from execution.strategist.pokemon.guide import (NEW_TOWN, StrategyGuide, battle_tips, guide_block, load_seeds,
                                                 record_events, record_new_town, reflect_on_defeat, town_question,
                                                 update_guide)
@@ -1610,6 +1611,147 @@ class PokemonStrategist:
             }
         return candidates[0] if candidates else None
 
+    def _prioritized_town_progression_targets(self) -> List[Dict[str, Any]]:
+        from execution.strategist.pokemon.global_map.routes import _snap, compress_moves, path_in_segment, walked_squares
+        from execution.strategist.pokemon.global_map.text import (
+            _door_priority_tier,
+            _mapped_paths_from_start,
+            _obstacle_detour_info,
+            _outdoor_town_door_context,
+            _unentered_door_cues,
+            project_route_next_leg,
+            sector,
+        )
+
+        gmap = self.global_map
+        if not gmap.current:
+            return []
+        cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
+        if gmap.info(cur_seg).kind != "outdoors":
+            return []
+        raw_doors = gmap.reachable_door_list(cur_seg)
+        if not raw_doors:
+            return []
+        ctx = _outdoor_town_door_context(gmap, cur_seg, doors=raw_doors)
+        walked = walked_squares(gmap, cur_seg)
+        seg_blocked = self._current_segment_blocked_moves()
+        local = (
+            cell_kinds(
+                self._identified,
+                gmap.ledge_patterns,
+                gmap.walk_patterns,
+                self._screen_people(),
+                gmap.left_ledge_patterns,
+                self._local_blocked_cells(),
+                global_map=gmap,
+            )
+            if self._identified
+            else None
+        )
+        reached = _mapped_paths_from_start(gmap, blocked_moves=seg_blocked, local_kinds=local)
+        targets: List[Dict[str, Any]] = []
+        for d in raw_doors:
+            lt = d.get("leads_to")
+            if lt is not None and gmap.resolve(lt, (0, 0))[0] == cur_seg:
+                continue
+            cells = d.get("cells") or []
+            if not cells:
+                continue
+            goal_cell = min(cells, key=lambda g: abs(g[0] - px) + abs(g[1] - py))
+            dx, dy = goal_cell[0] - px, goal_cell[1] - py
+            steps = abs(dx) + abs(dy)
+            cues = _unentered_door_cues(gmap, cells, ctx=ctx) if lt is None else ""
+            tier = _door_priority_tier(gmap, lt, cells, cues, ctx, cur_seg)
+            if tier >= 4:
+                continue
+            snapped = _snap(gmap, cur_seg, goal_cell, walked)
+            found = (
+                path_in_segment(gmap, cur_seg, (px, py), snapped, walked, blocked_moves=seg_blocked)
+                if snapped is not None
+                else None
+            )
+            p_moves = compress_moves(found[1]) if (found is not None and found[1]) else None
+            p_steps = len(found[1]) if found is not None else None
+            next_leg = (
+                project_route_next_leg(gmap, found[1], local_kinds=local, goal_rel=(dx, dy))
+                if (found is not None and found[1])
+                else None
+            )
+            detour = (
+                _obstacle_detour_info(gmap, goal_cell, local, reached=reached, blocked_moves=seg_blocked)
+                if p_moves is None
+                else None
+            )
+            sec = sector(dx, dy) if steps else "here"
+            if lt is None:
+                if "perimeter road exit/gatehouse candidate" in cues:
+                    kind = "perimeter_exit"
+                    label = f"unentered perimeter road-exit/gatehouse doorway at ({dx}, {dy}) ({steps} steps {sec}; `NOT entered yet`{cues})"
+                elif any(s in cues for s in ("Poké Mart sign", "Pokémon Center sign", "Gym sign")):
+                    kind = "facility_door"
+                    label = f"unentered facility doorway at ({dx}, {dy}) ({steps} steps {sec}; `NOT entered yet`{cues})"
+                elif "sign" in cues:
+                    kind = "signed_door"
+                    label = f"unentered sign-marked building doorway at ({dx}, {dy}) ({steps} steps {sec}; `NOT entered yet`{cues})"
+                else:
+                    kind = "unentered_door"
+                    label = f"unentered building doorway at ({dx}, {dy}) ({steps} steps {sec}; `NOT entered yet`{cues})"
+            else:
+                br = gmap.branch_exploration(cur_seg, lt)
+                area_name = gmap.area_label(lt)
+                u_d = int(br.get("unentered_doors", 0) or 0)
+                u_f = int(br.get("frontiers", 0) or 0)
+                u_p = int(br.get("untalked_people", 0) or 0)
+                rem: List[str] = []
+                if u_d > 0:
+                    rem.append(f"{u_d} unentered interior door{'s' if u_d != 1 else ''}/stairs")
+                if u_f > 0:
+                    rem.append(f"{u_f} unexplored edge square{'s' if u_f != 1 else ''}")
+                if u_p > 0:
+                    rem.append(f"{u_p} untalked-to {'person' if u_p == 1 else 'people'}")
+                kind = "multi_floor_facility" if u_d > 0 else "partial_building"
+                label = f"{area_name} doorway at ({dx}, {dy}) ({steps} steps {sec}; not fully explored: {', '.join(rem)} inside)"
+            targets.append({
+                "tier": tier,
+                "kind": kind,
+                "steps": steps,
+                "dx": dx,
+                "dy": dy,
+                "sector": sec,
+                "cell": goal_cell,
+                "leads_to": lt,
+                "label": label,
+                "path_steps": p_steps,
+                "path_moves": p_moves,
+                "next_leg": next_leg,
+                "detour": detour,
+            })
+        targets.sort(
+            key=lambda t: (
+                t["tier"],
+                t["path_steps"] is None,
+                t["path_steps"] if t["path_steps"] is not None else t["steps"],
+                t["steps"],
+            )
+        )
+        return targets
+
+    @staticmethod
+    def _format_progression_target_route(target: Dict[str, Any]) -> str:
+        leg_note = f" [next on-screen leg: {target['next_leg']}]" if target.get("next_leg") else ""
+        if target.get("path_moves"):
+            return f" (mapped route, {target['path_steps']} moves: {target['path_moves']}{leg_note})"
+        detour = target.get("detour")
+        if detour is not None and detour.get("frontier_rel") is not None and detour.get("frontier_moves"):
+            f_leg = detour.get("frontier_next_leg")
+            f_leg_note = f" [next on-screen leg: {f_leg}]" if f_leg else ""
+            return (
+                f" (nearest reachable unexplored edge toward this door is {detour['frontier_rel']}, "
+                f"{detour.get('frontier_door_dist')} step(s) from door; mapped route, {detour['frontier_steps']} moves: "
+                f"{detour['frontier_moves']}{f_leg_note})"
+            )
+        return ""
+
     def _sync_excursion_goal(self, n: int) -> None:
         from execution.strategist.pokemon.global_map.text import frontier_targets
 
@@ -1950,6 +2092,29 @@ class PokemonStrategist:
                         self.goals.set_frontier(new_path, n, episode_number=n)
             return
 
+        if is_broad_area_exploration_goal(subtree.root.description, subtree.root.details):
+            prog_targets = self._prioritized_town_progression_targets()
+            if prog_targets:
+                top_t = prog_targets[0]
+                top_route = self._format_progression_target_route(top_t)
+                checklist_items = [
+                    f"({i}) {t['label']}{self._format_progression_target_route(t)}"
+                    for i, t in enumerate(prog_targets[:4], 1)
+                ]
+                new_details = (
+                    f"Prioritize checking major progression portals and unexhausted town facilities ahead of minor "
+                    f"street-edge squares: {'; '.join(checklist_items)}. Highest priority right now: walk to and enter "
+                    f"the {top_t['label']}{top_route}."
+                )
+                if subtree.root.details != new_details:
+                    self.goals.edit(
+                        path,
+                        details=new_details,
+                        achievable_without_subgoals=n,
+                        episode_number=n,
+                    )
+            return
+
         if subtree.root.source == "excursion":
             return
 
@@ -2098,6 +2263,32 @@ class PokemonStrategist:
                 re.IGNORECASE,
             ):
                 notepad_text = f"{notepad_text}\n{t_note}".strip() if notepad_text else t_note
+        subtree = self.goals.frontier()
+        if (
+            unvisited_pc is None
+            and terminus is None
+            and not self._is_party_hp_low()
+            and subtree is not None
+            and (
+                is_broad_area_exploration_goal(subtree.root.description, subtree.root.details)
+                or "visit the city with the" in " ".join(self.goals.path_to(subtree) or ()).lower()
+            )
+        ):
+            prog_targets = self._prioritized_town_progression_targets()
+            if prog_targets:
+                top_t = prog_targets[0]
+                top_route = self._format_progression_target_route(top_t)
+                other_str = "; ".join(
+                    f"{t['label']}{self._format_progression_target_route(t)}"
+                    for t in prog_targets[1:3]
+                )
+                p_note = (
+                    f"- Town progression portal priority: Prioritize major outgoing route/gatehouse exits and "
+                    f"unexhausted multi-floor or sign-marked town facilities ahead of minor back-alley street-edge "
+                    f"`?` squares. Highest priority portal in this area: {top_t['label']}{top_route}"
+                    + (f" (next priorities: {other_str})." if other_str else ".")
+                )
+                notepad_text = f"{notepad_text}\n{p_note}".strip() if notepad_text else p_note
         return (prompt.replace("[GAME]", self._game)
                 .replace("[RECENT_BLOCK]", self._recent_block())
                 .replace("[MAX_STEPS]", str(self._supervisor_max_steps))
