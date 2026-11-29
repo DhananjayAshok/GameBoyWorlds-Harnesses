@@ -715,9 +715,10 @@ class InteractionExecutor(PolicyExecutor):
         )
         non_goal_adjacent = {c for c in all_goals if c not in goals and c != (0, 0)}
         avoid = base_avoid | (non_goal_adjacent if (allowed_facings or preferred_stand_cell is not None) else set())
-        path = shortest_path(kinds, (0, 0), goals, avoid_cells=avoid)
+        cur_facing = getattr(self._env, "facing", None)
+        path = shortest_path(kinds, (0, 0), goals, avoid_cells=avoid, people=people, initial_facing=cur_facing)
         if (path is None or len(path) > self.MAX_ALIGN_STEPS) and non_goal_adjacent:
-            path = shortest_path(kinds, (0, 0), goals, avoid_cells=base_avoid)
+            path = shortest_path(kinds, (0, 0), goals, avoid_cells=base_avoid, people=people, initial_facing=cur_facing)
         if path is None or len(path) > self.MAX_ALIGN_STEPS:
             return None
         if not path:
@@ -726,18 +727,32 @@ class InteractionExecutor(PolicyExecutor):
         end_cell = path[-1][2]
         facing = goals[end_cell]
         self._begin_scripted(f"walk to {end_cell} to align with {self._task} at {target_cell}")
+        disp_x, disp_y = 0, 0
         for move_dir, n_steps, _ in runs:
-            pre_taken = self._pre_turn_align(move_dir, records)
-            if self._last_terminated or self._last_truncated:
-                return facing
-            if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay() or has_emote_bubble(self._current_frame()):
-                if self._agent_state() == AgentState.FREE_ROAM:
-                    self._wait_for_interaction(records)
-                return facing
-            remaining = max(0, n_steps - (pre_taken or 0))
+            pre_taken = 0
+            if GridMoveExecutor._has_adjacent_interactable_hazard(
+                self._env,
+                move_dir,
+                displacement=(disp_x, disp_y),
+                kinds=kinds,
+                identified=self.identified,
+                people=people,
+            ):
+                pre_taken = self._pre_turn_align(move_dir, records) or 0
+                if pre_taken > 0:
+                    mdx, mdy = DIRECTIONS[move_dir]
+                    disp_x += mdx * pre_taken
+                    disp_y += mdy * pre_taken
+                if self._last_terminated or self._last_truncated:
+                    return facing
+                if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay() or has_emote_bubble(self._current_frame()):
+                    if self._agent_state() == AgentState.FREE_ROAM:
+                        self._wait_for_interaction(records)
+                    return facing
+            remaining = max(0, n_steps - pre_taken)
             attempts = 0
             while remaining > 0:
-                if attempts >= n_steps + 2:
+                if attempts >= n_steps + 3:
                     return None
                 attempts += 1
                 step_rec = self._take_action(MoveStepsAction, direction=move_dir, steps=remaining)
@@ -748,6 +763,10 @@ class InteractionExecutor(PolicyExecutor):
                     return facing
                 action_return = (step_rec.transition_states[-1]["core"].get("action_return") or {}) if step_rec.transition_states else {}
                 taken = action_return.get("n_steps_taken", 0)
+                if taken > 0:
+                    mdx, mdy = DIRECTIONS[move_dir]
+                    disp_x += mdx * taken
+                    disp_y += mdy * taken
                 remaining -= taken
                 if (
                     step_rec.action_success == 2
@@ -1347,19 +1366,85 @@ class GridMoveExecutor(PolicyExecutor):
                               f"Left free roam after {taken} steps {direction}: {state.name}")
         return taken
 
+    @staticmethod
+    def _has_adjacent_interactable_hazard(
+        env: Any,
+        move_direction: str,
+        *,
+        displacement: Tuple[int, int] = (0, 0),
+        kinds: Optional[Dict[Tuple[int, int], str]] = None,
+        identified: Optional[Dict[Any, Any]] = None,
+        people: Optional[Dict[Tuple[int, int], str]] = None,
+    ) -> bool:
+        from execution.perception.pokemon.navigation import FRONT_TARGET_TAGS, QUARTERS
+
+        cur_facing = getattr(env, "facing", None)
+        if cur_facing == move_direction:
+            return False
+        if cur_facing in DIRECTIONS:
+            check_dirs = [cur_facing]
+        else:
+            check_dirs = [d for d in DIRECTIONS if d != move_direction]
+        gmap = getattr(env, "_map", None)
+        seg = None
+        px = py = 0
+        stat_npcs = set()
+        if gmap is not None and getattr(gmap, "current", None) and getattr(gmap, "pos", None) is not None:
+            try:
+                si, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
+                seg = gmap.current
+                if hasattr(gmap, "stationary_npc_squares"):
+                    stat_npcs = set(gmap.stationary_npc_squares(si))
+            except Exception:  # noqa: BLE001
+                seg = None
+        dx0, dy0 = displacement
+        for d in check_dirs:
+            fdx, fdy = DIRECTIONS[d]
+            if seg is not None:
+                abs_adj = (px + fdx, py + fdy)
+                if abs_adj in stat_npcs:
+                    return True
+                mc = seg.get(abs_adj)
+                if mc is not None and (
+                    getattr(mc, "kind", None) == "occupied"
+                    or bool(set(getattr(mc, "tags", ())) & FRONT_TARGET_TAGS)
+                ):
+                    return True
+            if (dx0, dy0) == (0, 0):
+                rel_adj = (fdx, fdy)
+                if people and rel_adj in people:
+                    return True
+                if identified is not None and (kinds is None or kinds.get(rel_adj) != WALKABLE):
+                    for q in QUARTERS:
+                        t = identified.get((fdx, fdy, q))
+                        if t is not None and getattr(t, "tag", None) in FRONT_TARGET_TAGS:
+                            return True
+        return False
+
+    def _needs_safe_pre_turn(self, direction: str) -> bool:
+        return self._has_adjacent_interactable_hazard(
+            self._env,
+            direction,
+            displacement=self._displacement,
+            kinds=self.cell_kinds,
+            identified=self.identified,
+            people=self._people_now(),
+        )
+
     def _step(self, direction: str, steps: int, move_kind: str = "walk") -> Optional[int]:
         remaining = steps
         attempts = 0
         retried_after_cutscene = False
         self._last_step_taken = 0
         dx, dy = DIRECTIONS[direction]
-        pre_turn = self._pre_turn(direction)
-        if pre_turn is not None:
-            if pre_turn < 0 or self._last_terminated or self._last_truncated:
-                return pre_turn
-            remaining = max(0, remaining - pre_turn)
+        if self._needs_safe_pre_turn(direction):
+            pre_turn = self._pre_turn(direction)
+            if pre_turn is not None:
+                if pre_turn < 0 or self._last_terminated or self._last_truncated:
+                    return pre_turn
+                remaining = max(0, remaining - pre_turn)
         while remaining > 0:
-            if attempts >= steps + 2:
+            if attempts >= steps + 3:
                 return self._fail(MOVE_BLOCKED, "move_blocked", f"Could not finish moving {direction} {steps}")
             if self._n_moves >= self._max_steps:
                 return self._fail(MOVE_OUT_OF_STEPS, "out_of_steps")
@@ -1407,7 +1492,7 @@ class GridMoveExecutor(PolicyExecutor):
             if warped_area:
                 return None
             remaining = max(0, remaining - taken)
-            if taken > 0 and remaining > 0 and self._n_moves < self._max_steps and attempts < steps + 2:
+            if (taken > 0 or action_return.get("rotated")) and remaining > 0 and self._n_moves < self._max_steps and attempts < steps + 3:
                 continue
             if (taken == 0 and not action_return.get("rotated")) or (
                     record.action_success in (-1, 1) and remaining > 0 and taken > 0):
@@ -1477,6 +1562,7 @@ class GridMoveExecutor(PolicyExecutor):
         reroutes = 0
         while True:
             people = self._people_now()
+            cur_facing = getattr(self._env, "facing", None)
             path = shortest_path(
                 self.cell_kinds,
                 (0, 0),
@@ -1484,6 +1570,7 @@ class GridMoveExecutor(PolicyExecutor):
                 prefer_lateral=prefer_lateral,
                 avoid_cells=current_avoid,
                 people=people,
+                initial_facing=cur_facing,
             )
             if path is None:
                 if reroutes > 0:
@@ -1559,6 +1646,7 @@ class GridMoveExecutor(PolicyExecutor):
                                 prefer_lateral=prefer_lateral,
                                 avoid_cells=shifted_avoid,
                                 people=self._people_now(),
+                                initial_facing=getattr(self._env, "facing", None),
                             ) is not None:
                                 current_goals = shifted_goals
                                 current_avoid = shifted_avoid
@@ -2216,7 +2304,8 @@ Location: <(x, y) or Not Found>
         target_run = next((r for r in initial_edge_runs if target in r), [target])
         self.target_cell = target
         initial_frame = self._get_state()["core"]["current_frame"]
-        code = self._walk({target: None}, prefer_lateral=True)
+        use_prefer_lateral = getattr(self._env, "facing", None) != direction
+        code = self._walk({target: None}, prefer_lateral=use_prefer_lateral)
         if code == MOVE_BLOCKED:
             if is_on_edge(self._displacement, direction) and self._can_step_from_current(direction) is not False:
                 target = self._displacement

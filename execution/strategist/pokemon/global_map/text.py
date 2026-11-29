@@ -130,15 +130,16 @@ def _mapped_paths_from_start(
     gmap: GlobalMap,
     blocked_moves: Optional[Dict[Cell, Iterable[str]]] = None,
     local_kinds: Optional[Dict[Cell, str]] = None,
-) -> Dict[Cell, Optional[Tuple[Cell, str, str]]]:
+) -> Dict[Any, Any]:
     import heapq
     from execution.perception.pokemon.navigation import in_bounds
     from .model import DIRECTIONS
-    from .routes import STEP_COSTS
+    from .routes import STEP_COSTS, walked_squares
 
     seg = gmap.current
     start = gmap.pos
     px, py = start
+    walked = walked_squares(gmap, gmap.segment)
     eff_moves = (
         gmap.segment_blocked_moves(gmap.segment, blocked_moves)
         if hasattr(gmap, "segment_blocked_moves")
@@ -147,15 +148,25 @@ def _mapped_paths_from_start(
     blocked_targets = blocked_target_cells(gmap, gmap.segment, eff_moves)
     stat_npcs = gmap.stationary_npc_squares(gmap.segment) if hasattr(gmap, "stationary_npc_squares") else set()
     visits = gmap.visits[gmap.segment] if 0 <= gmap.segment < len(getattr(gmap, "visits", ())) else {}
-    best: Dict[Cell, Tuple[int, int]] = {start: (0, 0)}
-    previous: Dict[Cell, Optional[Tuple[Cell, str, str]]] = {start: None}
-    heap = [(0, 0, start)]
+    best: Dict[Tuple[Cell, Optional[str]], Tuple[int, int, int]] = {(start, None): (0, 0, 0)}
+    previous_state: Dict[Tuple[Cell, Optional[str]], Optional[Tuple[Tuple[Cell, Optional[str]], str, str]]] = {
+        (start, None): None
+    }
+    best_state_for_cell: Dict[Cell, Tuple[Tuple[int, int, int], Tuple[Cell, Optional[str]]]] = {
+        start: ((0, 0, 0), (start, None))
+    }
+    counter = 0
+    heap = [(0, 0, 0, 0, start, None)]
     while heap:
-        cost, tie_pen, cell = heapq.heappop(heap)
-        if (cost, tie_pen) > best[cell]:
+        cost, tie_pen, turns, _, cell, prev_dir = heapq.heappop(heap)
+        state = (cell, prev_dir)
+        if (cost, tie_pen, turns) > best.get(state, (cost + 1, 0, 0)):
             continue
         cell_blocked_dirs = set(eff_moves.get(cell, ())) if eff_moves else set()
-        for direction, (dx, dy) in DIRECTIONS.items():
+        ordered_dirs = list(DIRECTIONS.items())
+        if prev_dir in DIRECTIONS:
+            ordered_dirs.sort(key=lambda item: 0 if item[0] == prev_dir else 1)
+        for direction, (dx, dy) in ordered_dirs:
             if direction in cell_blocked_dirs:
                 continue
             nxt, move = (cell[0] + dx, cell[1] + dy), "walk"
@@ -189,23 +200,44 @@ def _mapped_paths_from_start(
             nxt_tags = getattr(nxt_cell, "tags", ()) if nxt_cell is not None else ()
             if "tall grass" in nxt_tags:
                 step_pen = 2
-            elif visits.get(nxt, 0) == 0:
+            elif nxt not in walked and visits.get(nxt, 0) == 0:
                 step_pen = 1
             else:
                 step_pen = 0
-            cand = (cost + step, tie_pen + step_pen)
-            if cand < best.get(nxt, (cand[0] + 1, cand[1] + 1)):
-                best[nxt], previous[nxt] = cand, (cell, direction, move)
-                heapq.heappush(heap, (cand[0], cand[1], nxt))
+            n_turns = turns + (1 if (prev_dir is not None and direction != prev_dir) else 0)
+            cand = (cost + step, tie_pen + step_pen, n_turns)
+            next_state = (nxt, direction)
+            if cand < best.get(next_state, (cand[0] + 1, 0, 0)):
+                best[next_state] = cand
+                previous_state[next_state] = (state, direction, move)
+                counter += 1
+                heapq.heappush(heap, (cand[0], cand[1], cand[2], counter, nxt, direction))
+            if nxt not in best_state_for_cell or cand < best_state_for_cell[nxt][0]:
+                best_state_for_cell[nxt] = (cand, next_state)
+    previous: Dict[Any, Any] = {
+        c: None if c == start else (previous_state[st][0][0], previous_state[st][1], previous_state[st][2])
+        for c, (_, st) in best_state_for_cell.items()
+    }
+    previous["_state"] = previous_state
+    previous["_best"] = best_state_for_cell
     return previous
 
 
 def _reconstruct_moves(
-    previous: Dict[Cell, Optional[Tuple[Cell, str, str]]],
+    previous: Dict[Any, Any],
     goal: Cell,
 ) -> Optional[List[Tuple[str, str]]]:
     if goal not in previous:
         return None
+    if "_state" in previous and "_best" in previous and goal in previous["_best"]:
+        prev_st = previous["_state"]
+        _, cur = previous["_best"][goal]
+        moves_st: List[Tuple[str, str]] = []
+        while prev_st.get(cur) is not None:
+            parent_state, direction, move = prev_st[cur]
+            moves_st.append((direction, move))
+            cur = parent_state
+        return moves_st[::-1]
     moves: List[Tuple[str, str]] = []
     cell = goal
     while previous[cell] is not None:

@@ -115,22 +115,28 @@ def path_in_segment(
     blocked_targets = blocked_target_cells(gmap, segment, eff_moves)
     stat_npcs = gmap.stationary_npc_squares(segment) if hasattr(gmap, "stationary_npc_squares") else set()
     visits = gmap.visits[segment] if 0 <= segment < len(getattr(gmap, "visits", ())) else {}
-    best: Dict[Cell, Tuple[int, int]] = {start: (0, 0)}
-    previous: Dict[Cell, Optional[Tuple[Cell, str, str]]] = {start: None}
-    heap = [(0, 0, start)]
+    best: Dict[Tuple[Cell, Optional[str]], Tuple[int, int, int]] = {(start, None): (0, 0, 0)}
+    previous: Dict[Tuple[Cell, Optional[str]], Optional[Tuple[Tuple[Cell, Optional[str]], str, str]]] = {(start, None): None}
+    counter = 0
+    heap = [(0, 0, 0, 0, start, None)]
     while heap:
-        cost, tie_pen, cell = heapq.heappop(heap)
+        cost, tie_pen, turns, _, cell, prev_dir = heapq.heappop(heap)
+        state = (cell, prev_dir)
         if cell == goal:
             moves = []
-            while previous[cell] is not None:
-                parent, direction, move = previous[cell]
+            cur = state
+            while previous[cur] is not None:
+                parent, direction, move = previous[cur]
                 moves.append((direction, move))
-                cell = parent
+                cur = parent
             return cost, moves[::-1]
-        if (cost, tie_pen) > best[cell]:
+        if (cost, tie_pen, turns) > best.get(state, (cost + 1, 0, 0)):
             continue
         cell_blocked_dirs = set(eff_moves.get(cell, ())) if eff_moves else set()
-        for direction, (dx, dy) in DIRECTIONS.items():
+        ordered_dirs = list(DIRECTIONS.items())
+        if prev_dir in DIRECTIONS:
+            ordered_dirs.sort(key=lambda item: 0 if item[0] == prev_dir else 1)
+        for direction, (dx, dy) in ordered_dirs:
             if direction in cell_blocked_dirs:
                 continue
             nxt, move = (cell[0] + dx, cell[1] + dy), "walk"
@@ -164,10 +170,13 @@ def path_in_segment(
                 step_pen = 1
             else:
                 step_pen = 0
-            cand = (cost + step, tie_pen + step_pen)
-            if cand < best.get(nxt, (cand[0] + 1, cand[1] + 1)):
-                best[nxt], previous[nxt] = cand, (cell, direction, move)
-                heapq.heappush(heap, (cand[0], cand[1], nxt))
+            n_turns = turns + (1 if (prev_dir is not None and direction != prev_dir) else 0)
+            cand = (cost + step, tie_pen + step_pen, n_turns)
+            next_state = (nxt, direction)
+            if cand < best.get(next_state, (cand[0] + 1, 0, 0)):
+                best[next_state], previous[next_state] = cand, (state, direction, move)
+                counter += 1
+                heapq.heappush(heap, (cand[0], cand[1], cand[2], counter, nxt, direction))
     return None
 
 

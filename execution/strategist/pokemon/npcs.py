@@ -886,10 +886,10 @@ class NPCRegistry(StrategistArtifact):
         state = ev.info.get("pokemon_core", {}).get("agent_state") if ev.info else None
         if self._resume is not None:
             self._continue_conversation(ev)
-        if ev.direction is not None and ev.was_free:
-            self._facing = ev.direction
-        elif ev.status in ("relocalised", "new_segment"):
+        if ev.status in ("relocalised", "new_segment") and (not ev.was_free or ev.direction is None):
             self._facing = None
+        elif ev.direction is not None and ev.was_free:
+            self._facing = ev.direction
         elif ev.status == "moved" and ev.direction is None:
             self._facing = None
         self.last_facing = self._facing

@@ -1113,6 +1113,7 @@ def shortest_path(
     prefer_lateral: bool = False,
     avoid_cells: Optional[Collection[Cell]] = None,
     people: Optional[Dict[Cell, str]] = None,
+    initial_facing: Optional[str] = None,
 ) -> Optional[List[Tuple[str, str, Cell]]]:
     goal_set = set(goals)
     if start in goal_set:
@@ -1120,13 +1121,16 @@ def shortest_path(
     if not goal_set:
         return None
     direction_order = _ordered_directions_for_goals(start, goal_set, prefer_lateral=prefer_lateral)
+    if initial_facing in DIRECTIONS and not prefer_lateral:
+        direction_order = (initial_facing,) + tuple(d for d in direction_order if d != initial_facing)
     dir_rank = {d: i for i, d in enumerate(direction_order)}
     avoid_set = (set(avoid_cells) - goal_set - {start}) if avoid_cells else set()
     los_set = set(trainer_los_cells(kinds, people)) if people else set()
-    best: Dict[Tuple[Cell, Optional[str]], Tuple[int, int, int, int, int, int]] = {(start, None): (0, 0, 0, 0, 0, 0)}
-    previous: Dict[Tuple[Cell, Optional[str]], Optional[Tuple[Tuple[Cell, Optional[str]], str, str]]] = {(start, None): None}
+    start_dir = initial_facing if (initial_facing in DIRECTIONS and not prefer_lateral) else None
+    best: Dict[Tuple[Cell, Optional[str]], Tuple[int, int, int, int, int, int]] = {(start, start_dir): (0, 0, 0, 0, 0, 0)}
+    previous: Dict[Tuple[Cell, Optional[str]], Optional[Tuple[Tuple[Cell, Optional[str]], str, str]]] = {(start, start_dir): None}
     counter = 0
-    heap: List[Tuple[int, int, int, int, int, int, int, Cell, Optional[str]]] = [(0, 0, 0, 0, 0, 0, 0, start, None)]
+    heap: List[Tuple[int, int, int, int, int, int, int, Cell, Optional[str]]] = [(0, 0, 0, 0, 0, 0, 0, start, start_dir)]
     while heap:
         jumps, avoids, los_hits, steps, turns, first_rank, _, cell, prev_dir = heapq.heappop(heap)
         state = (cell, prev_dir)

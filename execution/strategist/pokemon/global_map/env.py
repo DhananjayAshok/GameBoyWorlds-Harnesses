@@ -76,7 +76,22 @@ class MappingEnvironment:
         self._parameters = parameters
         self._listeners = list(listeners)
         self.marker = None
-        self.facing: Optional[str] = None
+        initial_facing = None
+        for listener in self._listeners:
+            owner = getattr(listener, "__self__", None)
+            if owner is not None:
+                initial_facing = getattr(owner, "last_facing", None) or getattr(owner, "_facing", None)
+                if initial_facing is None and callable(getattr(owner, "_player_facing", None)):
+                    try:
+                        cur_info = self._env.get_info() if hasattr(self._env, "get_info") else {}
+                        cur_frame = (cur_info.get("core") or {}).get("current_frame")
+                        if cur_frame is not None:
+                            initial_facing = owner._player_facing(cur_frame)
+                    except Exception:  # noqa: BLE001
+                        initial_facing = None
+                if initial_facing is not None:
+                    break
+        self.facing: Optional[str] = initial_facing
         self.last_step_event: Optional[StepEvent] = None
 
     def step_high_level_action(self, action, **kwargs):
@@ -135,10 +150,10 @@ class MappingEnvironment:
                 )
                 if free and identified and hasattr(self._tiles, "backfill_masked_tiles"):
                     identified = self._tiles.backfill_masked_tiles(identified, frame, self._map)
-                if was_free and direction is not None:
-                    self.facing = direction
-                elif status in ("relocalised", "new_segment"):
+                if status in ("relocalised", "new_segment") and (faded or not was_free or direction is None):
                     self.facing = None
+                elif was_free and direction is not None:
+                    self.facing = direction
                 elif status == "moved" and direction is None:
                     self.facing = None
                 for entry in self._map.naming_queue[queued:]:
