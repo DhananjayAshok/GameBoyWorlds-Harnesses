@@ -462,8 +462,7 @@ def sanitize_stale_notepad_routes(
             return new_seq
         return "route blocked by wall — use live mapped routes below"
 
-    text = pattern.sub(repl, text)
-    cur_seg = gmap.resolve(gmap.segment, (0, 0))[0]
+    cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
     frontiers_here = gmap.frontier(cur_seg)
     cur_label = gmap.area_label(cur_seg)
     merged_into_cur = {
@@ -475,9 +474,84 @@ def sanitize_stale_notepad_routes(
             text = re.sub(rf"\barea\s+#{src}\b", cur_label, text, flags=re.IGNORECASE)
     m_num = re.match(r"^area\s+#(\d+)\b", cur_label, re.IGNORECASE)
     cur_num = int(m_num.group(1)) if m_num else cur_seg
+
+    loc_match = re.search(
+        r"^\s*-\s*(?:In|Inside|Currently\s+in)\s+area\s+#(\d+)\b(?:[^\n]*?\bat\s+(?:area\s+)?coordinate\s*\((-?\d+),\s*(-?\d+)\))?",
+        text,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    stale_seg_id: Optional[int] = None
+    stale_seg_name: Optional[str] = None
+    loc_changed = False
+    if loc_match:
+        raw_loc_seg = int(loc_match.group(1))
+        resolved_loc_seg = gmap.resolve(raw_loc_seg, (0, 0))[0] if 0 <= raw_loc_seg < len(gmap.segments) else raw_loc_seg
+        if resolved_loc_seg != cur_seg:
+            stale_seg_id = raw_loc_seg
+            if 0 <= raw_loc_seg < len(gmap.segments):
+                stale_seg_name = gmap.info(raw_loc_seg).name or gmap.info(resolved_loc_seg).name
+            loc_changed = True
+        elif loc_match.group(2) is not None and loc_match.group(3) is not None:
+            old_lx, old_ly = int(loc_match.group(2)), int(loc_match.group(3))
+            if (old_lx, old_ly) != (px, py):
+                loc_changed = True
+
+    if not loc_changed:
+        text = pattern.sub(repl, text)
+
     cleaned: List[str] = []
     skipping_unexplored_list = False
+    in_current_status = False
+    in_immediate_plan = False
     for line in text.splitlines():
+        stripped = line.strip()
+        if re.match(r"^Current\s+status\s*:", stripped, re.IGNORECASE):
+            in_current_status = True
+            in_immediate_plan = False
+            cleaned.append(line)
+            continue
+        if re.match(r"^Immediate\s+plan\s*:", stripped, re.IGNORECASE):
+            in_current_status = False
+            in_immediate_plan = True
+            cleaned.append(line)
+            continue
+        if loc_changed and in_current_status:
+            if re.match(r"^\s*-\s*(?:In|Inside|Currently\s+in)\s+area\s+#\d+\b", line, re.IGNORECASE):
+                unentered_cnt = sum(1 for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None)
+                cleaned.append(
+                    f"- In area #{cur_seg} ({cur_label}) at area coordinate ({px}, {py}) "
+                    f"({len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
+                    f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs)."
+                )
+                continue
+            if "route blocked by wall — use live mapped routes below" in line:
+                continue
+            if stale_seg_id is not None and (
+                re.search(rf"\barea\s+#{stale_seg_id}\b", line, re.IGNORECASE)
+                or (
+                    stale_seg_name
+                    and re.search(rf"\b{re.escape(stale_seg_name)}\b", line, re.IGNORECASE)
+                    and re.search(r"\b(?:unentered\s+doors?|unexplored\s+edge|accessible\s+doorway|mapped\s+route|route\s+blocked\s+by\s+wall)\b", line, re.IGNORECASE)
+                )
+            ):
+                continue
+        if loc_changed and not in_current_status and not in_immediate_plan:
+            if re.match(r"^\s*-\s*(?:In|Inside|Currently\s+in)\s+area\s+#\d+\b", line, re.IGNORECASE):
+                unentered_cnt = sum(1 for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None)
+                cleaned.append(
+                    f"- In area #{cur_seg} ({cur_label}) at area coordinate ({px}, {py}) "
+                    f"({len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
+                    f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs)."
+                )
+                continue
+        if stale_seg_id is not None and in_immediate_plan:
+            if (
+                cur_label
+                and not cur_label.lower().startswith("area #")
+                and re.match(r"^\s*1\.\s+", line)
+                and re.search(rf"\benter\s+the\s+{re.escape(cur_label)}\b", line, re.IGNORECASE)
+            ):
+                continue
         if re.match(r"^\s*-\s*Inside\s+area\s+#(\d+)\b", line, re.IGNORECASE):
             m_in = re.match(r"^\s*-\s*Inside\s+area\s+#(\d+)\b", line, re.IGNORECASE)
             if m_in and int(m_in.group(1)) != cur_num:
@@ -492,7 +566,7 @@ def sanitize_stale_notepad_routes(
         if (
             not is_indoor_cur
             and len(frontiers_here) <= 16
-            and any(d.get("leads_to") is None for d in gmap.reachable_door_list(cur_seg))
+            and bool(gmap.reachable_door_list(cur_seg))
             and re.match(r"^\s*1\.\s+Walk\b.*\bto\s+reveal\s+the\s+(?:last|final)(?:\s+remaining)?\s+unexplored\s+edge", line, re.IGNORECASE)
         ):
             continue
@@ -1823,6 +1897,141 @@ class PokemonStrategist:
             )
         return ""
 
+    def _cross_area_backtrack_target(self) -> Optional[Dict[str, Any]]:
+        from execution.strategist.pokemon.global_map.routes import compress_moves, plan_route
+        from execution.strategist.pokemon.global_map.text import project_route_next_leg, sector
+
+        gmap = self.global_map
+        if not gmap.current:
+            return None
+        cur_seg, _ = gmap.resolve(gmap.segment, gmap.pos)
+        live = [
+            si for si, seg in enumerate(gmap.segments)
+            if seg and si not in gmap.merged_into and si != cur_seg
+        ]
+        if not live:
+            return None
+        notepad_text = self.notepad.text or ""
+        active_story = self._active_story_summary() or ""
+        subtree = self.goals.frontier()
+        goal_desc = (subtree.root.description or "") if subtree is not None else ""
+        imm_plan = ""
+        m_imm = re.search(r"Immediate\s+plan\s*:\s*\n(.*)", notepad_text, re.IGNORECASE | re.DOTALL)
+        if m_imm:
+            imm_plan = m_imm.group(1).strip()
+        imm_lines = [
+            ln.strip()
+            for ln in imm_plan.splitlines()
+            if ln.strip()
+            and not re.match(
+                r"^-\s*(?:Latest|Town\s+progression|Route\s+terminus|Mandatory|Post-defeat|Cross-area)\b",
+                ln.strip(),
+                re.IGNORECASE,
+            )
+        ]
+        first_step = imm_lines[0] if imm_lines else ""
+        backtrack_text = f"{first_step}\n{active_story}\n{goal_desc}"
+        if not re.search(
+            r"\b(?:travel\s+back|return\s+to|go\s+back\s+to|head\s+back\s+to|backtrack\s+to|"
+            r"returned\s+to\s+.*\s+at\s+the\s+|borrow\s+.*\s+from\s+the\s+|"
+            r"obtain\s+.*\s+from\s+the\s+|deliver\s+.*\s+to\s+)",
+            backtrack_text,
+            re.IGNORECASE,
+        ):
+            return None
+        town_words = ("city", "town", "village", "island", "lab", "house")
+        best_cand = None
+        for si in live:
+            info = gmap.info(si)
+            if info.kind != "outdoors":
+                continue
+            raw_names = [info.name] + [a[0] for a in (info.aliases or ())]
+            for raw_name in raw_names:
+                if not raw_name:
+                    continue
+                parts = [
+                    p.strip()
+                    for chunk in re.sub(r"\([^)]*\)", " ", raw_name).split(",")
+                    for p in chunk.split("&")
+                    if p.strip()
+                ]
+                for part in parts:
+                    part_low = part.lower()
+                    if len(part_low) < 4:
+                        continue
+                    is_town = any(w in part_low for w in town_words)
+                    in_first = bool(re.search(rf"\b{re.escape(part_low)}\b", first_step.lower()))
+                    in_story = bool(re.search(rf"\b{re.escape(part_low)}\b", active_story.lower()))
+                    in_goal = bool(re.search(rf"\b{re.escape(part_low)}\b", goal_desc.lower()))
+                    if (
+                        (in_first and in_story)
+                        or (in_goal and (in_story or in_first))
+                        or (in_first and is_town and re.search(rf"\b(?:to|in|at)\s+{re.escape(part_low)}\b", first_step.lower()))
+                    ):
+                        plan = plan_route(gmap, [si])
+                        if plan is not None and plan.get("hops"):
+                            score = (int(in_first and in_story), int(in_goal), int(is_town), -plan["cost"])
+                            if best_cand is None or score > best_cand[0]:
+                                best_cand = (score, si, part, plan)
+        if best_cand is None:
+            return None
+        _, target_seg, target_name, plan = best_cand
+        hops = plan["hops"]
+        first = hops[0]
+        dx = first["depart"][0] - first["start"][0]
+        dy = first["depart"][1] - first["start"][1]
+        steps = abs(dx) + abs(dy)
+        sec = sector(dx, dy) if steps else "here"
+        next_area = gmap.area_label(first["to"])
+        chain = " -> ".join([gmap.area_label(hops[0]["from"])] + [gmap.area_label(h["to"]) for h in hops])
+        local = (
+            cell_kinds(
+                self._identified,
+                gmap.ledge_patterns,
+                gmap.walk_patterns,
+                self._screen_people(),
+                gmap.left_ledge_patterns,
+                self._local_blocked_cells(),
+                global_map=gmap,
+            )
+            if self._identified
+            else None
+        )
+        p_moves = compress_moves(first["moves"]) if first.get("moves") else None
+        p_steps = len(first["moves"]) if first.get("moves") is not None else None
+        next_leg = (
+            project_route_next_leg(gmap, first["moves"], local_kinds=local, goal_rel=(dx, dy))
+            if first.get("moves")
+            else None
+        )
+        leg_note = f" [next on-screen leg: {next_leg}]" if next_leg else ""
+        if p_moves:
+            route_note = f" (mapped route, {p_steps} moves: {p_moves}{leg_note})"
+        elif p_steps == 0:
+            route_note = f" (standing at the doorway; walk {first.get('direction') or 'through'} into {next_area})"
+        else:
+            route_note = ""
+        return {
+            "target_seg": target_seg,
+            "target_name": target_name,
+            "target_label": gmap.area_label(target_seg),
+            "plan": plan,
+            "chain": chain,
+            "n_doors": len(hops),
+            "next_seg": first["to"],
+            "next_area": next_area,
+            "dx": dx,
+            "dy": dy,
+            "steps": steps,
+            "sector": sec,
+            "path_steps": p_steps,
+            "path_moves": p_moves,
+            "next_leg": next_leg,
+            "route_note": route_note,
+            "first_step": first_step,
+            "active_story": active_story,
+        }
+
     def _sync_excursion_goal(self, n: int) -> None:
         from execution.strategist.pokemon.global_map.text import frontier_targets
 
@@ -1837,6 +2046,48 @@ class PokemonStrategist:
             return
         cur_seg, cur_pos = gmap.resolve(gmap.segment, gmap.pos)
         seg_kind = gmap.info(cur_seg).kind
+
+        m_area_goal = re.search(r"\bExplore\b.*\bin\s+area\s+#(\d+)\b", subtree.root.description or "", re.IGNORECASE)
+        goal_seg_id = (
+            gmap.resolve(int(m_area_goal.group(1)), (0, 0))[0]
+            if (m_area_goal and 0 <= int(m_area_goal.group(1)) < len(gmap.segments))
+            else None
+        )
+        backtrack = self._cross_area_backtrack_target()
+        if backtrack is not None and (
+            is_broad_area_exploration_goal(subtree.root.description, subtree.root.details)
+            or (goal_seg_id is not None and goal_seg_id != cur_seg)
+            or "travel back to" in (subtree.root.description or "").lower()
+            or "return to" in (subtree.root.description or "").lower()
+        ):
+            t_name = backtrack["target_name"]
+            new_desc = (
+                f"Travel back to {t_name} ({backtrack['target_label']}) to complete the story objective there"
+                if "travel back to" not in (subtree.root.description or "").lower()
+                else subtree.root.description
+            )
+            story_note = f" Story context: {backtrack['active_story']}" if backtrack.get("active_story") else ""
+            new_details = (
+                f"Shortest route to {t_name}: {backtrack['chain']} ({backtrack['n_doors']} door(s)). "
+                f"From {gmap.area_label(cur_seg)} at {cur_pos}, head to the doorway leading to "
+                f"{backtrack['next_area']} at ({backtrack['dx']}, {backtrack['dy']}) "
+                f"({backtrack['steps']} steps {backtrack['sector']}){backtrack['route_note']}."
+                f"{story_note}"
+            )
+            parent = self.goals.tree.at(path[:-1]) if len(path) > 1 else None
+            taken = {c.root.description.strip().lower() for c in (parent.subtrees if parent else ()) if c is not subtree}
+            if new_desc.strip().lower() in taken:
+                new_desc = f"{new_desc} (from {gmap.area_label(cur_seg)})"
+            if subtree.root.description != new_desc or subtree.root.details != new_details:
+                self.goals.edit(
+                    path,
+                    description=new_desc,
+                    details=new_details,
+                    achievable_without_subgoals=n,
+                    episode_number=n,
+                )
+            return
+
         if seg_kind == "building":
             parent_seg = gmap.parent(cur_seg)
             if (
@@ -2438,7 +2689,16 @@ class PokemonStrategist:
             ):
                 notepad_text = f"{notepad_text}\n{t_note}".strip() if notepad_text else t_note
         subtree = self.goals.frontier()
-        if (
+        backtrack = self._cross_area_backtrack_target()
+        if unvisited_pc is None and terminus is None and backtrack is not None:
+            b_note = (
+                f"- Cross-area shortest route to {backtrack['target_name']}: "
+                f"{backtrack['chain']} ({backtrack['n_doors']} door(s)). "
+                f"Next doorway in this area: {backtrack['next_area']} at ({backtrack['dx']}, {backtrack['dy']}) "
+                f"({backtrack['steps']} steps {backtrack['sector']}){backtrack['route_note']}."
+            )
+            notepad_text = f"{notepad_text}\n{b_note}".strip() if notepad_text else b_note
+        elif (
             unvisited_pc is None
             and terminus is None
             and not self._is_party_hp_low()
@@ -2947,6 +3207,12 @@ class PokemonStrategist:
         seg_kind = gmap.info(cur_seg).kind
         desc_low = (subtree.root.description or "").lower()
         if is_broad_area_exploration_goal(subtree.root.description, subtree.root.details):
+            if conversation_digest.strip() or self._cross_area_backtrack_target() is not None:
+                return False
+            m_area = re.search(r"\bin\s+area\s+#(\d+)\b", desc_low)
+            if m_area and 0 <= int(m_area.group(1)) < len(gmap.segments):
+                if gmap.resolve(int(m_area.group(1)), (0, 0))[0] != cur_seg:
+                    return False
             if seg_kind == "building":
                 return True
             if self._prioritized_town_progression_targets() and not gmap.new_entrances(self.guide.towns):
@@ -3249,6 +3515,7 @@ class PokemonStrategist:
             self._update_notepad_deterministically(record.summary, n)
         else:
             self._update_notepad(report.digest, summary, n)
+        self._sync_excursion_goal(n)
         if events and self._should_update_guide(events, record.status):
             update_guide(self.guide, events, report.digest, self._vlm_caller("guide_update"), self._game, n,
                          self._parameters)

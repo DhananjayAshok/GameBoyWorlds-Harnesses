@@ -2692,6 +2692,14 @@ class GlobalMap(StrategistArtifact):
             and self.info(target).kind != BUILDING
         ):
             return True
+        if (
+            overlap.get("outdoor_boundary")
+            and overlap.get("matches", 0) >= 18
+            and overlap.get("agreement", 0.0) >= 0.85
+            and self.info(source).kind == OUTDOORS
+            and self.info(target).kind == OUTDOORS
+        ):
+            return True
         if judge is None:
             return False
         same = judge(source, target, overlap)
@@ -2787,6 +2795,124 @@ class GlobalMap(StrategistArtifact):
             "rival": 0,
             "rival_agreement": 0.0,
             "trail_anchored": True,
+        }
+
+    def _outdoor_boundary_overlap(self, source: int, target: int) -> Optional[Dict[str, Any]]:
+        if self.info(source).kind != OUTDOORS or self.info(target).kind != OUTDOORS:
+            return None
+        src_seg = self.segments[source] if 0 <= source < len(self.segments) else {}
+        dst_seg = self.segments[target] if 0 <= target < len(self.segments) else {}
+        if not src_seg or not dst_seg:
+            return None
+        xs_src = [g[0] for g in src_seg]
+        ys_src = [g[1] for g in src_seg]
+        xs_dst = [g[0] for g in dst_seg]
+        ys_dst = [g[1] for g in dst_seg]
+        min_sx, max_sx, min_sy, max_sy = min(xs_src), max(xs_src), min(ys_src), max(ys_src)
+        min_dx, max_dx, min_dy, max_dy = min(xs_dst), max(xs_dst), min(ys_dst), max(ys_dst)
+
+        def is_perim_src(g: Cell) -> bool:
+            x, y = g
+            return x <= min_sx + 6 or x >= max_sx - 6 or y <= min_sy + 6 or y >= max_sy - 6
+
+        def is_perim_dst(g: Cell) -> bool:
+            x, y = g
+            return x <= min_dx + 6 or x >= max_dx - 6 or y <= min_dy + 6 or y >= max_dy - 6
+
+        def is_border_collar_offset(ox: int, oy: int) -> bool:
+            x_ov = min(max_sx + ox, max_dx) - max(min_sx + ox, min_dx) + 1
+            y_ov = min(max_sy + oy, max_dy) - max(min_sy + oy, min_dy) + 1
+            if x_ov <= 0 or y_ov <= 0:
+                return False
+            return (1 <= y_ov <= 7 and 6 <= x_ov <= 16) or (1 <= x_ov <= 7 and 6 <= y_ov <= 16)
+
+        src_visits = self.visits[source] if source < len(self.visits) else {}
+        dst_visits = self.visits[target] if target < len(self.visits) else {}
+        src_walk = [g for g, c in src_seg.items() if c.kind == WALKABLE and is_perim_src(g)]
+        dst_walk = [g for g, c in dst_seg.items() if c.kind == WALKABLE and is_perim_dst(g)]
+        src_walk_visited = [g for g in src_walk if src_visits.get(g, 0) > 0]
+        dst_walk_visited = [g for g in dst_walk if dst_visits.get(g, 0) > 0]
+
+        cand_offsets = set()
+        for sx, sy in src_walk_visited:
+            h = src_seg[(sx, sy)].hashes
+            for dx, dy in dst_walk:
+                if dst_seg[(dx, dy)].hashes == h:
+                    off = (dx - sx, dy - sy)
+                    if is_border_collar_offset(off[0], off[1]):
+                        cand_offsets.add(off)
+        for dx, dy in dst_walk_visited:
+            h = dst_seg[(dx, dy)].hashes
+            for sx, sy in src_walk:
+                if src_seg[(sx, sy)].hashes == h:
+                    off = (dx - sx, dy - sy)
+                    if is_border_collar_offset(off[0], off[1]):
+                        cand_offsets.add(off)
+        if not cand_offsets:
+            return None
+
+        candidates = []
+        for ox, oy in cand_offsets:
+            x0 = max(min_sx, min_dx - ox)
+            x1 = min(max_sx, max_dx - ox)
+            y0 = max(min_sy, min_dy - oy)
+            y1 = min(max_sy, max_dy - oy)
+            if (x1 - x0 + 1) * (y1 - y0 + 1) > 100:
+                continue
+            matches = shared = walk_matches = obs_matches = 0
+            walk_visited = False
+            for x in range(x0, x1 + 1):
+                for y in range(y0, y1 + 1):
+                    c_src = src_seg.get((x, y))
+                    if c_src is None or c_src.kind == OCCUPIED or ((x, y) == (0, 0) and c_src.tags == ("player",)):
+                        continue
+                    g_dst = (x + ox, y + oy)
+                    c_dst = dst_seg.get(g_dst)
+                    if c_dst is None or c_dst.kind == OCCUPIED:
+                        continue
+                    shared += 1
+                    if shared > 45:
+                        break
+                    if _cells_match(c_src.hashes, c_src.pixels, c_dst):
+                        matches += 1
+                        if c_src.kind == WALKABLE and c_dst.kind == WALKABLE:
+                            walk_matches += 1
+                            if src_visits.get((x, y), 0) > 0 or dst_visits.get(g_dst, 0) > 0:
+                                walk_visited = True
+                        elif c_src.kind == BLOCKED and c_dst.kind == BLOCKED:
+                            obs_matches += 1
+                if shared > 45:
+                    break
+            if (
+                18 <= shared <= 45
+                and matches >= 18
+                and matches / shared >= 0.85
+                and walk_matches >= 2
+                and obs_matches >= 8
+                and walk_visited
+            ):
+                candidates.append(((matches, matches / shared, walk_matches), (ox, oy), matches, shared))
+        if not candidates:
+            return None
+        candidates.sort(reverse=True)
+        _, best_off, best_m, best_sh = candidates[0]
+        rivals = [
+            (m, m / sh)
+            for _, off, m, sh in candidates[1:]
+            if max(abs(off[0] - best_off[0]), abs(off[1] - best_off[1])) > 2
+        ]
+        rival_m, rival_ag = max(rivals, default=(0, 0.0))
+        if rival_m > 0 and (best_m / best_sh) - rival_ag < 0.05 and best_m <= rival_m:
+            return None
+        return {
+            "offset": best_off,
+            "matches": best_m,
+            "shared": best_sh,
+            "agreement": best_m / best_sh,
+            "votes": best_m,
+            "rival": rival_m,
+            "rival_agreement": rival_ag,
+            "outdoor_boundary": True,
         }
 
     def _warp_anchored_overlap(self, source: int, target: int) -> Optional[Dict[str, Any]]:
@@ -3558,6 +3684,8 @@ class GlobalMap(StrategistArtifact):
                         o = self._warp_anchored_overlap(source, target)
                         if o is None:
                             o = self._trail_anchored_overlap(source, target)
+                        if o is None:
+                            o = self._outdoor_boundary_overlap(source, target)
                         if o is None:
                             continue
                     if best is not None and o["matches"] <= best["matches"]:
