@@ -2758,12 +2758,25 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 task = clarified
                 result = self._move(tag, task, counted=False)
         elif tag == "interaction":
+            before_place = self._current_map_place()
             kinds = cell_kinds(self._identified, getattr(self._env, "ledge_patterns", None),
                                getattr(self._env, "walk_patterns", None), self._people_now(),
                                getattr(self._env, "left_ledge_patterns", None),
                                self._local_blocked_cells(), global_map=self._global_map())
             result = self.call_executor(tag, task, identified=self._identified,
                                         cell_kinds=kinds, people_fn=self._people_now)
+            if result.get("dialogue") or result.get("succeeded"):
+                interacted_places = getattr(self, "_interacted_places", None)
+                if interacted_places is None:
+                    interacted_places = set()
+                    self._interacted_places = interacted_places
+                after_place = self._current_map_place()
+                for pl in (before_place, after_place):
+                    if pl is not None:
+                        interacted_places.add(pl)
+                if before_place is not None:
+                    for dx, dy in parse_all_cells(task or ""):
+                        interacted_places.add((before_place[0], (before_place[1][0] + dx, before_place[1][1] + dy)))
         elif tag == "menu":
             task, is_start_menu = self._menu_objective(task, frame)
             result = self.call_executor(tag, task, is_start_menu=is_start_menu)
@@ -3092,21 +3105,27 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 parts.append(self.plan[end_idx])
         return " ".join(p for p in parts if p), end_idx
 
-    def _should_stop_before_returning_exit_subgoal(self, subgoal: str, subgoal_index: int) -> Optional[str]:
-        if self._total_calls <= 0 or subgoal_index <= 0 or not subgoal:
-            return None
+    @staticmethod
+    def _is_returning_exit_subgoal(subgoal: Optional[str]) -> bool:
+        if not subgoal:
+            return False
         if not re.search(
             r"\b(?:exit\s+mat|south\s+exit|front\s+exit|leave\s+the\s+(?:house|room|building|shop)"
-            r"|return\s+outside|back\s+outside|exited\s+the\s+(?:house|room|building|shop))\b",
+            r"|return\s+outside|back\s+outside|exited\s+(?:through\s+the\s+exit\s+mat|the\s+(?:house|room|building|shop)))\b",
             subgoal,
             re.IGNORECASE,
         ):
-            return None
+            return False
         if re.search(
             r"\b(?:north\s+wall|back\s+door|unentered|stair(?:s|case)?|upstairs|downstairs)\b",
             subgoal,
             re.IGNORECASE,
         ):
+            return False
+        return True
+
+    def _should_stop_before_returning_exit_subgoal(self, subgoal: str, subgoal_index: int) -> Optional[str]:
+        if self._total_calls <= 0 or subgoal_index <= 0 or not self._is_returning_exit_subgoal(subgoal):
             return None
         gmap = self._global_map()
         if gmap is None or self._start_place is None:
@@ -3126,6 +3145,120 @@ class PokemonPlayThroughSupervisor(Supervisor):
             f"An unentered interior doorway/staircase is present in this room at area coordinate {door_cell}; "
             f"stopping before exiting through the entrance mat so the unentered doorway/staircase can be explored next."
         )
+
+    def _maybe_insert_untalked_room_npc_before_exit(self, subgoal_index: int) -> bool:
+        if (
+            self._total_calls <= 0
+            or subgoal_index <= 0
+            or subgoal_index >= len(self.plan)
+            or self._out_of_calls()
+            or self._env_done()
+        ):
+            return False
+        subgoal = self.plan[subgoal_index]
+        if not self._is_returning_exit_subgoal(subgoal):
+            return False
+        if self._should_stop_before_returning_exit_subgoal(subgoal, subgoal_index) is not None:
+            return False
+        if not re.search(
+            r"\b(?:talk|speak|person|people|clerk|resident|reveal|explore)\b",
+            self._task or "",
+            re.IGNORECASE,
+        ) or re.search(
+            r"\b(?:heal|pok[eé]mon\s+center|nurse)\b",
+            self._task or "",
+            re.IGNORECASE,
+        ):
+            return False
+        gmap = self._global_map()
+        if gmap is None or self._start_place is None:
+            return False
+        cur_seg, cur_pos = gmap.resolve(gmap.segment, gmap.pos)
+        start_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
+        if cur_seg != start_seg or gmap.info(cur_seg).kind in ("outdoors", "cave"):
+            return False
+        auto_inserted = getattr(self, "_auto_inserted_room_npcs", None)
+        if auto_inserted is None:
+            auto_inserted = set()
+            self._auto_inserted_room_npcs = auto_inserted
+        if len(auto_inserted) >= 2:
+            return False
+        npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
+        if npc_reg is None or not hasattr(npc_reg, "map_people"):
+            return False
+        try:
+            marks = list(npc_reg.map_people(gmap, cur_seg))
+        except Exception:  # noqa: BLE001
+            return False
+        if not marks:
+            return False
+        interacted_here: set = set()
+        for s_seg, s_pos in getattr(self, "_interacted_places", ()):
+            try:
+                r_seg, r_pos = gmap.resolve(s_seg, s_pos)
+                if r_seg == cur_seg:
+                    interacted_here.add(r_pos)
+            except Exception:  # noqa: BLE001
+                pass
+        talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"} | interacted_here
+        from execution.strategist.pokemon.global_map.routes import path_in_segment, walked_squares
+
+        walked = walked_squares(gmap, cur_seg)
+        seg_cells = gmap.segments[cur_seg]
+        seg_blocked = self._current_segment_blocked_moves()
+        best_cand = None
+        for m in marks:
+            if getattr(m, "talked", "no") != "no":
+                continue
+            sq = m.square
+            if sq in auto_inserted:
+                continue
+            if any(abs(sq[0] - ts[0]) + abs(sq[1] - ts[1]) <= 1 for ts in talked_squares):
+                continue
+            adj_cells = [
+                (sq[0] + dx, sq[1] + dy)
+                for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0))
+                if seg_cells.get((sq[0] + dx, sq[1] + dy)) is not None
+                and seg_cells[(sq[0] + dx, sq[1] + dy)].kind == WALKABLE
+            ]
+            if not adj_cells:
+                adj_cells = [
+                    (sq[0] + 2 * dx, sq[1] + 2 * dy)
+                    for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0))
+                    if seg_cells.get((sq[0] + 2 * dx, sq[1] + 2 * dy)) is not None
+                    and seg_cells[(sq[0] + 2 * dx, sq[1] + 2 * dy)].kind == WALKABLE
+                ]
+            for adj in adj_cells:
+                found = path_in_segment(gmap, cur_seg, cur_pos, adj, walked, blocked_moves=seg_blocked)
+                if found is not None:
+                    cand = (found[0], sq, adj)
+                    if best_cand is None or cand[0] < best_cand[0]:
+                        best_cand = cand
+        if best_cand is None:
+            return False
+        _, sq, adj_cell = best_cand
+        auto_inserted.add(sq)
+        rel_npc = (sq[0] - cur_pos[0], sq[1] - cur_pos[1])
+        rel_adj = (adj_cell[0] - cur_pos[0], adj_cell[1] - cur_pos[1])
+        people_now = self._people_now() or {}
+        if rel_npc in people_now:
+            new_sg = (
+                f"The player has talked to the untalked-to person at {rel_npc} "
+                f"(area coordinate {sq}) and finished their dialogue."
+            )
+        elif in_bounds(rel_adj):
+            new_sg = (
+                f"The player has walked to area coordinate {adj_cell} (at {rel_adj} on the current screen) "
+                f"to bring the untalked-to person at area coordinate {sq} into view, talked to them, "
+                f"and finished their dialogue."
+            )
+        else:
+            new_sg = (
+                f"The player has walked to area coordinate {adj_cell} adjacent to the untalked-to person "
+                f"at area coordinate {sq}, talked to them, and finished their dialogue."
+            )
+        self.plan.insert(subgoal_index, new_sg)
+        return True
 
     def _projected_route_destination_info(
         self,
@@ -4141,6 +4274,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         all_subgoals_judged = True
         index = 0
         while index < len(self.plan):
+            self._maybe_insert_untalked_room_npc_before_exit(index)
             subgoal = self.plan[index]
             outcome, attempts, reached_index = self._pursue(subgoal, index)
 

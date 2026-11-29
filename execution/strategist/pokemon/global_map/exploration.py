@@ -246,9 +246,10 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                     f"Important: You have just entered this small room/yard at {gmap.pos} "
                     f"({edge_here} reachable unexplored edge square{'s' if edge_here != 1 else ''} remain off screen, nearest at "
                     f"({targets[0]['dx']}, {targets[0]['dy']}), {targets[0]['steps']} steps {targets[0]['sector']}). "
-                    f"Task the player with walking into the room to reveal those unexplored edge squares, talking to any untalked-to "
-                    f"people or counter clerk inside, and then walking back to the exit mat/door to leave the building in the same "
-                    f"episode (if a new interior door or staircase is revealed inside, the player will stop at it automatically)."
+                    f"Task the player with walking into the room to reveal those unexplored edge squares, talking to the currently "
+                    f"visible person(s) as well as any additional person or counter clerk revealed in the upper part of the room, "
+                    f"and then walking back to the exit mat/door to leave the building in the same episode (if a new interior door "
+                    f"or staircase is revealed inside, the player will stop at it automatically)."
                 )
             else:
                 lines.append(

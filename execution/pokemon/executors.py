@@ -572,13 +572,14 @@ class InteractionExecutor(PolicyExecutor):
         raw = " ".join(part for part in (self._task, self._subgoal, self._episode_task) if part)
         return bool(
             re.search(
-                r"\b(?:buy|purchase|sell|shop|mart|heal|deposit|withdraw|pc|describe|badge\s+description)\b",
+                r"\b(?:buy|purchase|sell|heal|deposit|withdraw|use\s+the\s+pc|access\s+the\s+pc|describe|badge\s+description)\b",
                 raw,
                 re.IGNORECASE,
             )
         )
 
     def _settle_mid_interaction_typewriter(self, records: List[EnvironmentStepRecord]) -> None:
+        stable_waits = 0
         for _ in range(16):
             if self._last_terminated or self._last_truncated:
                 return
@@ -592,7 +593,11 @@ class InteractionExecutor(PolicyExecutor):
                 return
             l1, l2 = read_dialogue_box_lines(w_after)
             if not is_bottom_dialogue_text_changing(w_before, w_after) and (l1 or l2):
-                return
+                stable_waits += 1
+                if stable_waits >= 2:
+                    return
+            else:
+                stable_waits = 0
 
     def _dismiss_unrequested_interaction_menu(self, records: List[EnvironmentStepRecord]) -> AgentState:
         state = self._agent_state()
@@ -723,7 +728,7 @@ class InteractionExecutor(PolicyExecutor):
             state = self._settle_after_interaction_dialogue_step(records)
             if self._last_terminated or self._last_truncated or state != AgentState.IN_DIALOGUE:
                 break
-            if pass_record.action_success != -1:
+            if pass_record.action_success != -1 or records[-1] is not pass_record:
                 continue
             fanfare_progressed = False
             for _ in range(DIALOGUE_FANFARE_RETRY_LIMIT):
@@ -6521,6 +6526,7 @@ Press: <one of up, down, left, right, confirm, back>
         initial_cursor = read_menu_cursor_item_name(initial_before_frame)
         settled_any = False
         for _ in range(4):
+            stable_waits = 0
             for _ in range(16):
                 if self._last_terminated or self._last_truncated:
                     return settled_any
@@ -6539,7 +6545,11 @@ Press: <one of up, down, left, right, confirm, back>
                     return True
                 l1, l2 = read_dialogue_box_lines(after_wait)
                 if not is_bottom_dialogue_text_changing(wait_rec.frame_before, wait_rec.frame_after) and (l1 or l2):
-                    break
+                    stable_waits += 1
+                    if stable_waits >= 2:
+                        break
+                else:
+                    stable_waits = 0
             cur_frame = self._get_state()["core"]["current_frame"]
             if self._effective_menu_state(cur_frame) != AgentState.IN_MENU or not has_bottom_dialogue_box(cur_frame):
                 return True

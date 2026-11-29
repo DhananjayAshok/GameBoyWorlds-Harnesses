@@ -1820,10 +1820,12 @@ def is_gen1_item_list_screen(frame: np.ndarray) -> bool:
             ) >= 3
             and is_vertical_border_tile(img[TILE_SIZE:2 * TILE_SIZE, 10 * TILE_SIZE:11 * TILE_SIZE])
         )
-        if not has_top_right_ui_border:
-            l1, l2 = read_dialogue_box_lines(img)
-            if (l1 or l2) and not is_tm_hm_startup_dialogue_frame(img):
-                return False
+        if (
+            not has_top_right_ui_border
+            and not is_battle_screen(img)
+            and not is_tm_hm_startup_dialogue_frame(img)
+        ):
+            return False
     return True
 
 
