@@ -744,14 +744,75 @@ def is_walkable_pattern_learnable(
     return False
 
 
-def filter_cell_npc_quarter_tags(cell_quarter_tags: Dict[str, str]) -> Dict[str, str]:
-    values = list(cell_quarter_tags.values())
-    if values.count("npc") == 1 and values.count("obstacle") >= 3:
-        return {
-            quarter: ("obstacle" if tag == "npc" else tag)
-            for quarter, tag in cell_quarter_tags.items()
-        }
-    return dict(cell_quarter_tags)
+FULL_CELL_INTERACTABLE_DESC_PATTERN = re.compile(
+    r"\b(?:"
+    r"cuttable|tree|bush"
+    r"|bookshelf|bookcase"
+    r"|trash\s*can|garbage\s*can|waste\s*bin"
+    r"|display\s+(?:cabinet|case|shelf|stand)"
+    r"|healing\s+machine|teleporter"
+    r"|statue|pillar"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def filter_cell_npc_quarter_tags(
+    cell_quarter_tags: Dict[str, str],
+    cell_quarter_descriptions: Optional[Dict[str, Optional[str]]] = None,
+) -> Dict[str, str]:
+    filtered = dict(cell_quarter_tags)
+    values = list(filtered.values())
+    if values.count("npc") == 1:
+        top_ok = (
+            filtered.get("top_left") in WALKABLE_TAGS
+            and filtered.get("top_right") in WALKABLE_TAGS
+        )
+        bot_tags = {filtered.get("bottom_left"), filtered.get("bottom_right")}
+        if not (top_ok and "npc" in bot_tags and (bot_tags - {"npc"}) <= WALKABLE_TAGS):
+            replacement = (
+                "obstacle"
+                if any(t in ("obstacle", "interactable object", "sign", "counter", "staircase") for t in values)
+                else "ground"
+                if any(t in WALKABLE_TAGS for t in values)
+                else "unknown"
+            )
+            filtered = {
+                quarter: (replacement if tag == "npc" else tag)
+                for quarter, tag in filtered.items()
+            }
+            values = list(filtered.values())
+    if (
+        len(filtered) == 4
+        and "npc" not in (filtered.get("top_left"), filtered.get("top_right"))
+        and "npc" in (filtered.get("bottom_left"), filtered.get("bottom_right"))
+    ):
+        top_pair = {filtered.get("top_left"), filtered.get("top_right")}
+        if not (top_pair <= WALKABLE_TAGS):
+            replacement = (
+                "obstacle"
+                if any(t in ("obstacle", "interactable object", "sign", "counter", "staircase") for t in top_pair)
+                else "unknown"
+            )
+            filtered = {
+                quarter: (replacement if tag == "npc" else tag)
+                for quarter, tag in filtered.items()
+            }
+            values = list(filtered.values())
+    if values.count("obstacle") >= 2:
+        has_single_sign = values.count("sign") == 1
+        if has_single_sign:
+            filtered = {
+                quarter: ("obstacle" if tag == "sign" else tag)
+                for quarter, tag in filtered.items()
+            }
+            values = list(filtered.values())
+        if values.count("interactable object") == 1:
+            io_q = next(q for q, t in filtered.items() if t == "interactable object")
+            io_desc = ((cell_quarter_descriptions or {}).get(io_q) or "")
+            if has_single_sign or FULL_CELL_INTERACTABLE_DESC_PATTERN.search(io_desc):
+                filtered[io_q] = "obstacle"
+    return filtered
 
 
 def classify_cell_from_quarters(
@@ -768,8 +829,8 @@ def classify_cell_from_quarters(
     allow_player_cap: bool = True,
     global_map: Optional[Any] = None,
 ) -> Tuple[str, Tuple[str, ...]]:
-    cell_q = filter_cell_npc_quarter_tags(quarter_tags.get(cell, {}))
     cell_d = (quarter_descriptions or {}).get(cell, {})
+    cell_q = filter_cell_npc_quarter_tags(quarter_tags.get(cell, {}), cell_d)
     cell_imgs = (quarter_images or {}).get(cell, {})
     cell_tag_set = set(cell_q.values())
     raw_tags = tuple(sorted(cell_tag_set))
@@ -811,6 +872,14 @@ def classify_cell_from_quarters(
         tags = tuple(sorted({cell_q[q] for q in ("top_right", "bottom_right") if q in cell_q} | {"ledge"}))
         return LEDGE_LEFT, tags
     if "npc" in cell_tag_set:
+        if (
+            list(cell_q.values()).count("npc") == 1
+            and cell_q.get("top_left") in WALKABLE_TAGS
+            and cell_q.get("top_right") in WALKABLE_TAGS
+            and (cell_tag_set - {"npc"}) <= WALKABLE_TAGS
+        ):
+            tags = tuple(sorted({cell_q[q] for q in ("top_left", "top_right") if q in cell_q and cell_q[q] in WALKABLE_TAGS})) or ("ground",)
+            return WALKABLE, tags
         return "occupied", raw_tags
     if cell_tag_set <= WALKABLE_TAGS:
         return WALKABLE, raw_tags
@@ -864,7 +933,9 @@ def cell_kinds(
         quarter_images.setdefault((x, y), {})[quarter] = img
         hashes.setdefault((x, y), {})[quarter] = tile.hash
     for cell in list(quarter_tags):
-        quarter_tags[cell] = filter_cell_warp_quarter_tags(quarter_tags[cell])
+        quarter_tags[cell] = filter_cell_warp_quarter_tags(
+            quarter_tags[cell], quarter_descriptions.get(cell)
+        )
         tags[cell] = set(quarter_tags[cell].values())
     patterned_floor_cells = infer_spatial_patterned_floor_cells(
         quarter_tags, quarter_descriptions, quarter_images, hashes
@@ -992,13 +1063,23 @@ def cell_kinds(
                     continue
                 if cell in confirmed_occupied or cell in empirical_blocked:
                     continue
-                if cell_tags & {"npc", "water", "sign", "interactable object", "item", "ledge", "right_ledge", "left_ledge"}:
+                if cell_tags & {"npc", "unknown", "water", "sign", "interactable object", "item", "ledge", "right_ledge", "left_ledge"}:
                     continue
                 abs_cell = (px + cell[0], py + cell[1])
                 if abs_cell in seg_blocked:
                     continue
                 mc = seg.get(abs_cell)
                 if mc is not None and getattr(mc, "kind", None) == WALKABLE:
+                    pattern = tuple(hashes.get(cell, {}).get(q) for q in QUARTERS)
+                    mc_hashes = getattr(mc, "hashes", None)
+                    if (
+                        mc_hashes
+                        and len(pattern) == 4
+                        and None not in pattern
+                        and pattern != mc_hashes
+                        and pattern not in (walk_patterns or ())
+                    ):
+                        continue
                     if visits.get(abs_cell, 0) > 0 or abs_cell in gatehouse_road_cells:
                         kinds[cell] = WALKABLE
         except Exception:  # noqa: BLE001

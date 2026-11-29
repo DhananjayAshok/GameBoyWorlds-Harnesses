@@ -972,6 +972,53 @@ class GlobalMap(StrategistArtifact):
             self.stats["empirical_blocked_cells"] += 1
         return target
 
+    def record_interaction_outcome(
+        self,
+        direction: Optional[str],
+        dialogue_text: Optional[str] = None,
+        *,
+        did_nothing: bool = False,
+        tile_recognizer: Optional[Any] = None,
+    ) -> bool:
+        if not self.current or self.pos is None or direction not in DIRECTIONS:
+            return False
+        dx, dy = DIRECTIONS[direction]
+        target = (self.pos[0] + dx, self.pos[1] + dy)
+        seg = self.segments[self.segment]
+        c = seg.get(target)
+        if c is None:
+            return False
+        tile_lookup = (
+            getattr(tile_recognizer, "_by_hash", None)
+            if tile_recognizer is not None
+            else getattr(self, "_tile_lookup", None)
+        )
+        text = (dialogue_text or "").strip()
+        if text and re.search(r"\bfruit[-\s]*bearing\s+tree\b", text, re.IGNORECASE):
+            c.kind = BLOCKED
+            c.tags = ("obstacle",)
+            if isinstance(tile_lookup, dict) and c.hashes:
+                for qh in c.hashes:
+                    t = tile_lookup.get(qh)
+                    if t is not None:
+                        t.tag = "obstacle"
+                        t.description = "fruit-bearing tree"
+            return True
+        if did_nothing and c.kind == BLOCKED and "interactable object" in (c.tags or ()) and "npc" not in (c.tags or ()):
+            io_quarters = []
+            if isinstance(tile_lookup, dict) and c.hashes:
+                for qh in c.hashes:
+                    t = tile_lookup.get(qh)
+                    if t is not None and self._normalized_tile_tag(qh, t) == "interactable object":
+                        io_quarters.append(t)
+            if len(io_quarters) <= 1:
+                new_tags = tuple(sorted((set(c.tags) - {"interactable object", "sign"}) | {"obstacle"}))
+                c.tags = new_tags
+                for t in io_quarters:
+                    t.tag = "obstacle"
+                return True
+        return False
+
     def clear_traversed_step(self, prev_pos: Cell, new_pos: Cell, segment: Optional[int] = None) -> None:
         si = self.segment if segment is None else segment
         if not (0 <= si < len(self.segments)):
@@ -1027,8 +1074,8 @@ class GlobalMap(StrategistArtifact):
                     q: normalize_tabletop_tag(t.tag, t.description, getattr(t, "image", None))
                     for q, t in zip(QUARTERS, tiles)
                 }
-                qtags = filter_cell_warp_quarter_tags(raw_qtags)
                 qdescs = {q: t.description for q, t in zip(QUARTERS, tiles)}
+                qtags = filter_cell_warp_quarter_tags(raw_qtags, qdescs)
                 qimgs = {q: getattr(t, "image", None) for q, t in zip(QUARTERS, tiles)}
                 return self._can_learn_walkable(
                     set(qtags.values()),
@@ -1304,7 +1351,9 @@ class GlobalMap(StrategistArtifact):
                 quarter_descriptions.setdefault((ix, iy), {})[iq] = tile.description
                 quarter_images.setdefault((ix, iy), {})[iq] = img
             for cell in list(quarter_tags):
-                quarter_tags[cell] = filter_cell_warp_quarter_tags(quarter_tags[cell])
+                quarter_tags[cell] = filter_cell_warp_quarter_tags(
+                    quarter_tags[cell], quarter_descriptions.get(cell)
+                )
         local_hashes_by_cell = {
             cell: {q: getattr(identified.get((cell[0], cell[1], q)), "hash", None) for q in QUARTERS}
             for cell in quarter_tags
@@ -1958,7 +2007,9 @@ class GlobalMap(StrategistArtifact):
                 quarter_descriptions.setdefault((ix, iy), {})[iq] = tile.description
                 quarter_images.setdefault((ix, iy), {})[iq] = img
             for cell in list(quarter_tags):
-                quarter_tags[cell] = filter_cell_warp_quarter_tags(quarter_tags[cell])
+                quarter_tags[cell] = filter_cell_warp_quarter_tags(
+                    quarter_tags[cell], quarter_descriptions.get(cell)
+                )
             local_hashes_by_cell = {
                 cell: {q: getattr(identified.get((cell[0], cell[1], q)), "hash", None) for q in QUARTERS}
                 for cell in quarter_tags
@@ -4332,8 +4383,8 @@ class GlobalMap(StrategistArtifact):
                 q: self._normalized_tile_tag(h, t)
                 for q, h, t in zip(QUARTERS, pattern, tiles)
             }
-            qtags = filter_cell_warp_quarter_tags(raw_qtags)
             qdescs = {q: t.description for q, t in zip(QUARTERS, tiles)}
+            qtags = filter_cell_warp_quarter_tags(raw_qtags, qdescs)
             qimgs = {q: getattr(t, "image", None) for q, t in zip(QUARTERS, tiles)}
             tag_set = set(qtags.values())
             t_img = cell_pixels if cell_pixels is not None else getattr(tiles[0], "image", None)
@@ -4465,10 +4516,12 @@ class GlobalMap(StrategistArtifact):
                         q: self._normalized_tile_tag(h, t)
                         for q, h, t in zip(QUARTERS, c.hashes, tiles)
                     }
-                    quarter_tags[g] = filter_cell_warp_quarter_tags(raw_qtags)
                     quarter_descriptions[g] = {
                         q: (t.description if t is not None else None) for q, t in zip(QUARTERS, tiles)
                     }
+                    quarter_tags[g] = filter_cell_warp_quarter_tags(
+                        raw_qtags, quarter_descriptions[g]
+                    )
                     quarter_images[g] = {
                         q: (getattr(t, "image", None) if t is not None else None) for q, t in zip(QUARTERS, tiles)
                     }

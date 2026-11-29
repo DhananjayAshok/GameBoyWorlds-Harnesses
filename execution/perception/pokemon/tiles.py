@@ -369,8 +369,11 @@ def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional
     return tag
 
 
-def filter_cell_warp_quarter_tags(cell_quarter_tags: Dict[str, str]) -> Dict[str, str]:
-    filtered = filter_cell_npc_quarter_tags(cell_quarter_tags)
+def filter_cell_warp_quarter_tags(
+    cell_quarter_tags: Dict[str, str],
+    cell_quarter_descriptions: Optional[Dict[str, Optional[str]]] = None,
+) -> Dict[str, str]:
+    filtered = filter_cell_npc_quarter_tags(cell_quarter_tags, cell_quarter_descriptions)
     warp_counts: Dict[str, int] = {}
     for tag in filtered.values():
         if tag in WARP_QUARTER_TAGS:
@@ -401,7 +404,9 @@ def _quarter_tag_map(
         quarter_descriptions.setdefault((x, y), {})[quarter] = tile.description
         quarter_images.setdefault((x, y), {})[quarter] = img
     for cell in list(quarter_tags):
-        quarter_tags[cell] = filter_cell_warp_quarter_tags(quarter_tags[cell])
+        quarter_tags[cell] = filter_cell_warp_quarter_tags(
+            quarter_tags[cell], quarter_descriptions.get(cell)
+        )
     return quarter_tags, quarter_descriptions, quarter_images
 
 

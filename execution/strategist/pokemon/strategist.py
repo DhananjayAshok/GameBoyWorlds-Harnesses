@@ -1274,6 +1274,21 @@ class PokemonStrategist:
         self.tiles.record_tiles(frame, episode_number)
         self.global_map.refresh(self.tiles._by_hash)
         self._identified = self.tiles.identify_tiles(frame, global_map=self.global_map)
+        if (
+            self.global_map.current
+            and self.global_map.pos is not None
+            and getattr(self.global_map, "residual", (0, 0)) == (0, 0)
+            and not getattr(self.global_map, "faded", False)
+        ):
+            try:
+                self.global_map.observe(frame, self._identified, record_visit=False)
+            except Exception:  # noqa: BLE001
+                pass
+        if self.npcs is not None and self.global_map.current and self.global_map.pos is not None:
+            try:
+                self.npcs.refresh_screen(frame, self._identified, free=True)
+            except Exception:  # noqa: BLE001
+                pass
         self._screen_tiles = verbalize_tiles(self._identified)
         return self._screen_tiles
 

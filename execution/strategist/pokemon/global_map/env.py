@@ -207,6 +207,31 @@ class MappingEnvironment:
     def record_defeat(self, place: Optional[Tuple[int, Tuple[int, int]]] = None) -> None:
         self._map.record_defeat(place=place)
 
+    def record_interaction_outcome(
+        self,
+        direction: Optional[str],
+        dialogue_text: Optional[str] = None,
+        *,
+        did_nothing: bool = False,
+    ) -> bool:
+        if hasattr(self._map, "record_interaction_outcome"):
+            return self._map.record_interaction_outcome(
+                direction,
+                dialogue_text=dialogue_text,
+                did_nothing=did_nothing,
+                tile_recognizer=self._tiles,
+            )
+        return False
+
+    def refresh_npcs(self, frame: np.ndarray, identified: Dict[Any, Any], free: bool = True) -> None:
+        for listener in self._listeners:
+            owner = getattr(listener, "__self__", None)
+            if owner is not None and callable(getattr(owner, "refresh_screen", None)):
+                try:
+                    owner.refresh_screen(frame, identified, free=free)
+                except Exception:  # noqa: BLE001
+                    pass
+
     def step_str(self, input_str: str):
         action, kwargs = self._env.string_to_high_level_action(input_str)
         if action is None:

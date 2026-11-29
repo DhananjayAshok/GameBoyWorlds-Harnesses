@@ -886,9 +886,14 @@ class InteractionExecutor(PolicyExecutor):
         non_goal_adjacent = {c for c in all_goals if c not in goals and c != (0, 0)}
         avoid = base_avoid | (non_goal_adjacent if (allowed_facings or preferred_stand_cell is not None) else set())
         cur_facing = getattr(self._env, "facing", None)
-        path = shortest_path(kinds, (0, 0), goals, avoid_cells=avoid, people=people, initial_facing=cur_facing)
+        people_for_los = (
+            {c: lbl for c, lbl in people.items() if c != target_cell}
+            if people
+            else None
+        )
+        path = shortest_path(kinds, (0, 0), goals, avoid_cells=avoid, people=people_for_los, initial_facing=cur_facing)
         if (path is None or len(path) > self.MAX_ALIGN_STEPS) and non_goal_adjacent:
-            path = shortest_path(kinds, (0, 0), goals, avoid_cells=base_avoid, people=people, initial_facing=cur_facing)
+            path = shortest_path(kinds, (0, 0), goals, avoid_cells=base_avoid, people=people_for_los, initial_facing=cur_facing)
         if path is None or len(path) > self.MAX_ALIGN_STEPS:
             return None
         if not path:
@@ -899,7 +904,24 @@ class InteractionExecutor(PolicyExecutor):
         self._begin_scripted(f"walk to {end_cell} to align with {self._task} at {target_cell}")
         disp_x, disp_y = 0, 0
         self._last_align_displacement = (0, 0)
-        for move_dir, n_steps, _ in runs:
+        for run_idx, (move_dir, n_steps, _) in enumerate(runs):
+            if run_idx > 0:
+                _, kinds_now, people_now = self._refresh_live_perception()
+                if kinds_now is not None:
+                    kinds = kinds_now
+                    people = people_now
+                    shifted_target = (target_cell[0] - disp_x, target_cell[1] - disp_y)
+                    if is_empty_walkable_cell_for_interaction(
+                        shifted_target,
+                        kinds=kinds_now,
+                        identified=self.identified,
+                        people=people_now,
+                        global_map=gmap,
+                    ):
+                        break
+                    step_cell = DIRECTIONS.get(move_dir)
+                    if step_cell is not None and kinds_now.get(step_cell) != WALKABLE:
+                        break
             pre_taken = 0
             if GridMoveExecutor._has_adjacent_interactable_hazard(
                 self._env,
@@ -963,12 +985,6 @@ class InteractionExecutor(PolicyExecutor):
     def _refresh_live_perception(self) -> Tuple[dict, Optional[Dict[Tuple[int, int], str]], Optional[Dict[Tuple[int, int], str]]]:
         info = self._get_state()
         frame = info["core"]["current_frame"]
-        people = None
-        if callable(self.people_fn):
-            try:
-                people = self.people_fn()
-            except Exception:  # noqa: BLE001
-                people = None
         tiles = getattr(self._env, "_tiles", None)
         gmap = getattr(self._env, "_map", None)
         if tiles is not None and hasattr(tiles, "identify_tiles"):
@@ -984,6 +1000,19 @@ class InteractionExecutor(PolicyExecutor):
                 self.identified = tiles.identify_tiles(frame, global_map=gmap)
             except Exception:  # noqa: BLE001
                 pass
+        if self.identified is not None:
+            refresh_npcs = getattr(self._env, "refresh_npcs", None)
+            if callable(refresh_npcs):
+                try:
+                    refresh_npcs(frame, self.identified, free=True)
+                except Exception:  # noqa: BLE001
+                    pass
+        people = None
+        if callable(self.people_fn):
+            try:
+                people = self.people_fn()
+            except Exception:  # noqa: BLE001
+                people = None
         if self.identified is not None:
             self.cell_kinds = cell_kinds(
                 self.identified,
@@ -1358,6 +1387,7 @@ class InteractionExecutor(PolicyExecutor):
                                           f"Pressed {direction} to face the target at {found_cells_str}, "
                                           "but the player walked onto that cell instead, so nothing is there")
 
+        self._last_interact_direction = direction or getattr(self._env, "facing", None)
         interact = self._take_action(InteractAction)
         records.append(interact)
         if self._last_terminated or self._last_truncated:
@@ -1381,6 +1411,12 @@ class InteractionExecutor(PolicyExecutor):
                 and state == AgentState.FREE_ROAM
                 and not captured_dialogue_crops(records)
                 and not saw_overlay):
+            outcome_rec = getattr(self._env, "record_interaction_outcome", None)
+            if callable(outcome_rec):
+                try:
+                    outcome_rec(self._last_interact_direction, did_nothing=True)
+                except Exception:  # noqa: BLE001
+                    pass
             return self._fail("interaction_did_nothing")
 
         if state == AgentState.IN_DIALOGUE and not (self._last_terminated or self._last_truncated):
@@ -1389,6 +1425,17 @@ class InteractionExecutor(PolicyExecutor):
 
     def _finish(self, records: List[EnvironmentStepRecord]) -> int:
         self.dialogue_text = self._read_dialogue(records)
+        if self.dialogue_text:
+            outcome_rec = getattr(self._env, "record_interaction_outcome", None)
+            if callable(outcome_rec):
+                try:
+                    outcome_rec(
+                        getattr(self, "_last_interact_direction", None),
+                        dialogue_text=self.dialogue_text,
+                        did_nothing=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
         if is_battle_defeat_text([self.dialogue_text]):
             recorder = getattr(self._env, "record_defeat", None)
             if callable(recorder):
@@ -1562,6 +1609,12 @@ class GridMoveExecutor(PolicyExecutor):
         frame = self._get_state()["core"]["current_frame"]
         gmap = getattr(self._env, "_map", None)
         self.identified = tiles.identify_tiles(frame, global_map=gmap)
+        refresh_npcs = getattr(self._env, "refresh_npcs", None)
+        if callable(refresh_npcs):
+            try:
+                refresh_npcs(frame, self.identified, free=True)
+            except Exception:  # noqa: BLE001
+                pass
         people = None
         if callable(self.people_fn):
             try:
@@ -1712,6 +1765,26 @@ class GridMoveExecutor(PolicyExecutor):
             people=self._people_now(),
         )
 
+    def _has_adjacent_live_npc_along_corridor(self, direction: str, remaining: int) -> bool:
+        if remaining <= 1 or direction not in DIRECTIONS:
+            return False
+        dx, dy = DIRECTIONS[direction]
+        corridor = {(dx * k, dy * k) for k in range(1, remaining + 1)}
+        npc_cells: set = set()
+        people = self._people_now()
+        if people:
+            for c, lbl in people.items():
+                if c != (0, 0) and not str(lbl or "").startswith("sign:"):
+                    npc_cells.add(c)
+        if self.identified:
+            for (ix, iy, _), tile in self.identified.items():
+                if (ix, iy) != (0, 0) and getattr(tile, "tag", None) == "npc":
+                    npc_cells.add((ix, iy))
+        for nc in npc_cells:
+            if any(abs(nc[0] - cx) + abs(nc[1] - cy) <= 1 for (cx, cy) in corridor):
+                return True
+        return False
+
     def _step(self, direction: str, steps: int, move_kind: str = "walk") -> Optional[int]:
         remaining = steps
         attempts = 0
@@ -1729,10 +1802,15 @@ class GridMoveExecutor(PolicyExecutor):
                 return self._fail(MOVE_BLOCKED, "move_blocked", f"Could not finish moving {direction} {steps}")
             if self._n_moves >= self._max_steps:
                 return self._fail(MOVE_OUT_OF_STEPS, "out_of_steps")
+            step_batch = (
+                1
+                if (move_kind == "walk" and self._has_adjacent_live_npc_along_corridor(direction, remaining))
+                else remaining
+            )
             attempts += 1
             self._n_moves += 1
             before_place = self._current_map_place()
-            record = self._take_action(MoveStepsAction, direction=direction, steps=remaining)
+            record = self._take_action(MoveStepsAction, direction=direction, steps=step_batch)
             drop_prefix_crops(captured_dialogue_crops([record]), self.dialogue_crops)
             if self._last_terminated:
                 return self._fail(MOVE_TERMINATED, "terminated")
@@ -1776,7 +1854,10 @@ class GridMoveExecutor(PolicyExecutor):
             if (taken > 0 or action_return.get("rotated")) and remaining > 0 and self._n_moves < self._max_steps and attempts < steps + 3:
                 step_cell = DIRECTIONS.get(direction)
                 if step_cell is not None and self._refresh_local_perception():
-                    if _is_npc_target_cell(step_cell, self.identified, self._people_now()):
+                    if (
+                        _is_npc_target_cell(step_cell, self.identified, self._people_now())
+                        or (move_kind == "walk" and self.cell_kinds.get(step_cell) != WALKABLE)
+                    ):
                         self._record_empirical_block(direction)
                         return self._fail(
                             MOVE_BLOCKED,
@@ -1786,6 +1867,15 @@ class GridMoveExecutor(PolicyExecutor):
                 continue
             if (taken == 0 and not action_return.get("rotated")) or (
                     record.action_success in (-1, 1) and remaining > 0 and taken > 0):
+                step_cell = DIRECTIONS.get(direction)
+                if step_cell is not None and self._refresh_local_perception():
+                    if _is_npc_target_cell(step_cell, self.identified, self._people_now()):
+                        self._record_empirical_block(direction)
+                        return self._fail(
+                            MOVE_BLOCKED,
+                            "move_blocked",
+                            f"Blocked moving {direction} with {remaining} steps left",
+                        )
                 step_moved_screen = (
                     is_cutscene_frame_changing(record.frame_before, record.frame_after)
                     or has_bottom_dialogue_box(record.frame_after)
@@ -2162,6 +2252,12 @@ class OffScreenMoveExecutor(GridMoveExecutor):
             except Exception:  # noqa: BLE001
                 pass
         identified = tiles.identify_tiles(frame, global_map=gmap)
+        refresh_npcs = getattr(self._env, "refresh_npcs", None)
+        if callable(refresh_npcs):
+            try:
+                refresh_npcs(frame, identified, free=True)
+            except Exception:  # noqa: BLE001
+                pass
         people = None
         if callable(self.people_fn):
             try:

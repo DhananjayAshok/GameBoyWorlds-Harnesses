@@ -1060,6 +1060,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
             gmap.refresh(self._tile_recognizer._by_hash)
         self._identified = self._tile_recognizer.identify_tiles(frame, global_map=gmap)
         self._sync_screen_to_global_map(frame, self._identified, gmap)
+        refresh_npcs = getattr(self._env, "refresh_npcs", None)
+        if callable(refresh_npcs):
+            refresh_npcs(frame, self._identified, free=True)
         people = self._people_now()
         kinds = cell_kinds(self._identified, getattr(self._env, "ledge_patterns", None),
                            getattr(self._env, "walk_patterns", None), people,

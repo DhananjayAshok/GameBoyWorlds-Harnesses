@@ -371,6 +371,16 @@ class NPCRegistry(StrategistArtifact):
             self._free_identified = dict(identified or {})
             self._free_pos = (self._gmap.segment, self._gmap.pos)
 
+    def refresh_screen(self, frame: np.ndarray, identified: Dict[Any, Any], free: bool = True) -> None:
+        if not free or self._gmap is None or getattr(self._gmap, "pos", None) is None:
+            return
+        if has_bottom_dialogue_box(frame) or find_modal_preview_boxes(frame):
+            return
+        self._process(frame, identified, "moved", 1)
+        self._free_frame = frame
+        self._free_identified = dict(identified or {})
+        self._free_pos = (self._gmap.segment, self._gmap.pos)
+
     def on_env_step(self, ev: StepEvent) -> None:
         if self._gmap is None:
             return
@@ -557,12 +567,92 @@ class NPCRegistry(StrategistArtifact):
         self._last_people_at = (segment, step)
         self.stats["frames_with_people"] += bool(now)
         self._note_maybe(frame, like, {t.square for t in now.values()}, segment, pos, step)
+        self._reconcile_visible_map_cells(frame, identified, rseg_now, pos, squares)
+
+    def _reconcile_visible_map_cells(
+        self,
+        frame: np.ndarray,
+        identified: Dict[Any, Any],
+        rseg_now: int,
+        pos: Cell,
+        live_squares: Set[Cell],
+    ) -> None:
+        gmap = self._gmap
+        if gmap is None or not (0 <= rseg_now < len(gmap.segments)):
+            return
+        if has_bottom_dialogue_box(frame) or find_modal_preview_boxes(frame):
+            return
+        from execution.perception.pokemon.navigation import (
+            BLOCKED,
+            QUARTERS,
+            WALKABLE,
+            WALKABLE_TAGS,
+            classify_cell_from_quarters,
+        )
+        from execution.perception.pokemon.tiles import (
+            TileRecognizer,
+            filter_cell_warp_quarter_tags,
+            normalize_tabletop_tag,
+        )
+
+        seg_cells = gmap.segments[rseg_now]
+        _, rpos_now = gmap.resolve(gmap.segment, pos)
+        resolved_live = {gmap.resolve(gmap.segment, sq)[1] for sq in live_squares}
+        masked_cells = {key[:2] for key in TileRecognizer.overlay_tile_keys(frame)}
+        for x in range(LEFT_COL, LEFT_COL + 10):
+            for y in range(TOP_ROW - 8, TOP_ROW + 1):
+                rel = (x, y)
+                if rel == (0, 0) or rel in masked_cells:
+                    continue
+                abs_sq = (rpos_now[0] + x, rpos_now[1] + y)
+                if abs_sq in resolved_live:
+                    continue
+                mc = seg_cells.get(abs_sq)
+                if mc is None or ("npc" not in (mc.tags or ()) and mc.kind != OCCUPIED):
+                    continue
+                raw_qtags: Dict[str, str] = {}
+                raw_qdescs: Dict[str, Optional[str]] = {}
+                raw_qimgs: Dict[str, Optional[np.ndarray]] = {}
+                for q in QUARTERS:
+                    t = (identified or {}).get((x, y, q))
+                    if t is not None:
+                        img = getattr(t, "image", None)
+                        raw_qtags[q] = normalize_tabletop_tag(t.tag, getattr(t, "description", None), img)
+                        raw_qdescs[q] = getattr(t, "description", None)
+                        raw_qimgs[q] = img
+                if not raw_qtags:
+                    continue
+                filt_q = filter_cell_warp_quarter_tags(raw_qtags, raw_qdescs)
+                if "npc" in filt_q.values():
+                    continue
+                if len(filt_q) == 4 and "unknown" not in filt_q.values():
+                    new_kind, new_tags = classify_cell_from_quarters(
+                        rel,
+                        {rel: filt_q},
+                        {rel: raw_qdescs},
+                        {rel: raw_qimgs},
+                        hashes=mc.hashes,
+                        ledge_patterns=gmap.ledge_patterns,
+                        left_ledge_patterns=gmap.left_ledge_patterns,
+                        walk_patterns=gmap.walk_patterns,
+                        allow_player_overhang=True,
+                        allow_player_cap=True,
+                        global_map=gmap,
+                    )
+                    if new_kind != OCCUPIED and "npc" not in new_tags:
+                        mc.kind, mc.tags = new_kind, new_tags
+                elif any(_manhattan(abs_sq, lsq) == 1 for lsq in resolved_live):
+                    rem_tags = tuple(sorted(t for t in (mc.tags or ()) if t not in ("npc", "unknown")))
+                    if rem_tags and set(rem_tags) <= WALKABLE_TAGS:
+                        mc.kind, mc.tags = WALKABLE, rem_tags
+                    elif "obstacle" in rem_tags:
+                        mc.kind, mc.tags = BLOCKED, rem_tags
 
     def _judge_tagged(self, frame: np.ndarray, identified: Dict[Any, Any], segment: int, pos: Cell) -> List[Cell]:
         like = []
         for cell in {(x, y) for (x, y, _), tile in identified.items() if tile.tag == "npc" and (x, y) != (0, 0)}:
             counts = S.tag_counts(identified, cell)
-            if counts.get("npc", 0) == 1 and counts.get("obstacle", 0) >= 3:
+            if counts.get("npc", 0) < 2:
                 continue
             key = (segment, (pos[0] + cell[0], pos[1] + cell[1]))
             if S.sprite_like(frame, cell, self._p["y_offset"]):
@@ -2716,11 +2806,22 @@ class NPCRegistry(StrategistArtifact):
         remembered = set()
         segment = gmap.resolve(gmap.segment, gmap.pos)[0]
         seg_cells = gmap.segments[segment] if 0 <= segment < len(gmap.segments) else {}
+        _, rpos_screen = gmap.resolve(gmap.segment, gmap.pos)
         for mark in self.map_people(gmap, segment):
-            cell = (mark.square[0] - gmap.pos[0], mark.square[1] - gmap.pos[1])
+            cell = (mark.square[0] - rpos_screen[0], mark.square[1] - rpos_screen[1])
             is_stationary = not mark.earlier or mark.kind == "trainer"
             if not mark.on_screen and is_stationary and cell not in people:
                 if self.in_view(gmap, mark.square) and self._episode - mark.last_seen[0] <= STALE_MARK_EPISODES:
+                    has_adj_live = any(_manhattan(cell, p_cell) <= 1 for p_cell in people)
+                    live_cell_has_npc_or_unk = bool(
+                        self._free_identified
+                        and any(
+                            getattr(self._free_identified.get((cell[0], cell[1], q)), "tag", None) in ("npc", "unknown")
+                            for q in ("top_left", "top_right", "bottom_left", "bottom_right")
+                        )
+                    )
+                    if has_adj_live and self._free_identified and not live_cell_has_npc_or_unk:
+                        continue
                     people[cell] = mark.npc_id
                     remembered.add(cell)
                 elif not (LEFT_COL <= cell[0] <= LEFT_COL + 9 and TOP_ROW - 8 <= cell[1] <= TOP_ROW):
