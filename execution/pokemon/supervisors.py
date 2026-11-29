@@ -1315,7 +1315,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         run_kwargs = dict(self._executor_kwargs)
         if tag in ("combat", "menu", "interaction", "dialogue"):
             run_kwargs.setdefault("party_state", self.party_state)
-        if tag in ("interaction", "dialogue", "menu"):
+        if tag in ("interaction", "dialogue", "menu", "on_screen_move", "off_screen_move"):
             run_kwargs.setdefault("episode_task", self._task)
             run_kwargs.setdefault("guidance", self._guidance)
             run_kwargs.setdefault("subgoal", getattr(self, "_active_subgoal", None))

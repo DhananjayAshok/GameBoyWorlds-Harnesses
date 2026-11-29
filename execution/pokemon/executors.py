@@ -1449,11 +1449,15 @@ class GridMoveExecutor(PolicyExecutor):
 
     def __init__(self, env, task, max_steps: int = 10, screen_tiles: Optional[str] = None,
                  cell_kinds: Optional[Dict[Tuple[int, int], str]] = None, identified: Optional[Any] = None,
-                 people_fn=None, **kwargs):
+                 people_fn=None, episode_task: Optional[str] = None, guidance: Optional[str] = None,
+                 subgoal: Optional[str] = None, **kwargs):
         self.screen_tiles = screen_tiles
         self.cell_kinds = cell_kinds
         self.identified = identified
         self.people_fn = people_fn
+        self._episode_task = episode_task
+        self._guidance = guidance
+        self._subgoal = subgoal
         self.target_cell: Optional[Tuple[int, int]] = None
         self.plan: Optional[List[Tuple[str, int, str]]] = None
         self.dialogue_crops: List[Any] = []
@@ -2180,13 +2184,14 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         return kinds
 
     def _task_targets_warp(self) -> bool:
-        return bool(
-            re.search(
-                r"\b(?:ladder|stair(?:s|case)?|door(?:way)?|entrance|exit|elevator|warp)\b",
-                self._task,
-                re.IGNORECASE,
-            )
-        )
+        warp_pat = r"\b(?:ladder|stair(?:s|case)?|door(?:way)?|entrance|exit|elevator|warp)\b"
+        if re.search(warp_pat, self._task or "", re.IGNORECASE):
+            return True
+        if self._subgoal and re.search(warp_pat, self._subgoal, re.IGNORECASE):
+            return True
+        if not self._subgoal and self._episode_task and re.search(warp_pat, self._episode_task, re.IGNORECASE):
+            return True
+        return False
 
     def _task_targets_front_entity(self) -> bool:
         return bool(
@@ -2372,7 +2377,7 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         forward_cells = filter_forward_edge_cells(cells, direction)
         gmap = getattr(self._env, "_map", None)
         people = self._people_now()
-        path_avoid = avoided_set | warp_cells(self.identified, gmap)
+        path_avoid = set(avoided_set) if self._task_targets_warp() else (avoided_set | warp_cells(self.identified, gmap))
         open_cells = filter_open_lane_edge_cells(
             forward_cells, direction, self.cell_kinds, gmap, identified=self.identified, people=people
         )
@@ -2658,7 +2663,7 @@ Location: <(x, y) or Not Found>
                 }
                 if fallback_map:
                     self._refresh_local_perception()
-                    fb_avoid = warp_cells(self.identified, getattr(self._env, "_map", None))
+                    fb_avoid = set() if self._task_targets_warp() else warp_cells(self.identified, getattr(self._env, "_map", None))
                     fb_path = shortest_path(
                         self.cell_kinds,
                         (0, 0),

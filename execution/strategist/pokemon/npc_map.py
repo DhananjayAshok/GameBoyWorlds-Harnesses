@@ -240,13 +240,30 @@ def people_lines(gmap: GlobalMap, ordered: List[Any], where: str = "here", maybe
     if where == "here" and untalked_n > 0 and gmap.info(gmap.segment).kind not in ("outdoors", "cave"):
         doors_here = gmap.reachable_door_list()
         unentered_here = sum(d.get("leads_to") is None for d in doors_here)
+        edge_here = len(gmap.frontier())
         talked_n = sum(m.talked != "no" for m in ordered)
         if unentered_here == 0 and len(doors_here) <= 1 and talked_n == 0:
+            if untalked_n <= 2 and edge_here <= 10:
+                lines.append(
+                    f"Important: You have not spoken to anyone in this room yet ({untalked_n} untalked-to "
+                    f"{'person' if untalked_n == 1 else 'people'} here). Before exiting through any doorway/stairs, "
+                    f"talk to the untalked-to {'person' if untalked_n == 1 else 'people'} or counter clerk inside first, "
+                    f"and then exit through the outgoing doorway (if a second doorway is revealed in the room, such as in a "
+                    f"gatehouse) or back out the entrance mat/door in the same task."
+                )
+            else:
+                lines.append(
+                    f"Important: You have not spoken to anyone in this room yet ({untalked_n} untalked-to "
+                    f"{'person' if untalked_n == 1 else 'people'} here). Before exiting through the doorway/stairs, "
+                    f"talk to the untalked-to {'person' if untalked_n == 1 else 'people'} or counter clerk inside first "
+                    f"(and do not combine talking to people inside with exiting the building in the same task)."
+                )
+        elif unentered_here == 1 and len(doors_here) == 2 and untalked_n <= 2 and edge_here <= 10:
             lines.append(
-                f"Important: You have not spoken to anyone in this room yet ({untalked_n} untalked-to "
-                f"{'person' if untalked_n == 1 else 'people'} here). Before exiting through the doorway/stairs, "
-                f"talk to the untalked-to {'person' if untalked_n == 1 else 'people'} or counter clerk inside first "
-                f"(and do not combine talking to people inside with exiting the building in the same task)."
+                f"Important: There {'is' if untalked_n == 1 else 'are'} {untalked_n} untalked-to "
+                f"{'person' if untalked_n == 1 else 'people'} and 1 unentered outgoing doorway in this small room/gatehouse. "
+                f"Task the player with talking to the untalked-to {'person' if untalked_n == 1 else 'people'} or counter clerk "
+                f"inside first and then exiting through the unentered outgoing doorway in the same task."
             )
     return lines
 

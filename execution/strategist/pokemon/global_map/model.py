@@ -4293,23 +4293,47 @@ class GlobalMap(StrategistArtifact):
                     and len(c.hashes) == 4
                     and len(set(c.hashes)) == 1
                     and c.hashes[0] is not None
-                    and getattr(tile_lookup.get(c.hashes[0]), "tag", None) == "obstacle"
                 ):
                     gx, gy = g
                     n_c = seg.get((gx, gy + 1))
+                    n2_c = seg.get((gx, gy + 2))
                     s_c = seg.get((gx, gy - 1))
-                    if (
+                    s2_c = seg.get((gx, gy - 2))
+                    north_obs = (
                         n_c is not None
                         and n_c.hashes
                         and len(set(n_c.hashes)) > 1
                         and "obstacle" in quarter_tags.get((gx, gy + 1), {}).values()
-                        and s_c is not None
+                    ) or (
+                        n_c is not None
+                        and n_c.hashes == c.hashes
+                        and n2_c is not None
+                        and n2_c.hashes
+                        and len(set(n2_c.hashes)) > 1
+                        and "obstacle" in quarter_tags.get((gx, gy + 2), {}).values()
+                    )
+                    south_obs = (
+                        s_c is not None
                         and s_c.hashes
                         and len(set(s_c.hashes)) > 1
                         and (
                             bool(set(quarter_tags.get((gx, gy - 1), {}).values()) & {"obstacle", "sign", "entrance"})
                             or is_door(s_c)
                         )
+                    ) or (
+                        s_c is not None
+                        and s_c.hashes == c.hashes
+                        and s2_c is not None
+                        and s2_c.hashes
+                        and len(set(s2_c.hashes)) > 1
+                        and (
+                            bool(set(quarter_tags.get((gx, gy - 2), {}).values()) & {"obstacle", "sign", "entrance"})
+                            or is_door(s2_c)
+                        )
+                    )
+                    if (
+                        north_obs
+                        and south_obs
                         and any(
                             (w_c := seg.get((gx + dx, gy))) is not None
                             and w_c.hashes
@@ -4634,6 +4658,95 @@ class GlobalMap(StrategistArtifact):
                         )
                     )
                     for b in inner_block
+                ):
+                    continue
+                seen_road.add(tuple(road_cells))
+                doorways.append({
+                    "road_cells": road_cells,
+                    "wall_cells": wall_cells,
+                    "direction": step_dir,
+                })
+        for wx, y0 in sorted(seg):
+            c0 = seg.get((wx, y0))
+            c1 = seg.get((wx, y0 + 1))
+            if not (_is_obstacle_wall((wx, y0)) and _is_obstacle_wall((wx, y0 + 1))):
+                continue
+            h0 = c0.hashes if c0 is not None else None
+            h1 = c1.hashes if c1 is not None else None
+            if (
+                not h0
+                or not h1
+                or len(h0) != 4
+                or len(h1) != 4
+                or None in h0
+                or None in h1
+                or len(set(h0)) == 1
+                or len(set(h1)) == 1
+                or h0 == h1
+            ):
+                continue
+            for side, road_x, inner_step, step_dir in (("right_wall", wx + 1, -1, "left"), ("left_wall", wx - 1, 1, "right")):
+                road_cells = [(road_x, y0), (road_x, y0 + 1)]
+                if tuple(road_cells) in seen_road:
+                    continue
+                wall_cells = [(wx, y0), (wx, y0 + 1)]
+                if not all(
+                    rc in seg
+                    and seg[rc].kind == WALKABLE
+                    and not is_door(seg[rc])
+                    and rc not in blocked_targets
+                    for rc in road_cells
+                ):
+                    continue
+                if all(step_dir in seg_moves.get(rc, ()) for rc in road_cells):
+                    continue
+                if side == "right_wall":
+                    wall_match = (
+                        h0[0] == h1[0] and h0[1] == h1[1] == h1[3] and h0[0] != h0[1] and h1[2] != h1[0]
+                    ) or (
+                        h0[0] == h1[0] == h1[2]
+                        and h0[1] == h1[1] == h1[3]
+                        and h0[0] != h0[1]
+                        and h0[2] != h0[0]
+                        and h0[3] != h0[1]
+                    )
+                else:
+                    wall_match = (
+                        h0[1] == h1[1] and h0[0] == h1[0] == h1[2] and h0[0] != h0[1] and h1[3] != h1[1]
+                    ) or (
+                        h0[0] == h1[0] == h1[2]
+                        and h0[1] == h1[1] == h1[3]
+                        and h0[0] != h0[1]
+                        and h0[2] != h0[0]
+                        and h0[3] != h0[1]
+                    )
+                if not wall_match:
+                    continue
+                rc0 = seg[road_cells[0]]
+                rc1 = seg[road_cells[1]]
+                if not (
+                    rc0.hashes
+                    and rc0.hashes == rc1.hashes
+                    and len(rc0.hashes) == 4
+                    and None not in rc0.hashes
+                    and len(set(rc0.hashes)) == 1
+                ):
+                    continue
+                south_road = seg.get((road_x, y0 - 1))
+                north_road = seg.get((road_x, y0 + 2))
+                out0 = seg.get((road_x - inner_step, y0))
+                out1 = seg.get((road_x - inner_step, y0 + 1))
+                if not (
+                    south_road is not None
+                    and south_road.hashes != rc0.hashes
+                    and north_road is not None
+                    and north_road.hashes != rc0.hashes
+                    and out0 is not None
+                    and out0.kind == WALKABLE
+                    and out0.hashes != rc0.hashes
+                    and out1 is not None
+                    and out1.kind == WALKABLE
+                    and out1.hashes != rc0.hashes
                 ):
                     continue
                 seen_road.add(tuple(road_cells))

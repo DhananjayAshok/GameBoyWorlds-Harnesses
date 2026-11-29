@@ -879,18 +879,40 @@ def cell_kinds(
             continue
         cx, cy = cell
         nh = hashes.get((cx, cy + 1), {})
+        nh2 = hashes.get((cx, cy + 2), {})
         sh = hashes.get((cx, cy - 1), {})
+        sh2 = hashes.get((cx, cy - 2), {})
         n_tuple = tuple(nh.get(q) for q in QUARTERS)
+        n2_tuple = tuple(nh2.get(q) for q in QUARTERS)
         s_tuple = tuple(sh.get(q) for q in QUARTERS)
-        if (
+        s2_tuple = tuple(sh2.get(q) for q in QUARTERS)
+        north_multi_obs = (
             len(n_tuple) == 4
             and None not in n_tuple
             and len(set(n_tuple)) > 1
             and "obstacle" in quarter_tags.get((cx, cy + 1), {}).values()
-            and len(s_tuple) == 4
+        ) or (
+            n_tuple == h_tuple
+            and len(n2_tuple) == 4
+            and None not in n2_tuple
+            and len(set(n2_tuple)) > 1
+            and "obstacle" in quarter_tags.get((cx, cy + 2), {}).values()
+        )
+        south_multi_obs = (
+            len(s_tuple) == 4
             and None not in s_tuple
             and len(set(s_tuple)) > 1
             and bool(set(quarter_tags.get((cx, cy - 1), {}).values()) & {"obstacle", "sign", "entrance"})
+        ) or (
+            s_tuple == h_tuple
+            and len(s2_tuple) == 4
+            and None not in s2_tuple
+            and len(set(s2_tuple)) > 1
+            and bool(set(quarter_tags.get((cx, cy - 2), {}).values()) & {"obstacle", "sign", "entrance"})
+        )
+        if (
+            north_multi_obs
+            and south_multi_obs
             and any(
                 len((w_tuple := tuple(hashes.get((cx + dx, cy), {}).get(q) for q in QUARTERS))) == 4
                 and None not in w_tuple
@@ -2483,8 +2505,12 @@ def boundary_exit_direction(
 
     if global_map is not None and getattr(global_map, "current", None) and getattr(global_map, "pos", None) is not None:
         try:
-            si, _ = global_map.resolve(global_map.segment, global_map.pos)
+            si, (px, py) = global_map.resolve(global_map.segment, global_map.pos)
             if getattr(global_map.info(si), "kind", None) == "outdoors":
+                if hasattr(global_map, "side_gatehouse_step_direction"):
+                    side_dir = global_map.side_gatehouse_step_direction((px + cell[0], py + cell[1]), si)
+                    if side_dir in DIRECTIONS:
+                        return side_dir
                 return None
         except Exception:  # noqa: BLE001
             pass

@@ -242,16 +242,16 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
         )
         nearest_dist = targets[0].get("path_steps") if targets[0].get("path_steps") is not None else targets[0].get("steps")
         is_indoor_here = gmap.is_indoor_building_segment(gmap.segment) if hasattr(gmap, "is_indoor_building_segment") else (here.kind == "building")
-        if is_indoor_here and len(visits_here) <= 1 and len(doors_here) <= 1 and edge_here >= 1:
-            if unentered_here == 0 and edge_here <= 10 and untalked_here <= 2:
+        if is_indoor_here and len(visits_here) <= 1 and len(doors_here) <= 2 and edge_here >= 1:
+            if unentered_here <= 1 and edge_here <= 10 and untalked_here <= 2:
                 lines.append(
-                    f"Important: You have just entered this small room/yard at {gmap.pos} "
+                    f"Important: You have just entered this small room/gatehouse at {gmap.pos} "
                     f"({edge_here} reachable unexplored edge square{'s' if edge_here != 1 else ''} remain off screen, nearest at "
                     f"({targets[0]['dx']}, {targets[0]['dy']}), {targets[0]['steps']} steps {targets[0]['sector']}). "
                     f"Task the player with walking into the room to reveal those unexplored edge squares, talking to the currently "
-                    f"visible person(s) as well as any additional person or counter clerk revealed in the upper part of the room, "
-                    f"and then walking back to the exit mat/door to leave the building in the same episode (if a new interior door "
-                    f"or staircase is revealed inside, the player will stop at it automatically)."
+                    f"visible person(s) as well as any additional person or counter clerk in the room, and then exiting through the "
+                    f"unentered outgoing doorway (if a second doorway is present or revealed in the room, such as the opposite exit "
+                    f"of a gatehouse) or walking back to the entrance mat/door to leave the building in the same episode."
                 )
             else:
                 lines.append(
@@ -262,15 +262,15 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                     f"Task the player with walking into the room to reveal the unexplored edges and talking to the untalked-to people or "
                     f"counter clerks inside first — do NOT include walking back to the exit door/mat to leave the building in this episode's Task."
                 )
-        elif is_indoor_here and unentered_here == 0 and len(doors_here) <= 1 and 1 <= edge_here <= 16 and nearest_dist is not None and nearest_dist <= 15:
+        elif is_indoor_here and unentered_here <= 1 and len(doors_here) <= 2 and 1 <= edge_here <= 16 and nearest_dist is not None and nearest_dist <= 15:
             if untalked_here <= 2 and edge_here <= 10:
                 lines.append(
                     f"Important: Only {edge_here} reachable unexplored edge square{'s' if edge_here != 1 else ''} "
                     f"(nearest at ({targets[0]['dx']}, {targets[0]['dy']}), {targets[0]['steps']} steps {targets[0]['sector']}) "
-                    f"and {untalked_here} untalked-to {'person' if untalked_here == 1 else 'people'} remain in this room, "
-                    f"with 0 unentered interior doors or stairs. Task the player with finishing those remaining edge squares, "
-                    f"talking to any remaining untalked-to people/clerk, and then walking to the exit door/mat to leave the room "
-                    f"in the same episode."
+                    f"and {untalked_here} untalked-to {'person' if untalked_here == 1 else 'people'} remain in this room. "
+                    f"Task the player with finishing those remaining edge squares, talking to any remaining untalked-to people/clerk, "
+                    f"and then exiting through the unentered outgoing doorway (if present/revealed) or the exit door/mat to leave the "
+                    f"room in the same episode."
                 )
             else:
                 lines.append(
@@ -296,6 +296,13 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                 f"{untalked_here} untalked-to {'person' if untalked_here == 1 else 'people'} remaining. Task the player "
                 f"with talking to the remaining untalked-to {'person' if untalked_here == 1 else 'people'}/clerk and then "
                 f"walking to the exit mat/door to exit back outside in the same episode."
+            )
+        elif here.kind == "building" and unentered_here == 1 and len(doors_here) == 2 and 1 <= untalked_here <= 2:
+            lines.append(
+                f"Important: All walls of this room/gatehouse are mapped with 1 unentered outgoing doorway and only "
+                f"{untalked_here} untalked-to {'person' if untalked_here == 1 else 'people'} remaining. Task the player "
+                f"with talking to the remaining untalked-to {'person' if untalked_here == 1 else 'people'}/clerk and then "
+                f"exiting through the unentered outgoing doorway in the same episode."
             )
     px, py = gmap.pos
     walked_here = walked_squares(gmap, gmap.segment)
