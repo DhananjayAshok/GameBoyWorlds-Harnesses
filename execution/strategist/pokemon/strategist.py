@@ -482,7 +482,21 @@ def sanitize_stale_notepad_routes(
             m_in = re.match(r"^\s*-\s*Inside\s+area\s+#(\d+)\b", line, re.IGNORECASE)
             if m_in and int(m_in.group(1)) != cur_num:
                 continue
-        if frontiers_here:
+        is_indoor_cur = (
+            gmap.is_indoor_building_segment(cur_seg)
+            if hasattr(gmap, "is_indoor_building_segment")
+            else (gmap.info(cur_seg).kind == "building")
+        )
+        if not is_indoor_cur and re.match(r"^\s*-\s*Town\s+progression\s+portal\s+priority\s*:", line, re.IGNORECASE):
+            continue
+        if (
+            not is_indoor_cur
+            and len(frontiers_here) <= 16
+            and any(d.get("leads_to") is None for d in gmap.reachable_door_list(cur_seg))
+            and re.match(r"^\s*1\.\s+Walk\b.*\bto\s+reveal\s+the\s+(?:last|final)(?:\s+remaining)?\s+unexplored\s+edge", line, re.IGNORECASE)
+        ):
+            continue
+        if is_indoor_cur and frontiers_here:
             if re.search(r"\b0\s+unexplored\s+edges?(?:\s+squares?)?\b", line, re.IGNORECASE):
                 continue
             if re.match(r"^\s*1\.\s+Step\b.*\bexit\s+(?:door|mat)\b", line, re.IGNORECASE):
@@ -2178,13 +2192,73 @@ class PokemonStrategist:
                     f"street-edge squares: {'; '.join(checklist_items)}. Highest priority right now: walk to and enter "
                     f"the {top_t['label']}{top_route}."
                 )
-                if subtree.root.details != new_details:
+                new_desc = subtree.root.description
+                if (
+                    top_t.get("leads_to") is None
+                    and new_desc
+                    and re.search(r"\bExplore\s+the\s+remaining\s+unexplored\s+edge\s+and\s+enter\b", new_desc, re.IGNORECASE)
+                ):
+                    new_desc = re.sub(
+                        r"\bExplore\s+the\s+remaining\s+unexplored\s+edge\s+and\s+enter\b",
+                        "Enter",
+                        new_desc,
+                        flags=re.IGNORECASE,
+                    )
+                if subtree.root.details != new_details or subtree.root.description != new_desc:
                     self.goals.edit(
                         path,
+                        description=new_desc,
                         details=new_details,
                         achievable_without_subgoals=n,
                         episode_number=n,
                     )
+            elif (
+                subtree.root.details
+                and subtree.root.details.startswith("Prioritize checking major progression portals")
+                and gmap.info(cur_seg).kind == "outdoors"
+            ):
+                doors_cur = [
+                    d for d in gmap.reachable_door_list(cur_seg)
+                    if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] != cur_seg
+                ]
+                if len(doors_cur) == 1 and doors_cur[0].get("cells"):
+                    from execution.strategist.pokemon.global_map.routes import _snap, compress_moves, path_in_segment, walked_squares
+                    from execution.strategist.pokemon.global_map.text import project_route_next_leg, sector
+
+                    dc = min(doors_cur[0]["cells"], key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]))
+                    ddx, ddy = dc[0] - cur_pos[0], dc[1] - cur_pos[1]
+                    dsteps = abs(ddx) + abs(ddy)
+                    dsec = sector(ddx, ddy) if dsteps else "here"
+                    walked_c = walked_squares(gmap, cur_seg)
+                    snapped_c = _snap(gmap, cur_seg, dc, walked_c)
+                    found_c = (
+                        path_in_segment(gmap, cur_seg, cur_pos, snapped_c, walked_c, blocked_moves=self._current_segment_blocked_moves())
+                        if snapped_c is not None
+                        else None
+                    )
+                    leg_c = (
+                        project_route_next_leg(gmap, found_c[1], goal_rel=(ddx, ddy))
+                        if (found_c is not None and found_c[1])
+                        else None
+                    )
+                    leg_note = f" [next on-screen leg: {leg_c}]" if leg_c else ""
+                    r_note = (
+                        f" (mapped route, {len(found_c[1])} moves: {compress_moves(found_c[1])}{leg_note})"
+                        if (found_c is not None and found_c[1])
+                        else ""
+                    )
+                    d_name = gmap.area_label(doors_cur[0]["leads_to"])
+                    new_details = (
+                        f"Walk directly to and enter the {d_name} doorway at ({ddx}, {ddy}) ({dsteps} steps {dsec}){r_note} "
+                        f"without detouring to peripheral outdoor unexplored edge squares."
+                    )
+                    if subtree.root.details != new_details:
+                        self.goals.edit(
+                            path,
+                            details=new_details,
+                            achievable_without_subgoals=n,
+                            episode_number=n,
+                        )
             return
 
         if subtree.root.source == "excursion":

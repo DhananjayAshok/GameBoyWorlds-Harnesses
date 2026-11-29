@@ -1253,6 +1253,16 @@ class PokemonPlayThroughSupervisor(Supervisor):
         place = self._current_map_place()
         if gmap is None or place is None:
             return None
+        cur_seg, _ = place
+        is_indoor = (
+            gmap.is_indoor_building_segment(cur_seg)
+            if hasattr(gmap, "is_indoor_building_segment")
+            else (gmap.info(cur_seg).kind == "building")
+        )
+        if not is_indoor:
+            return None
+        if any(d.get("leads_to") is None for d in gmap.reachable_door_list(cur_seg)):
+            return None
         if not re.search(r"\bexplore\b", text or "", re.IGNORECASE):
             return None
         frontier_cells = gmap.frontier()
@@ -2148,14 +2158,40 @@ class PokemonPlayThroughSupervisor(Supervisor):
         combined = f"{self._task or ''} {subgoal or ''}"
         gmap = self._global_map()
         if gmap is not None and re.search(r"\b(?:explore|reveal|sweep|unexplored)\b", combined, re.IGNORECASE):
-            targets, _ = frontier_targets(gmap, local_kinds, blocked_moves=self._current_segment_blocked_moves())
-            if targets:
-                nearest = targets[0]
-                return (
-                    f"exhausting the episode action budget ({self._calls}/{self._max_steps}) does not complete an "
-                    f"exploration/reveal subgoal while reachable unexplored map edges remain "
-                    f"(nearest at ({nearest['dx']}, {nearest['dy']}), {nearest['steps']} steps {nearest['sector']})"
+            place = self._current_map_place()
+            cur_seg = place[0] if place is not None else gmap.segment
+            is_indoor = (
+                gmap.is_indoor_building_segment(cur_seg)
+                if hasattr(gmap, "is_indoor_building_segment")
+                else (gmap.info(cur_seg).kind == "building")
+            )
+            open_ended_outdoor_progressed = False
+            if not is_indoor and place is not None and self._start_place is not None:
+                try:
+                    s_seg, s_pos = gmap.resolve(self._start_place[0], self._start_place[1])
+                    cur_pos = place[1]
+                    net_disp = abs(cur_pos[0] - s_pos[0]) + abs(cur_pos[1] - s_pos[1]) if cur_seg == s_seg else 20
+                except Exception:  # noqa: BLE001
+                    net_disp = 0
+                has_unentered_door = any(d.get("leads_to") is None for d in gmap.reachable_door_list(cur_seg))
+                is_directional_open_task = bool(
+                    re.search(
+                        r"\b(?:continue|continuing|along|ahead|paths?|route|corridor|walkway|battl(?:e|ing)|talking)\b",
+                        self._task or "",
+                        re.IGNORECASE,
+                    )
                 )
+                if (net_disp >= 12 and is_directional_open_task) or has_unentered_door:
+                    open_ended_outdoor_progressed = True
+            if not open_ended_outdoor_progressed:
+                targets, _ = frontier_targets(gmap, local_kinds, blocked_moves=self._current_segment_blocked_moves())
+                if targets:
+                    nearest = targets[0]
+                    return (
+                        f"exhausting the episode action budget ({self._calls}/{self._max_steps}) does not complete an "
+                        f"exploration/reveal subgoal while reachable unexplored map edges remain "
+                        f"(nearest at ({nearest['dx']}, {nearest['dy']}), {nearest['steps']} steps {nearest['sector']})"
+                    )
         if re.search(r"\b(?:catch|catching|capture|capturing)\b", combined, re.IGNORECASE):
             if not re.search(r"\b(?:caught|captured|gotcha)\b", judge_output or "", re.IGNORECASE):
                 return (

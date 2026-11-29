@@ -1090,6 +1090,26 @@ class GlobalMap(StrategistArtifact):
     def info(self, segment: int) -> "SegmentInfo":
         return self.segment_info.setdefault(segment, SegmentInfo())
 
+    def is_indoor_building_segment(self, segment: Optional[int] = None) -> bool:
+        si = self.segment if segment is None else segment
+        si = self.resolve(si, (0, 0))[0]
+        kind = self.info(si).kind
+        if kind == BUILDING:
+            return True
+        if kind in (OUTDOORS, CAVE):
+            return False
+        seg = self.segments[si] if 0 <= si < len(self.segments) else {}
+        if not seg:
+            return False
+        if any(("tall grass" in c.tags or "water" in c.tags) for c in seg.values()):
+            return False
+        black_cells = sum(
+            1
+            for c in seg.values()
+            if c.pixels is not None and int(c.pixels.max()) <= BLACK_LEVEL and int(c.pixels.min()) == int(c.pixels.max())
+        )
+        return black_cells >= 20
+
     def set_name(self, segment: int, name: Optional[str], description: Optional[str], kind: str,
                  episode: int) -> bool:
         info = self.info(segment)
@@ -1815,26 +1835,30 @@ class GlobalMap(StrategistArtifact):
         seg = self.segments[self.segment] if 0 <= self.segment < len(self.segments) else None
         if not seg:
             return self.pos
-        near_here = self._door_at(self.segment, self.pos)
-        if near_here in seg and is_door(seg[near_here]):
-            return near_here
         move_dir = direction if direction in DIRECTIONS else (
             self.fade_direction if self.fade_direction in DIRECTIONS else None
         )
-        if move_dir not in DIRECTIONS:
-            return self.pos
-        dx, dy = DIRECTIONS[move_dir]
-        if reported is not None and reported > 0:
-            candidate = (self.pos[0] + dx * reported, self.pos[1] + dy * reported)
-            door_c = self._door_at(self.segment, candidate)
-            if door_c in seg and is_door(seg[door_c]):
-                return door_c
-        reach = max(int(reported or 0), int(max_steps or 0), MAX_STEP_FILL)
-        for k in range(1, min(reach, MAX_STEP_FILL) + 1):
-            candidate = (self.pos[0] + dx * k, self.pos[1] + dy * k)
-            c = seg.get(candidate)
-            if c is not None and is_door(c):
-                return candidate
+        if move_dir in DIRECTIONS:
+            dx, dy = DIRECTIONS[move_dir]
+            if reported is not None and reported > 0:
+                candidate = (self.pos[0] + dx * reported, self.pos[1] + dy * reported)
+                door_c = self._door_at(self.segment, candidate)
+                if door_c in seg and is_door(seg[door_c]) and max(abs(door_c[0] - candidate[0]), abs(door_c[1] - candidate[1])) <= DOOR_REACH:
+                    return door_c
+            reach = max(int(reported or 0), int(max_steps or 0), MAX_STEP_FILL)
+            for k in range(1, min(reach, MAX_STEP_FILL) + 1):
+                candidate = (self.pos[0] + dx * k, self.pos[1] + dy * k)
+                c = seg.get(candidate)
+                if c is not None and is_door(c):
+                    return candidate
+                for ox, oy in NEIGHBOURS_8:
+                    nb = (candidate[0] + ox, candidate[1] + oy)
+                    nc = seg.get(nb)
+                    if nc is not None and is_door(nc) and (ox * dx + oy * dy) >= 0:
+                        return nb
+        near_here = self._door_at(self.segment, self.pos)
+        if near_here in seg and is_door(seg[near_here]):
+            return near_here
         return self.pos
 
     def _snap_warp_door_endpoint(self, segment: int, pos: Cell) -> Cell:
@@ -4415,6 +4439,31 @@ class GlobalMap(StrategistArtifact):
                 ]
                 if len(same_b) == 1:
                     db = same_b[0]
+            if (
+                labels.get((ra, da)) not in (None, rb)
+                and m in DIRECTIONS
+                and self.is_indoor_building_segment(ra)
+            ):
+                dx_m, dy_m = DIRECTIONS[m]
+                door_cells_a = [g for g, c in seg_a.items() if is_door(c)]
+                comp_da, stack_da = set(), [da]
+                while stack_da:
+                    h = stack_da.pop()
+                    if h in comp_da:
+                        continue
+                    comp_da.add(h)
+                    for ox, oy in NEIGHBOURS_8:
+                        nb = (h[0] + ox, h[1] + oy)
+                        if nb in seg_a and is_door(seg_a[nb]) and nb not in comp_da:
+                            stack_da.append(nb)
+                other_doors_a = [
+                    g for g in door_cells_a
+                    if g not in comp_da
+                    and ((g[0] - da[0]) * dx_m + (g[1] - da[1]) * dy_m) > 0
+                    and labels.get((ra, g)) in (None, rb)
+                ]
+                if other_doors_a:
+                    da = min(other_doors_a, key=lambda g: (abs(g[0] - rpa[0]) + abs(g[1] - rpa[1]), g))
             labels[(ra, da)] = rb
             labels[(rb, db)] = ra
         for i in range(len(self.trail) - 1):
@@ -4925,17 +4974,20 @@ class GlobalMap(StrategistArtifact):
         if root_target == start_seg or not (0 <= root_target < len(self.segments)) or not self.segments[root_target]:
             return {
                 "exhausted": False,
+                "connector": False,
                 "segments": [],
                 "frontiers": 0,
                 "unentered_doors": 0,
                 "untalked_people": 0,
             }
+        indoor_root = self.is_indoor_building_segment(root_target)
         seen = {start_seg, root_target}
         queue = deque([root_target])
         order: List[int] = []
         total_frontiers = 0
         total_unentered = 0
         total_untalked = 0
+        connects_to_other_area = False
         while queue:
             si = queue.popleft()
             order.append(si)
@@ -4948,11 +5000,18 @@ class GlobalMap(StrategistArtifact):
                     total_unentered += 1
                 else:
                     nxt = self.resolve(leads, (0, 0))[0]
-                    if nxt not in seen and 0 <= nxt < len(self.segments) and self.segments[nxt]:
+                    if nxt == start_seg or not (0 <= nxt < len(self.segments)) or not self.segments[nxt]:
+                        continue
+                    if indoor_root and not self.is_indoor_building_segment(nxt):
+                        connects_to_other_area = True
+                        continue
+                    if nxt not in seen:
                         seen.add(nxt)
                         queue.append(nxt)
+        local_complete = total_frontiers == 0 and total_unentered == 0 and total_untalked == 0
         return {
-            "exhausted": total_frontiers == 0 and total_unentered == 0 and total_untalked == 0,
+            "exhausted": local_complete and not connects_to_other_area,
+            "connector": local_complete and connects_to_other_area,
             "segments": order,
             "frontiers": total_frontiers,
             "unentered_doors": total_unentered,

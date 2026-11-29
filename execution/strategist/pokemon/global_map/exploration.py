@@ -64,8 +64,9 @@ def explore_text(
     doors = gmap.reachable_door_list()
     unentered = sum(door["leads_to"] is None for door in doors)
     visits_here = gmap.visits[gmap.segment] if 0 <= gmap.segment < len(gmap.visits) else {}
+    is_indoor_here = gmap.is_indoor_building_segment(gmap.segment) if hasattr(gmap, "is_indoor_building_segment") else (gmap.info(gmap.segment).kind == "building")
     if edge:
-        if unentered == 0 and len(doors) <= 1 and edge <= 16 and len(visits_here) > 1:
+        if is_indoor_here and unentered == 0 and len(doors) <= 1 and edge <= 16 and len(visits_here) > 1:
             lines.append(
                 f"- {here}, where you are: {edge} unexplored edge square{'s' if edge != 1 else ''} "
                 f"(no unentered doors/stairs in this room — finish revealing these remaining {edge} edge "
@@ -240,7 +241,8 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
             else 0
         )
         nearest_dist = targets[0].get("path_steps") if targets[0].get("path_steps") is not None else targets[0].get("steps")
-        if len(visits_here) <= 1 and len(doors_here) <= 1 and edge_here >= 1:
+        is_indoor_here = gmap.is_indoor_building_segment(gmap.segment) if hasattr(gmap, "is_indoor_building_segment") else (here.kind == "building")
+        if is_indoor_here and len(visits_here) <= 1 and len(doors_here) <= 1 and edge_here >= 1:
             if unentered_here == 0 and edge_here <= 10 and untalked_here <= 2:
                 lines.append(
                     f"Important: You have just entered this small room/yard at {gmap.pos} "
@@ -260,7 +262,7 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                     f"Task the player with walking into the room to reveal the unexplored edges and talking to the untalked-to people or "
                     f"counter clerks inside first — do NOT include walking back to the exit door/mat to leave the building in this episode's Task."
                 )
-        elif unentered_here == 0 and len(doors_here) <= 1 and 1 <= edge_here <= 16 and nearest_dist is not None and nearest_dist <= 15:
+        elif is_indoor_here and unentered_here == 0 and len(doors_here) <= 1 and 1 <= edge_here <= 16 and nearest_dist is not None and nearest_dist <= 15:
             if untalked_here <= 2 and edge_here <= 10:
                 lines.append(
                     f"Important: Only {edge_here} reachable unexplored edge square{'s' if edge_here != 1 else ''} "
