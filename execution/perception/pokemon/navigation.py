@@ -1358,6 +1358,32 @@ def is_counter_separator_cell(
     return False
 
 
+def _is_onscreen_npc_head_overhang_floor_cell(
+    cell: Cell,
+    identified: Optional[Dict[Tuple[int, int, str], Any]] = None,
+) -> bool:
+    if identified is None or cell == (0, 1) or cell[1] <= min(Y_RANGE):
+        return False
+    q_tags = {
+        q: getattr(identified.get((cell[0], cell[1], q)), "tag", None)
+        for q in QUARTERS
+        if identified.get((cell[0], cell[1], q)) is not None
+    }
+    if len(q_tags) < 4:
+        return False
+    top_tags = {q_tags["top_left"], q_tags["top_right"]}
+    bot_tags = {q_tags["bottom_left"], q_tags["bottom_right"]}
+    if not (top_tags <= WALKABLE_TAGS) or "npc" not in bot_tags or not (bot_tags <= WALKABLE_TAGS | {"npc"}):
+        return False
+    below = (cell[0], cell[1] - 1)
+    below_top = {
+        getattr(identified.get((below[0], below[1], q)), "tag", None)
+        for q in ("top_left", "top_right")
+        if identified.get((below[0], below[1], q)) is not None
+    }
+    return "npc" in below_top
+
+
 def _is_npc_target_cell(
     target: Cell,
     identified: Optional[Dict[Tuple[int, int, str], Any]] = None,
@@ -1368,6 +1394,8 @@ def _is_npc_target_cell(
         if not label.startswith("sign:"):
             return True
     if identified is not None:
+        if _is_onscreen_npc_head_overhang_floor_cell(target, identified):
+            return False
         for q in QUARTERS:
             tile = identified.get((target[0], target[1], q))
             if tile is not None and getattr(tile, "tag", None) == "npc":
@@ -1489,9 +1517,13 @@ def is_empty_walkable_cell_for_interaction(
     if cell in warp_cells(identified, global_map):
         return False
     if identified is not None:
+        overhang_floor = _is_onscreen_npc_head_overhang_floor_cell(cell, identified)
         for q in QUARTERS:
             tile = identified.get((cell[0], cell[1], q))
-            if tile is not None and getattr(tile, "tag", None) in (
+            tag = getattr(tile, "tag", None) if tile is not None else None
+            if overhang_floor and tag == "npc" and q in ("bottom_left", "bottom_right"):
+                continue
+            if tag in (
                 "npc",
                 "sign",
                 "obstacle",
@@ -1509,23 +1541,36 @@ def find_unique_adjacent_npc_target(
     kinds: Optional[Dict[Cell, str]] = None,
     identified: Optional[Dict[Tuple[int, int, str], Any]] = None,
     people: Optional[Dict[Cell, str]] = None,
+    max_dist: int = 1,
 ) -> Optional[Cell]:
     if identified is None and people is None:
         return None
-    candidates: List[Cell] = []
-    for _, nb in neighbours(cell):
-        if nb == (0, 0):
-            continue
-        if not (
-            in_bounds(nb)
-            or (kinds is not None and bool(approach_cells(kinds, nb, identified=identified, people=people)))
-        ):
-            continue
-        if _is_npc_target_cell(nb, identified, people):
-            if nb not in candidates:
-                candidates.append(nb)
-    if len(candidates) == 1:
-        return candidates[0]
+    for dist in range(1, max(1, max_dist) + 1):
+        candidates: List[Cell] = []
+        if dist == 1:
+            probe_cells = [nb for _, nb in neighbours(cell)]
+        else:
+            probe_cells = [
+                (cell[0] + dx, cell[1] + dy)
+                for dx in range(-dist, dist + 1)
+                for dy in range(-dist, dist + 1)
+                if abs(dx) + abs(dy) == dist
+            ]
+        for nb in probe_cells:
+            if nb == (0, 0):
+                continue
+            if not (
+                in_bounds(nb)
+                or (kinds is not None and bool(approach_cells(kinds, nb, identified=identified, people=people)))
+            ):
+                continue
+            if _is_npc_target_cell(nb, identified, people):
+                if nb not in candidates:
+                    candidates.append(nb)
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            return None
     return None
 
 
@@ -1681,8 +1726,19 @@ def edge_cells(kinds: Dict[Cell, str], direction: str) -> List[Cell]:
         cells = [(min(X_RANGE), y) for y in reversed(Y_RANGE)]
     else:
         cells = [(max(X_RANGE), y) for y in reversed(Y_RANGE)]
-    return [cell for cell in cells
-            if kinds.get(cell) == WALKABLE and shortest_path(kinds, (0, 0), [cell]) is not None]
+    result: List[Cell] = []
+    for cell in cells:
+        if kinds.get(cell) == WALKABLE and shortest_path(kinds, (0, 0), [cell]) is not None:
+            result.append(cell)
+        elif direction == "down" and kinds.get(cell) == LEDGE:
+            approach = (cell[0], cell[1] + 1)
+            if kinds.get(approach) == WALKABLE and shortest_path(kinds, (0, 0), [approach]) is not None:
+                result.append(approach)
+        elif direction == "left" and kinds.get(cell) == LEDGE_LEFT:
+            approach = (cell[0] + 1, cell[1])
+            if kinds.get(approach) == WALKABLE and shortest_path(kinds, (0, 0), [approach]) is not None:
+                result.append(approach)
+    return result
 
 
 def is_on_edge(cell: Cell, direction: str) -> bool:
@@ -1826,10 +1882,15 @@ def parse_edge_direction(text: Optional[str]) -> Optional[str]:
 
 def edge_runs(cells: Iterable[Cell], direction: str) -> List[List[Cell]]:
     axis = 0 if direction in ("up", "down") else 1
-    ordered = sorted(cells, key=lambda c: c[axis])
+    perp_axis = 1 - axis
+    ordered = sorted(cells, key=lambda c: (c[axis], c[perp_axis]))
     runs: List[List[Cell]] = []
     for cell in ordered:
-        if runs and cell[axis] - runs[-1][-1][axis] == 1:
+        if (
+            runs
+            and cell[axis] - runs[-1][-1][axis] == 1
+            and cell[perp_axis] == runs[-1][-1][perp_axis]
+        ):
             runs[-1].append(cell)
         else:
             runs.append([cell])
@@ -2245,18 +2306,23 @@ def run_pocket_bounds(
         if c is not None and _is_door_cell(cur, c):
             half_plane_open = True
             break
-        for _, (nx_d, ny_d) in DIRECTIONS.items():
+        for d_name, (nx_d, ny_d) in DIRECTIONS.items():
             nxt = (cur[0] + nx_d, cur[1] + ny_d)
+            nc = seg.get(nxt)
+            if nc is not None and (
+                (getattr(nc, "kind", None) == LEDGE and d_name == "down")
+                or (getattr(nc, "kind", None) == LEDGE_LEFT and d_name == "left")
+            ):
+                nxt = (nxt[0] + nx_d, nxt[1] + ny_d)
+                nc = seg.get(nxt)
             if in_screen(nxt):
                 if nxt not in seeds:
                     continue
             if not in_half_plane(nxt):
-                nc = seg.get(nxt)
                 if nc is None or getattr(nc, "kind", None) in (WALKABLE, "unknown") or _is_door_cell(nxt, nc):
                     half_plane_open = True
                     break
                 continue
-            nc = seg.get(nxt)
             if nc is None or getattr(nc, "kind", None) == "unknown" or _is_door_cell(nxt, nc):
                 half_plane_open = True
                 break
@@ -2293,11 +2359,17 @@ def run_pocket_bounds(
             if c is not None and _is_door_cell(cur, c):
                 open2 = True
                 break
-            for _, (nx_d, ny_d) in DIRECTIONS.items():
+            for d_name, (nx_d, ny_d) in DIRECTIONS.items():
                 nxt = (cur[0] + nx_d, cur[1] + ny_d)
+                nc = seg.get(nxt)
+                if nc is not None and (
+                    (getattr(nc, "kind", None) == LEDGE and d_name == "down")
+                    or (getattr(nc, "kind", None) == LEDGE_LEFT and d_name == "left")
+                ):
+                    nxt = (nxt[0] + nx_d, nxt[1] + ny_d)
+                    nc = seg.get(nxt)
                 if not in_forward_offset(nxt):
                     continue
-                nc = seg.get(nxt)
                 if nc is None or getattr(nc, "kind", None) == "unknown" or _is_door_cell(nxt, nc):
                     open2 = True
                     break
@@ -2450,7 +2522,11 @@ def filter_open_lane_edge_cells(
         path = shortest_path(kinds, (0, 0), [c], people=people)
         if path is None:
             continue
-        has_jump = any(m == "jump" for _, m, _ in path)
+        has_jump = (
+            any(m == "jump" for _, m, _ in path)
+            or (direction == "down" and kinds.get((c[0], c[1] - 1)) == LEDGE)
+            or (direction == "left" and kinds.get((c[0] - 1, c[1])) == LEDGE_LEFT)
+        )
         has_los = bool(hazard_cells) and any(step_cell in hazard_cells for _, _, step_cell in path)
         inward_los = bool(hazard_cells) and ((c[0] - dx, c[1] - dy) in hazard_cells)
         roofed = is_ledge_roofed_edge_cell(c, direction, kinds)

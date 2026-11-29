@@ -279,6 +279,7 @@ def settle_overworld_free_roam(
     include_top_box: bool = True,
     record_dialogue_settled: bool = False,
     respect_last_settled: bool = False,
+    ignore_localized_motion: bool = False,
     settle_menu_fn=None,
 ) -> Tuple[AgentState, int, bool]:
     """Shared overworld FREE_ROAM cutscene and pre-battle settling state machine."""
@@ -383,12 +384,14 @@ def settle_overworld_free_roam(
         )
         if screen_wide:
             saw_overlay_or_fade = True
+        if ignore_localized_motion and not overlay_or_emote_now and not screen_wide and not saw_emote_or_dialogue and not saw_fade:
+            frame_changing = False
         active_now = frame_changing or overlay_or_emote_now
         if active_now:
             saw_activity = True
             if saw_fade and has_bottom_location_banner(after_frame):
                 post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
-            elif pure_move_settle and not saw_emote_or_dialogue:
+            elif not saw_emote_or_dialogue and not screen_wide:
                 if is_blank_or_fade_frame(after_frame):
                     post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 2))
                 else:
@@ -469,7 +472,12 @@ class InteractionExecutor(PolicyExecutor):
         records.append(wait_record)
         return wait_record.frame_before, wait_record.frame_after
 
-    def _wait_for_interaction(self, records: List[EnvironmentStepRecord], settle_wait: int = INTERACT_SETTLE_WAIT):
+    def _wait_for_interaction(
+        self,
+        records: List[EnvironmentStepRecord],
+        settle_wait: int = INTERACT_SETTLE_WAIT,
+        ignore_localized_motion: bool = False,
+    ):
         state, _, _ = settle_overworld_free_roam(
             env=self._env,
             get_state_fn=self._agent_state,
@@ -482,8 +490,19 @@ class InteractionExecutor(PolicyExecutor):
             post_warp_banner_wait=INTERACT_POST_WARP_BANNER_WAIT,
             stop_on_overlay=True,
             record_dialogue_settled=True,
+            ignore_localized_motion=ignore_localized_motion,
         )
         return state
+
+    def _task_may_trigger_battle(self) -> bool:
+        raw = " ".join(part for part in (self._task, self._subgoal, self._episode_task) if part)
+        return bool(
+            re.search(
+                r"\b(?:battle|challenge|defeat|fight|beat|confront|trainer|leader|gym|rocket|grunt|executive|boss|rival|champion)\b",
+                raw,
+                re.IGNORECASE,
+            )
+        )
 
     def _combined_task_context(self) -> str:
         return " ".join(
@@ -711,7 +730,13 @@ class InteractionExecutor(PolicyExecutor):
     def _settle_after_interaction_dialogue_step(self, records: List[EnvironmentStepRecord]) -> AgentState:
         state = self._agent_state()
         if state == AgentState.FREE_ROAM:
-            self._wait_for_interaction(records, settle_wait=INTERACT_POST_DIALOGUE_SETTLE_WAIT)
+            may_battle = self._task_may_trigger_battle()
+            wait_ticks = INTERACT_POST_DIALOGUE_SETTLE_WAIT if may_battle else INTERACT_SETTLE_WAIT
+            self._wait_for_interaction(
+                records,
+                settle_wait=wait_ticks,
+                ignore_localized_motion=not may_battle,
+            )
             if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
                 self._advance_interaction_overlay(records)
             if self._agent_state() == AgentState.IN_MENU:
@@ -1089,7 +1114,7 @@ class InteractionExecutor(PolicyExecutor):
             target_cell, kinds=kinds, identified=self.identified, people=people, global_map=gmap
         ):
             shifted_npc = find_unique_adjacent_npc_target(
-                target_cell, kinds=kinds, identified=self.identified, people=people
+                target_cell, kinds=kinds, identified=self.identified, people=people, max_dist=2
             )
             if shifted_npc is not None:
                 target_cell = shifted_npc
@@ -1394,7 +1419,16 @@ class InteractionExecutor(PolicyExecutor):
             return self._finish(records)
         state = self._agent_state()
         if state == AgentState.FREE_ROAM:
-            state = self._wait_for_interaction(records)
+            _, live_kinds_after_a, live_people_after_a = self._refresh_live_perception()
+            adj_after_a = DIRECTIONS.get(self._last_interact_direction)
+            adj_empty_after_a = is_empty_walkable_cell_for_interaction(
+                adj_after_a,
+                kinds=live_kinds_after_a,
+                identified=self.identified,
+                people=live_people_after_a,
+                global_map=gmap,
+            )
+            state = self._wait_for_interaction(records, ignore_localized_motion=adj_empty_after_a)
             if self._last_terminated or self._last_truncated:
                 return self._finish(records)
         saw_overlay = any(self._has_interaction_overlay(r.frame_after) for r in records)
@@ -1407,6 +1441,89 @@ class InteractionExecutor(PolicyExecutor):
             state = self._settle_interaction_menu_state(records)
             if self._last_terminated or self._last_truncated:
                 return self._finish(records)
+        if (
+            interact.action_success != 1
+            and state == AgentState.FREE_ROAM
+            and not captured_dialogue_crops(records)
+            and not saw_overlay
+        ):
+            _, retry_kinds, retry_people = self._refresh_live_perception()
+            retry_adj = DIRECTIONS.get(self._last_interact_direction)
+            if retry_adj is not None and is_empty_walkable_cell_for_interaction(
+                retry_adj,
+                kinds=retry_kinds,
+                identified=self.identified,
+                people=retry_people,
+                global_map=gmap,
+            ):
+                shifted_after_miss = find_unique_adjacent_npc_target(
+                    retry_adj,
+                    kinds=retry_kinds,
+                    identified=self.identified,
+                    people=retry_people,
+                    max_dist=2,
+                )
+                if shifted_after_miss is not None:
+                    before_retry = self._current_map_place()
+                    rec_before_retry = len(records)
+                    retry_dir = self._resolve_post_walk_direction(
+                        shifted_after_miss, retry_kinds, retry_people, allowed_facings=allowed_facings
+                    )
+                    if retry_dir is None:
+                        retry_dir = self._align_to_target(
+                            shifted_after_miss,
+                            records,
+                            allowed_facings=allowed_facings,
+                        )
+                        if self._last_terminated or self._last_truncated:
+                            return self._finish(records)
+                        if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
+                            if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
+                                self._advance_interaction_overlay(records)
+                            if self._agent_state() == AgentState.IN_MENU:
+                                self._settle_interaction_menu_state(records)
+                            if self._agent_state() == AgentState.IN_DIALOGUE:
+                                self._clear_interaction_dialogue(records)
+                            return self._finish(records)
+                        if len(records) > rec_before_retry:
+                            shifted_after_miss, retry_dir, _, retry_kinds, retry_people = (
+                                self._update_target_and_realign_after_walk(
+                                    shifted_after_miss,
+                                    retry_dir,
+                                    before_retry,
+                                    records,
+                                    allowed_facings=allowed_facings,
+                                )
+                            )
+                            if self._last_terminated or self._last_truncated:
+                                return self._finish(records)
+                    if retry_dir is not None and self._agent_state() == AgentState.FREE_ROAM:
+                        if getattr(self._env, "facing", None) != retry_dir:
+                            turn2 = self._take_action(MoveStepsAction, direction=retry_dir, steps=1)
+                            records.append(turn2)
+                            if self._last_terminated or self._last_truncated:
+                                return self._finish(records)
+                        if self._agent_state() == AgentState.FREE_ROAM:
+                            self._last_interact_direction = retry_dir
+                            interact = self._take_action(InteractAction)
+                            records.append(interact)
+                            if self._last_terminated or self._last_truncated:
+                                return self._finish(records)
+                            state = self._agent_state()
+                            if state == AgentState.FREE_ROAM:
+                                state = self._wait_for_interaction(records)
+                                if self._last_terminated or self._last_truncated:
+                                    return self._finish(records)
+                        saw_overlay = any(self._has_interaction_overlay(r.frame_after) for r in records)
+                        if state == AgentState.FREE_ROAM and self._has_interaction_overlay():
+                            saw_overlay = True
+                            state = self._advance_interaction_overlay(records)
+                            if self._last_terminated or self._last_truncated:
+                                return self._finish(records)
+                        if state == AgentState.IN_MENU and not (self._last_terminated or self._last_truncated):
+                            state = self._settle_interaction_menu_state(records)
+                            if self._last_terminated or self._last_truncated:
+                                return self._finish(records)
         if (interact.action_success != 1
                 and state == AgentState.FREE_ROAM
                 and not captured_dialogue_crops(records)
@@ -2485,6 +2602,10 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         def _is_ledge_trap_cell(c: Tuple[int, int]) -> bool:
             if is_ledge_roofed_edge_cell(c, direction, self.cell_kinds):
                 return True
+            if (direction == "down" and self.cell_kinds.get((c[0], c[1] - 1)) == LEDGE) or (
+                direction == "left" and self.cell_kinds.get((c[0] - 1, c[1])) == LEDGE_LEFT
+            ):
+                return True
             p = shortest_path(self.cell_kinds, (0, 0), [c], avoid_cells=path_avoid, people=people)
             return bool(p and any(m == "jump" for _, m, _ in p))
 
@@ -2854,7 +2975,21 @@ Location: <(x, y) or Not Found>
                     self.report.notes = f"Walked to {target} at the {direction} edge (further movement {direction} blocked at {target})"
                     return MOVE_OK
                 return self._fail(MOVE_BLOCKED, "move_blocked", f"Blocked at {target} moving {direction}")
-        code = self._step(direction, 1)
+        live_kinds_step, _ = self._live_perception()
+        step_cell_now = DIRECTIONS.get(direction)
+        final_move_kind = (
+            "jump"
+            if (
+                live_kinds_step is not None
+                and step_cell_now is not None
+                and (
+                    (direction == "down" and live_kinds_step.get(step_cell_now) == LEDGE)
+                    or (direction == "left" and live_kinds_step.get(step_cell_now) == LEDGE_LEFT)
+                )
+            )
+            else "walk"
+        )
+        code = self._step(direction, 1, move_kind=final_move_kind)
         if code is not None:
             if code == MOVE_BLOCKED and scrolled_to_edge:
                 state = self._settle_free_roam()

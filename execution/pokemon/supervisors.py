@@ -653,7 +653,40 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 for dx, dy in DIRECTIONS.values()
             )
 
+        start_seg = gmap.resolve(self._start_place[0], self._start_place[1])[0] if self._start_place is not None else None
+        start_pos = gmap.resolve(self._start_place[0], self._start_place[1])[1] if self._start_place is not None else None
+        plan_text_here = " ".join(self.plan) if self.plan else ""
+        raw_context_here = f"{self._task or ''} {self._guidance or ''} {getattr(self, '_active_subgoal', '') or ''} {plan_text_here}"
+        norm_context_here = self._normalize_ascii_text(raw_context_here)
+        mentioned_here = set(parse_all_cells(raw_context_here))
+        stop_words_here = {"area", "the", "and", "overworld", "interior", "floor"}
+
+        def _is_targeted_by_task(g: Tuple[int, int], leads: Optional[int] = None) -> bool:
+            rel_cur = (g[0] - px, g[1] - py)
+            rel_start = (
+                (g[0] - start_pos[0], g[1] - start_pos[1])
+                if (start_seg == cur_seg and start_pos is not None)
+                else None
+            )
+            if rel_cur in mentioned_here or g in mentioned_here or (rel_start is not None and rel_start in mentioned_here):
+                return True
+            if leads is not None:
+                try:
+                    label = self._normalize_ascii_text(gmap.area_label(leads))
+                    primary_label = label.split("(")[0].strip()
+                    primary_words = [
+                        w for w in re.findall(r"[a-z0-9]+", primary_label)
+                        if len(w) >= 3 and w not in stop_words_here
+                    ]
+                    if primary_words and all(w in norm_context_here for w in primary_words):
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+
         def _is_open_door_cell(g: Tuple[int, int], c: Any) -> bool:
+            if _is_targeted_by_task(g, door_leads.get(g)):
+                return True
             if c is None or not is_door(c):
                 return False
             if g not in door_leads:
@@ -701,18 +734,23 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if d_name in cur_blocked_dirs:
                     continue
                 nxt = (cur[0] + nx_d, cur[1] + ny_d)
+                nc = seg.get(nxt)
+                if nc is not None and (
+                    (nc.kind == LEDGE and d_name == "down")
+                    or (nc.kind == LEDGE_LEFT and d_name == "left")
+                ):
+                    nxt = (nxt[0] + nx_d, nxt[1] + ny_d)
+                    nc = seg.get(nxt)
                 if nxt in blocked_targets:
                     continue
                 if in_screen(nxt):
                     if nxt not in seeds:
                         continue
                 if not in_half_plane(nxt):
-                    nc = seg.get(nxt)
                     if nc is None or nc.kind in (WALKABLE, UNKNOWN) or _is_open_door_cell(nxt, nc):
                         half_plane_open = True
                         break
                     continue
-                nc = seg.get(nxt)
                 if nc is None or nc.kind == UNKNOWN or _is_open_door_cell(nxt, nc) or _has_unvisited_offscreen_entity(nxt):
                     half_plane_open = True
                     break
@@ -754,9 +792,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     if d_name in cur_blocked_dirs:
                         continue
                     nxt = (cur[0] + nx_d, cur[1] + ny_d)
+                    nc = seg.get(nxt)
+                    if nc is not None and (
+                        (nc.kind == LEDGE and d_name == "down")
+                        or (nc.kind == LEDGE_LEFT and d_name == "left")
+                    ):
+                        nxt = (nxt[0] + nx_d, nxt[1] + ny_d)
+                        nc = seg.get(nxt)
                     if nxt in blocked_targets or not in_forward_offset(nxt):
                         continue
-                    nc = seg.get(nxt)
                     if nc is None or nc.kind == UNKNOWN or _is_open_door_cell(nxt, nc) or _has_unvisited_offscreen_entity(nxt):
                         open2 = True
                         break
@@ -3887,12 +3931,14 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if door_arg is not None and (not wants_frontier_exploration or door_priority in (0, 1)):
             cand_dir = parse_edge_direction(door_arg)
             if (
-                cand_dir in open_runs_by_dir
+                (cand_dir in open_runs_by_dir or (door_priority in (0, 1) and bool(edge_cells(after_kinds, cand_dir))))
                 and cand_dir != opposite_dir
                 and (not effective_subgoal_dirs or cand_dir in effective_subgoal_dirs or door_priority in (0, 1))
             ):
                 next_dir = cand_dir
                 mapped_next_arg = door_arg
+            elif has_explicit_offscreen_target:
+                return None
 
         if mapped_next_arg is None:
             for t in targets:
