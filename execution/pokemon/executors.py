@@ -973,10 +973,10 @@ class InteractionExecutor(PolicyExecutor):
         gmap = getattr(self._env, "_map", None)
         if tiles is not None and hasattr(tiles, "identify_tiles"):
             if hasattr(tiles, "record_tiles") and getattr(tiles, "vlm_call", None) is not None:
-                ep = getattr(self._env, "_episode", 0)
+                ep = getattr(self._env, "_episode", 0) or getattr(tiles, "_episode", 0)
                 try:
-                    tiles.record_tiles(frame, ep)
-                    if gmap is not None and hasattr(gmap, "refresh"):
+                    added_tiles = tiles.record_tiles(frame, ep)
+                    if added_tiles and gmap is not None and hasattr(gmap, "refresh"):
                         gmap.refresh(tiles._by_hash)
                 except Exception:  # noqa: BLE001
                     pass
@@ -2154,10 +2154,10 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         frame = self._get_state()["core"]["current_frame"]
         gmap = getattr(self._env, "_map", None)
         if hasattr(tiles, "record_tiles") and getattr(tiles, "vlm_call", None) is not None:
-            ep = getattr(self._env, "_episode", 0)
+            ep = getattr(self._env, "_episode", 0) or getattr(tiles, "_episode", 0)
             try:
-                tiles.record_tiles(frame, ep)
-                if gmap is not None and hasattr(gmap, "refresh"):
+                added_tiles = tiles.record_tiles(frame, ep)
+                if added_tiles and gmap is not None and hasattr(gmap, "refresh"):
                     gmap.refresh(tiles._by_hash)
             except Exception:  # noqa: BLE001
                 pass

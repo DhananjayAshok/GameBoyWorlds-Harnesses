@@ -710,6 +710,7 @@ class TileRecognizer(StrategistArtifact):
         self.max_new_tokens = max_new_tokens
         self.tiles: List[Tile] = []
         self._by_hash: Dict[str, Tile] = {}
+        self._episode: int = 0
 
     def _shade_match(self, tile_hash: Optional[str], piece: np.ndarray,
                      min_shades: Optional[int] = None, ordered: bool = True) -> Optional[Tile]:
@@ -940,9 +941,13 @@ class TileRecognizer(StrategistArtifact):
             identified = self.backfill_masked_tiles(identified, frame, global_map)
         return identified
 
-    def record_tiles(self, frame: np.ndarray, episode_number: int) -> None:
+    def record_tiles(self, frame: np.ndarray, episode_number: int) -> int:
+        if episode_number > 0:
+            self._episode = episode_number
+        else:
+            episode_number = getattr(self, "_episode", 0) or 0
         if has_bottom_dialogue_box(frame) or find_modal_preview_boxes(frame):
-            return
+            return 0
         pieces = self._split(frame)
         masked = self.overlay_tile_keys(frame)
         resolved = self._resolve_screen({key: piece for key, piece in pieces.items()
@@ -952,7 +957,7 @@ class TileRecognizer(StrategistArtifact):
             if tile is None:
                 new_groups.setdefault(cell_key(pieces[key]), []).append(key)
         if not new_groups:
-            return
+            return 0
         if self.vlm_call is None:
             log_error(f"Tile recognizer {self.name!r} has {len(new_groups)} new tiles to classify but no vlm_call. "
                       "Call set_vlm_call first.", self.parameters)
@@ -982,6 +987,7 @@ class TileRecognizer(StrategistArtifact):
                  description=parse_description(output))
             for tile_hash, output in zip(hashes, outputs)
         ], episode_number=episode_number)
+        return len(hashes)
 
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)

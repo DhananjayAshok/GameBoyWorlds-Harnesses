@@ -3139,7 +3139,7 @@ class PokemonStrategist:
 
         listeners = [self.npcs.on_env_step] if self.npcs is not None else []
         env = MappingEnvironment(self._env, self.global_map, self.tiles, self._parameters,
-                                 listeners=listeners + [record_so_far])
+                                 listeners=listeners + [record_so_far], episode_number=n)
         step_from = self.global_map.step
         supervisor = PokemonPlayThroughSupervisor(
             task=task, env=env, game=self._game, max_steps=self._supervisor_max_steps,

@@ -252,7 +252,18 @@ class GlobalMap(StrategistArtifact):
     """Segments of global grid, the player's place on them, and the bookkeeping to explain both."""
 
     # Set by MappingEnvironment to the tile recognizer's palette-independent hash; not saved.
-    _TRANSIENT = ("canonical_hash", "_seg_index_cache", "_overlap_cache", "_npcs", "_tile_lookup")
+    _TRANSIENT = (
+        "canonical_hash",
+        "_seg_index_cache",
+        "_overlap_cache",
+        "_npcs",
+        "_tile_lookup",
+        "_norm_tile_tag_cache",
+        "_refresh_seg_sigs",
+        "_refresh_known_hashes",
+        "_refresh_global_sig",
+        "_consolidate_sig",
+    )
     canonical_hash: Optional[Callable[[np.ndarray], Optional[str]]] = None
     _npcs: Optional[Any] = None
     _tile_lookup: Optional[Dict[str, Any]] = None
@@ -4108,25 +4119,97 @@ class GlobalMap(StrategistArtifact):
         return (self.door_conflicts(after, base_moves + [move], self._same_door)
                 > self.door_conflicts(base_warps, base_moves, self._same_door))
 
+    def _normalized_tile_tag(self, tile_hash: Optional[str], tile: Any) -> str:
+        if tile is None:
+            return "unknown"
+        cache = getattr(self, "_norm_tile_tag_cache", None)
+        if cache is None:
+            cache = {}
+            self._norm_tile_tag_cache = cache
+        key = (tile_hash, tile.tag, tile.description)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        norm = normalize_tabletop_tag(tile.tag, tile.description, getattr(tile, "image", None))
+        cache[key] = norm
+        return norm
+
+    def _segment_refresh_sig(self, si: int) -> Tuple[Any, ...]:
+        seg = self.segments[si] if 0 <= si < len(self.segments) else {}
+        if not seg:
+            return (0, 0, 0, 0, 0, 0, None)
+        visits_si = self.visits[si] if si < len(self.visits) else {}
+        blocked_si = self.blocked_cells[si] if si < len(self.blocked_cells) else set()
+        moves_si = self.blocked_moves[si] if si < len(self.blocked_moves) else {}
+        return (
+            len(seg),
+            sum(c.last_seen for c in seg.values()),
+            sum(1 for c in seg.values() if c.kind in (OCCUPIED, UNKNOWN)),
+            len(visits_si),
+            sum(visits_si.values()) if visits_si else 0,
+            len(blocked_si) + len(moves_si),
+            self.info(si).kind,
+        )
+
     def refresh(self, tile_lookup: Dict[str, Any]) -> int:
         self._tile_lookup = tile_lookup
+        while len(self.blocked_cells) < len(self.segments):
+            self.blocked_cells.append(set())
+        while len(self.blocked_moves) < len(self.segments):
+            self.blocked_moves.append({})
+
+        prev_seg_sigs: Optional[Dict[int, Tuple[Any, ...]]] = getattr(self, "_refresh_seg_sigs", None)
+        prev_known_hashes: Optional[set] = getattr(self, "_refresh_known_hashes", None)
+        prev_global_sig = getattr(self, "_refresh_global_sig", None)
+        current_hashes = set(tile_lookup.keys())
+        new_hashes = current_hashes if prev_known_hashes is None else (current_hashes - prev_known_hashes)
+
+        pre_global_sig = (
+            len(self.walk_patterns),
+            len(self.ledge_patterns),
+            len(self.left_ledge_patterns),
+            len(self.warps),
+            len(self.merged_into),
+            len(getattr(self, "defeats", ())),
+        )
+        cur_seg_sigs = {
+            si: self._segment_refresh_sig(si)
+            for si, seg in enumerate(self.segments)
+            if seg
+        }
+        if (
+            prev_seg_sigs is not None
+            and not new_hashes
+            and pre_global_sig == prev_global_sig
+            and cur_seg_sigs == prev_seg_sigs
+        ):
+            return 0
+
         self.prune_transient_segments()
+        pattern_cache: Dict[Tuple[Optional[str], ...], bool] = {}
+
         def _pattern_learnable(pattern: Tuple[Optional[str], ...], cell_pixels: Optional[np.ndarray] = None) -> bool:
             if not pattern or len(pattern) != 4 or None in pattern:
                 return False
+            is_unif_hash = len(set(pattern)) == 1
+            cache_key = pattern if (not is_unif_hash or cell_pixels is None) else None
+            if cache_key is not None and cache_key in pattern_cache:
+                return pattern_cache[cache_key]
             tiles = [tile_lookup.get(h) for h in pattern]
             if not all(t is not None for t in tiles):
+                if cache_key is not None:
+                    pattern_cache[cache_key] = True
                 return True
             raw_qtags = {
-                q: normalize_tabletop_tag(t.tag, t.description, getattr(t, "image", None))
-                for q, t in zip(QUARTERS, tiles)
+                q: self._normalized_tile_tag(h, t)
+                for q, h, t in zip(QUARTERS, pattern, tiles)
             }
             qtags = filter_cell_warp_quarter_tags(raw_qtags)
             qdescs = {q: t.description for q, t in zip(QUARTERS, tiles)}
             qimgs = {q: getattr(t, "image", None) for q, t in zip(QUARTERS, tiles)}
             tag_set = set(qtags.values())
             t_img = cell_pixels if cell_pixels is not None else getattr(tiles[0], "image", None)
-            return self._can_learn_walkable(
+            res = self._can_learn_walkable(
                 tag_set,
                 hashes=pattern,
                 pixels=t_img,
@@ -4134,12 +4217,37 @@ class GlobalMap(StrategistArtifact):
                 quarter_descriptions=qdescs,
                 quarter_images=qimgs,
             )
+            if cache_key is not None:
+                pattern_cache[cache_key] = res
+            return res
 
-        if self.walk_patterns:
+        walk_patterns_before = set(self.walk_patterns)
+        if self.walk_patterns and (prev_seg_sigs is None or new_hashes):
             self.walk_patterns = {
                 pattern for pattern in self.walk_patterns if _pattern_learnable(pattern)
             }
+
+        dirty_segments: set = set()
         for si, seg in enumerate(self.segments):
+            if not seg:
+                continue
+            if (
+                prev_seg_sigs is None
+                or prev_seg_sigs.get(si) != cur_seg_sigs.get(si)
+                or (
+                    new_hashes
+                    and any(
+                        h in new_hashes
+                        for c in seg.values()
+                        for h in (c.hashes or ())
+                        if h is not None
+                    )
+                )
+            ):
+                dirty_segments.add(si)
+
+        for si in sorted(dirty_segments):
+            seg = self.segments[si]
             if not seg or si >= len(self.visits) or not self.visits[si]:
                 continue
             seg_blocked = self.blocked_cells[si] if si < len(self.blocked_cells) else set()
@@ -4153,6 +4261,7 @@ class GlobalMap(StrategistArtifact):
                     and c.hashes
                     and len(c.hashes) == 4
                     and None not in c.hashes
+                    and c.hashes not in self.walk_patterns
                 ):
                     visited_by_pattern[c.hashes].append(c)
             for pat, cells_for_pat in visited_by_pattern.items():
@@ -4166,6 +4275,7 @@ class GlobalMap(StrategistArtifact):
                     or len(c.hashes) != 4
                     or None in c.hashes
                     or len(set(c.hashes)) != 1
+                    or c.hashes in self.walk_patterns
                 ):
                     continue
                 pr = getattr(c, "prior", None)
@@ -4187,16 +4297,24 @@ class GlobalMap(StrategistArtifact):
             for pat, cells_for_pat in recolored_by_pattern.items():
                 if len(cells_for_pat) >= 2 and _pattern_learnable(pat, cells_for_pat[0].pixels):
                     self._learn_walkable(cells_for_pat[0])
-        while len(self.blocked_cells) < len(self.segments):
-            self.blocked_cells.append(set())
-        while len(self.blocked_moves) < len(self.segments):
-            self.blocked_moves.append({})
+
+        changed_walk_patterns = self.walk_patterns ^ walk_patterns_before
+        if changed_walk_patterns or (prev_global_sig is not None and pre_global_sig != prev_global_sig):
+            for si, seg in enumerate(self.segments):
+                if not seg or si in dirty_segments:
+                    continue
+                if not changed_walk_patterns or any(c.hashes in changed_walk_patterns for c in seg.values()):
+                    dirty_segments.add(si)
+
         changed = 0
-        for si, seg in enumerate(self.segments):
+        had_outdoor_dirty = False
+        for si in sorted(dirty_segments):
+            seg = self.segments[si]
             if not seg:
                 continue
             seg_blocked = self.blocked_cells[si]
             if self.info(si).kind == OUTDOORS:
+                had_outdoor_dirty = True
                 for g in list(seg):
                     c = seg[g]
                     if (
@@ -4208,9 +4326,7 @@ class GlobalMap(StrategistArtifact):
                         seg_blocked.discard(g)
                         changed += 1
                 changed += self._heal_drift_swaths(si)
-                changed += self._heal_aliased_merged_doors()
                 changed += self._heal_visited_ground(si)
-                changed += self._heal_aliased_merged_doors()
             quarter_tags: Dict[Cell, Dict[str, str]] = {}
             quarter_descriptions: Dict[Cell, Dict[str, Optional[str]]] = {}
             quarter_images: Dict[Cell, Dict[str, Optional[np.ndarray]]] = {}
@@ -4218,12 +4334,8 @@ class GlobalMap(StrategistArtifact):
                 tiles = [tile_lookup.get(h) for h in c.hashes]
                 if all(t is not None for t in tiles) or ("unknown" in c.tags and any(t is not None for t in tiles)):
                     raw_qtags = {
-                        q: (
-                            normalize_tabletop_tag(t.tag, t.description, getattr(t, "image", None))
-                            if t is not None
-                            else "unknown"
-                        )
-                        for q, t in zip(QUARTERS, tiles)
+                        q: self._normalized_tile_tag(h, t)
+                        for q, h, t in zip(QUARTERS, c.hashes, tiles)
                     }
                     quarter_tags[g] = filter_cell_warp_quarter_tags(raw_qtags)
                     quarter_descriptions[g] = {
@@ -4239,6 +4351,12 @@ class GlobalMap(StrategistArtifact):
             seg_patterned_floor_cells = infer_spatial_patterned_floor_cells(
                 quarter_tags, quarter_descriptions, quarter_images, seg_hashes_by_cell
             )
+            warp_endpoints_in_si = {
+                pt
+                for _, a, pa, b, pb in self.warps
+                for r_seg, pt in (self.resolve(a, pa), self.resolve(b, pb))
+                if r_seg == si
+            }
             for g, c in seg.items():
                 if g not in quarter_tags or (c.kind == OCCUPIED and "player" in c.tags):
                     continue
@@ -4373,24 +4491,53 @@ class GlobalMap(StrategistArtifact):
                 if (
                     is_door(c)
                     and not bool(set(new_tags) & DOOR_TAGS)
-                    and any(
-                        self.resolve(a, pa) == (si, g) or self.resolve(b, pb) == (si, g)
-                        for _, a, pa, b, pb in self.warps
-                    )
+                    and g in warp_endpoints_in_si
                 ):
                     new_kind, new_tags = c.kind, c.tags
                 if (c.kind, c.tags) != (new_kind, new_tags):
                     c.kind, c.tags = new_kind, new_tags
                     changed += 1
             changed += self._heal_visited_ground(si)
-        merged = self.consolidate(judge=None)
-        if merged:
-            changed += len(merged)
-        if self.seen_entrances is not None:
+        if had_outdoor_dirty:
+            changed += self._heal_aliased_merged_doors()
+
+        consolidate_sig = (
+            tuple((si, len(seg)) for si, seg in enumerate(self.segments) if seg and si not in self.merged_into),
+            len(self.warps),
+            len(self.merged_into),
+            len(getattr(self, "defeats", ())),
+        )
+        if getattr(self, "_consolidate_sig", None) != consolidate_sig:
+            merged = self.consolidate(judge=None)
+            if merged:
+                changed += len(merged)
+            self._consolidate_sig = (
+                tuple((si, len(seg)) for si, seg in enumerate(self.segments) if seg and si not in self.merged_into),
+                len(self.warps),
+                len(self.merged_into),
+                len(getattr(self, "defeats", ())),
+            )
+
+        if self.seen_entrances is not None and (prev_seg_sigs is None or dirty_segments or changed):
             valid = {(si, g) for si, seg in enumerate(self.segments)
                      if si not in self.merged_into and self.info(si).kind in (OUTDOORS, None)
                      for g, c in seg.items() if "entrance" in c.tags}
             self.seen_entrances = {key for key in self.seen_entrances if self.resolve(*key) in valid}
+
+        self._refresh_known_hashes = set(tile_lookup.keys())
+        self._refresh_global_sig = (
+            len(self.walk_patterns),
+            len(self.ledge_patterns),
+            len(self.left_ledge_patterns),
+            len(self.warps),
+            len(self.merged_into),
+            len(getattr(self, "defeats", ())),
+        )
+        self._refresh_seg_sigs = {
+            si: self._segment_refresh_sig(si)
+            for si, seg in enumerate(self.segments)
+            if seg
+        }
         return changed
 
     @update

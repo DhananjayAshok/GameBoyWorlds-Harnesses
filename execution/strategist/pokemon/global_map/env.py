@@ -67,10 +67,12 @@ class MappingEnvironment:
     Listeners get a StepEvent after each step the map accepted; one that fails is logged and skipped."""
 
     def __init__(self, env, global_map: GlobalMap, tile_recognizer, parameters: Optional[dict] = None,
-                 listeners: Iterable[Callable[[StepEvent], None]] = ()) -> None:
+                 listeners: Iterable[Callable[[StepEvent], None]] = (),
+                 episode_number: int = 0) -> None:
         self._env = env
         self._map = global_map
         self._tiles = tile_recognizer
+        self._episode = episode_number
         if tile_recognizer is not None and hasattr(tile_recognizer, "canonical_hash"):
             global_map.canonical_hash = tile_recognizer.canonical_hash
         self._parameters = parameters

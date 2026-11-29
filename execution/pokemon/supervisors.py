@@ -218,8 +218,18 @@ class PokemonPlayThroughSupervisor(Supervisor):
         self._defeats_at_start = len(getattr(gmap_init, "defeats", ()) or ())
         self._tile_recognizer = tile_recognizer
         self._episode_number = episode_number
+        if hasattr(self._tile_recognizer, "_episode") and episode_number > 0:
+            self._tile_recognizer._episode = episode_number
+        try:
+            env._episode = episode_number
+        except Exception:  # noqa: BLE001
+            pass
         self._screen_tiles: Optional[str] = None
         self._identified = None
+        self._last_perceived_frame: Optional[np.ndarray] = None
+        self._last_perceived_step: Optional[int] = None
+        self._last_perceived_kinds: Optional[Dict[Tuple[int, int], str]] = None
+        self._last_perceived_people: Optional[Dict[Tuple[int, int], str]] = None
         self._calls = 0
         self._total_calls = 0
         self._max_total_calls = max(self.MAX_TOTAL_EXECUTOR_CALLS, max_steps * 3)
@@ -1028,10 +1038,24 @@ class PokemonPlayThroughSupervisor(Supervisor):
         state = self._effective_state(frame)
         if state != AgentState.FREE_ROAM:
             self._identified = {}
+            self._last_perceived_frame = None
+            self._last_perceived_step = None
+            self._last_perceived_kinds = None
+            self._last_perceived_people = None
             self._screen_tiles = describe_state_screen(state)
             return self._screen_tiles
-        self._tile_recognizer.record_tiles(frame, self._episode_number)
         gmap = self._global_map()
+        cur_step = getattr(gmap, "step", None) if gmap is not None else None
+        if (
+            self._screen_tiles is not None
+            and self._identified
+            and self._last_perceived_frame is not None
+            and cur_step is not None
+            and self._last_perceived_step == cur_step
+            and (frame is self._last_perceived_frame or np.array_equal(frame, self._last_perceived_frame))
+        ):
+            return self._screen_tiles
+        self._tile_recognizer.record_tiles(frame, self._episode_number)
         if gmap is not None:
             gmap.refresh(self._tile_recognizer._by_hash)
         self._identified = self._tile_recognizer.identify_tiles(frame, global_map=gmap)
@@ -1053,6 +1077,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
                               + "\nWalkable cells on each edge of the screen:\n"
                               + self._describe_edges(kinds, identified=self._identified, people=people)
                               + banner_note)
+        self._last_perceived_frame = frame
+        self._last_perceived_step = getattr(gmap, "step", None) if gmap is not None else None
+        self._last_perceived_kinds = kinds
+        self._last_perceived_people = people
         return self._screen_tiles
 
     def _people_now(self) -> Optional[Dict[Tuple[int, int], str]]:
@@ -1770,27 +1798,54 @@ class PokemonPlayThroughSupervisor(Supervisor):
         after_state = self._effective_state(after, raw_state=report.final_state["pokemon_core"]["agent_state"])
         after_kinds = None
         if after_state == AgentState.FREE_ROAM:
-            self._tile_recognizer.record_tiles(after, self._episode_number)
             gmap = self._global_map()
-            if gmap is not None:
-                gmap.refresh(self._tile_recognizer._by_hash)
-            after_identified = self._tile_recognizer.identify_tiles(after, global_map=gmap)
-            self._sync_screen_to_global_map(after, after_identified, gmap)
-            after_people = self._people_now()
-            after_kinds = cell_kinds(after_identified, getattr(self._env, "ledge_patterns", None),
-                                     getattr(self._env, "walk_patterns", None), after_people,
-                                     getattr(self._env, "left_ledge_patterns", None),
-                                     self._local_blocked_cells(), global_map=gmap)
+            cur_step = getattr(gmap, "step", None) if gmap is not None else None
+            if (
+                self._identified
+                and self._last_perceived_frame is not None
+                and self._last_perceived_kinds is not None
+                and cur_step is not None
+                and self._last_perceived_step == cur_step
+                and (after is self._last_perceived_frame or np.array_equal(after, self._last_perceived_frame))
+            ):
+                after_identified = self._identified
+                after_people = self._last_perceived_people
+                after_kinds = self._last_perceived_kinds
+            else:
+                self._tile_recognizer.record_tiles(after, self._episode_number)
+                if gmap is not None:
+                    gmap.refresh(self._tile_recognizer._by_hash)
+                after_identified = self._tile_recognizer.identify_tiles(after, global_map=gmap)
+                self._sync_screen_to_global_map(after, after_identified, gmap)
+                after_people = self._people_now()
+                after_kinds = cell_kinds(after_identified, getattr(self._env, "ledge_patterns", None),
+                                         getattr(self._env, "walk_patterns", None), after_people,
+                                         getattr(self._env, "left_ledge_patterns", None),
+                                         self._local_blocked_cells(), global_map=gmap)
+            after_banner_stop_note = (
+                "\nNote: The thin 2-tile-tall bordered box at the bottom of the screen is a non-blocking area/location "
+                "name popup banner (NOT a dialogue box). The player is already in free roam and can walk normally right "
+                "now (the banner disappears automatically as you walk)—do NOT plan a dialogue-clearing subgoal or call "
+                "Dialogue() or Free() to dismiss it; proceed directly with MoveTo, MoveOff, or Interact."
+                if has_bottom_location_banner(after) and not has_bottom_dialogue_box(after)
+                else ""
+            )
             after_banner_note = (
                 "\nNote: The thin 2-tile-tall bordered box at the bottom of the screen is a non-blocking area/location "
                 "name popup banner (NOT a dialogue box); the player is in free roam."
                 if has_bottom_location_banner(after) and not has_bottom_dialogue_box(after)
                 else ""
             )
-            after_tiles = (verbalize_tiles(after_identified, after_people, after_kinds)
-                           + "\nWalkable cells on each edge of the screen:\n"
-                           + self._describe_edges(after_kinds, identified=after_identified, people=after_people)
-                           + after_banner_note)
+            base_after_tiles = (verbalize_tiles(after_identified, after_people, after_kinds)
+                                + "\nWalkable cells on each edge of the screen:\n"
+                                + self._describe_edges(after_kinds, identified=after_identified, people=after_people))
+            self._identified = after_identified
+            self._screen_tiles = base_after_tiles + after_banner_stop_note
+            self._last_perceived_frame = after
+            self._last_perceived_step = getattr(gmap, "step", None) if gmap is not None else None
+            self._last_perceived_kinds = after_kinds
+            self._last_perceived_people = after_people
+            after_tiles = base_after_tiles + after_banner_note
             if move_tag:
                 after_tiles += f"\n{move_tag}"
             after_block = PLAYTHROUGH_AFTER_BLOCK.replace("[AFTER_TILES]", after_tiles)
@@ -3528,21 +3583,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
         after_frame = self._current_frame()
         if self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
             return None
-        self._tile_recognizer.record_tiles(after_frame, self._episode_number)
-        gmap.refresh(self._tile_recognizer._by_hash)
-        after_identified = self._tile_recognizer.identify_tiles(after_frame, global_map=gmap)
-        self._sync_screen_to_global_map(after_frame, after_identified, gmap)
-        self._identified = after_identified
-        after_people = self._people_now()
-        after_kinds = cell_kinds(
-            after_identified,
-            getattr(self._env, "ledge_patterns", None),
-            getattr(self._env, "walk_patterns", None),
-            after_people,
-            getattr(self._env, "left_ledge_patterns", None),
-            self._local_blocked_cells(),
-            global_map=gmap,
-        )
+        self._perceive(after_frame)
+        after_identified = self._identified
+        after_people = self._last_perceived_people
+        after_kinds = self._last_perceived_kinds
         movement_window_text, movement_window_end = self._movement_subgoal_window(subgoal, subgoal_index)
         combined_goal_text = f"{self._task or ''} {movement_window_text or ''}"
         wants_item_pickup = bool(
