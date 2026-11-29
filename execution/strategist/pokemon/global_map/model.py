@@ -4714,6 +4714,9 @@ class GlobalMap(StrategistArtifact):
             len(self.merged_into),
             len(getattr(self, "defeats", ())),
         )
+        if changed:
+            self.mark_explored(0)
+
         self._refresh_seg_sigs = {
             si: self._segment_refresh_sig(si)
             for si, seg in enumerate(self.segments)

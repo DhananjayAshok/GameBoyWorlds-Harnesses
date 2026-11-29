@@ -185,6 +185,65 @@ def is_fruit_tree_quarter(image: Optional[np.ndarray]) -> bool:
     return fruit_tree_quarter_role(image) is not None
 
 
+WALL_BREACH_TOP_LEFT_SIGNATURE: Tuple[Tuple[int, ...], ...] = (
+    (2, 2, 0, 2, 2, 2, 2, 2),
+    (1, 1, 1, 0, 1, 1, 1, 1),
+    (1, 1, 1, 1, 0, 0, 0, 0),
+    (1, 1, 1, 0, 0, 3, 3, 3),
+    (2, 2, 0, 3, 3, 3, 3, 3),
+    (1, 1, 0, 3, 3, 3, 3, 3),
+    (1, 0, 3, 3, 3, 3, 3, 3),
+    (1, 0, 3, 3, 3, 3, 3, 3),
+)
+WALL_BREACH_TOP_RIGHT_SIGNATURE: Tuple[Tuple[int, ...], ...] = (
+    (2, 0, 2, 2, 2, 2, 2, 2),
+    (1, 0, 1, 1, 1, 1, 1, 1),
+    (0, 0, 0, 0, 1, 1, 1, 1),
+    (3, 3, 3, 0, 0, 1, 1, 1),
+    (3, 3, 3, 3, 3, 0, 2, 2),
+    (3, 3, 3, 3, 3, 0, 1, 1),
+    (3, 3, 3, 3, 3, 3, 0, 1),
+    (3, 3, 3, 3, 3, 3, 0, 0),
+)
+WALL_BREACH_BOTTOM_LEFT_TOP4_SIGNATURE: Tuple[Tuple[int, ...], ...] = (
+    (2, 0, 3, 3, 3, 3, 3, 3),
+    (1, 0, 2, 2, 2, 2, 2, 2),
+    (1, 0, 0, 2, 2, 2, 2, 2),
+    (1, 0, 0, 0, 0, 0, 0, 0),
+)
+WALL_BREACH_BOTTOM_RIGHT_TOP4_SIGNATURE: Tuple[Tuple[int, ...], ...] = (
+    (3, 3, 3, 3, 3, 3, 0, 2),
+    (2, 2, 2, 2, 2, 2, 0, 1),
+    (2, 2, 2, 2, 2, 0, 0, 1),
+    (0, 0, 0, 0, 0, 0, 0, 1),
+)
+
+
+def wall_breach_quarter_role(image: Optional[np.ndarray]) -> Optional[str]:
+    if image is None or image.size == 0:
+        return None
+    arr = np.squeeze(np.asarray(image))
+    if arr.shape != (8, 8):
+        return None
+    vals, inv = np.unique(arr, return_inverse=True)
+    if len(vals) != 4:
+        return None
+    sig = tuple(tuple(int(v) for v in row) for row in inv.reshape(8, 8))
+    if sig == WALL_BREACH_TOP_LEFT_SIGNATURE:
+        return "top_left"
+    if sig == WALL_BREACH_TOP_RIGHT_SIGNATURE:
+        return "top_right"
+    if sig[:4] == WALL_BREACH_BOTTOM_LEFT_TOP4_SIGNATURE:
+        return "bottom_left"
+    if sig[:4] == WALL_BREACH_BOTTOM_RIGHT_TOP4_SIGNATURE:
+        return "bottom_right"
+    return None
+
+
+def is_wall_breach_quarter(image: Optional[np.ndarray]) -> bool:
+    return wall_breach_quarter_role(image) is not None
+
+
 def is_solid_shade_piece(image: Optional[np.ndarray]) -> bool:
     return image is not None and image.size > 0 and int(image.min()) == int(image.max())
 
@@ -344,6 +403,8 @@ def is_plain_tabletop_quarter(
 def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional[np.ndarray] = None) -> str:
     if tag in WARP_QUARTER_TAGS and is_solid_shade_piece(image):
         return "ground"
+    if is_wall_breach_quarter(image):
+        return "entrance"
     if is_fruit_tree_quarter(image):
         return "obstacle"
     if is_indoor_floor_ladder_quarter(tag, description, image):
@@ -999,7 +1060,9 @@ class TileRecognizer(StrategistArtifact):
         for tile in getattr(self, "tiles", ()):
             img = getattr(tile, "image", None)
             new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
-            if is_fruit_tree_quarter(img):
+            if is_wall_breach_quarter(img):
+                tile.description = "hole in the wall"
+            elif is_fruit_tree_quarter(img):
                 tile.description = "fruit-bearing tree"
             elif tile.tag == "sign" and new_tag == "staircase":
                 tile.description = "indoor floor ladder"
@@ -1015,7 +1078,9 @@ class TileRecognizer(StrategistArtifact):
         for tile in tiles:
             img = getattr(tile, "image", None)
             new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
-            if is_fruit_tree_quarter(img):
+            if is_wall_breach_quarter(img):
+                tile.description = "hole in the wall"
+            elif is_fruit_tree_quarter(img):
                 tile.description = "fruit-bearing tree"
             elif tile.tag == "sign" and new_tag == "staircase":
                 tile.description = "indoor floor ladder"

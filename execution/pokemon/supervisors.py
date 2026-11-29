@@ -986,7 +986,14 @@ class PokemonPlayThroughSupervisor(Supervisor):
         b_seg, b_pos = gmap.resolve(before_place[0], before_place[1])
         a_seg, a_pos = gmap.resolve(after_place[0], after_place[1])
         if b_seg != a_seg:
-            return f"[Area coordinate: {b_pos} -> {a_pos} (entered new area)]"
+            from_pos = b_pos
+            if gmap.warps:
+                _, wa, wpa, wb, wpb = gmap.warps[-1]
+                ra, rpa = gmap.resolve(wa, wpa)
+                rb, _ = gmap.resolve(wb, wpb)
+                if ra == b_seg and rb == a_seg:
+                    from_pos = rpa
+            return f"[Area coordinate: {from_pos} -> {a_pos} (entered new area)]"
         if b_pos == a_pos and not is_move_action:
             return ""
         dx, dy = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
@@ -1148,6 +1155,25 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if gmap.frontier(cur_seg):
             return False
         seg = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else {}
+        walk_cells = [g for g, mc in seg.items() if mc.kind == WALKABLE]
+        if walk_cells:
+            w_xmin = min(g[0] for g in walk_cells)
+            w_xmax = max(g[0] for g in walk_cells)
+            w_ymin = min(g[1] for g in walk_cells)
+            w_ymax = max(g[1] for g in walk_cells)
+            sub_lower = subgoal.lower()
+            if re.search(r"\b(?:north(?:ern|east|west)?|up(?:per)?|top|back)\b", sub_lower):
+                if not any(w_xmin <= gx <= w_xmax and gy > w_ymax and mc.kind != WALKABLE for (gx, gy), mc in seg.items()):
+                    return False
+            if re.search(r"\b(?:south(?:ern|east|west)?|down|bottom)\b", sub_lower):
+                if not any(w_xmin <= gx <= w_xmax and gy < w_ymin and mc.kind != WALKABLE for (gx, gy), mc in seg.items()):
+                    return False
+            if re.search(r"\b(?:west(?:ern)?|left)\b", sub_lower):
+                if not any(w_ymin <= gy <= w_ymax and gx < w_xmin and mc.kind != WALKABLE for (gx, gy), mc in seg.items()):
+                    return False
+            if re.search(r"\b(?:east(?:ern)?|right)\b", sub_lower):
+                if not any(w_ymin <= gy <= w_ymax and gx > w_xmax and mc.kind != WALKABLE for (gx, gy), mc in seg.items()):
+                    return False
         s_pos = (0, 0)
         if self._start_place is not None:
             s_seg, sp = gmap.resolve(self._start_place[0], self._start_place[1])

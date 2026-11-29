@@ -286,6 +286,49 @@ def rewrite_healed_shifts_in_text(
     return out
 
 
+def sanitize_unentered_indoor_door_coords_in_text(
+    text: str,
+    gmap: GlobalMap,
+) -> str:
+    if not text or not gmap.current:
+        return text
+    from execution.strategist.pokemon.global_map.model import is_door
+
+    cur_seg, _ = gmap.resolve(gmap.segment, gmap.pos)
+    if not gmap.is_indoor_building_segment(cur_seg):
+        return text
+    seg = gmap.segments[cur_seg]
+    unent = [d for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None and d.get("cells")]
+    if len(unent) != 1:
+        return text
+    door_cell = unent[0]["cells"][0]
+    door_str = f"({door_cell[0]}, {door_cell[1]})"
+    door_cells_all = {c for d in gmap.reachable_door_list(cur_seg) for c in d.get("cells", ())}
+
+    pat = re.compile(
+        r"(\b(?:hole|breach|opening|door(?:way)?|exit)\b[^\n.;]{0,50}?\b(?:at\s+)?(?:interior\s+|area\s+)?(?:coordinate\s+)?)(\((-?\d+),\s*(-?\d+)\))",
+        re.IGNORECASE,
+    )
+    def _repl(m: re.Match) -> str:
+        prefix, _full_c, xs, ys = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        c = (xs, ys)
+        if c == door_cell or c in door_cells_all:
+            return m.group(0)
+        mc = seg.get(c)
+        if mc is not None and not is_door(mc) and abs(c[0] - door_cell[0]) + abs(c[1] - door_cell[1]) <= 4:
+            return f"{prefix}{door_str}"
+        return m.group(0)
+
+    out = pat.sub(_repl, text)
+    out = re.sub(
+        r"annotated on map as dead-end branch,\s*fully explored\s*[—-]\s*0 unexplored edges,\s*0 unentered doors",
+        f"1 unentered door at interior coordinate {door_str}",
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
 def sanitize_stale_notepad_routes(
     text: str,
     gmap: GlobalMap,
@@ -293,6 +336,7 @@ def sanitize_stale_notepad_routes(
 ) -> str:
     if not text or not gmap.current:
         return text
+    text = sanitize_unentered_indoor_door_coords_in_text(text, gmap)
     from execution.strategist.pokemon.global_map.model import BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT
     from execution.strategist.pokemon.global_map.routes import blocked_target_cells, compress_moves, path_in_segment
 
@@ -1198,6 +1242,18 @@ class PokemonStrategist:
                 )
                 if sanitized != self.notepad.text:
                     self.notepad.update(sanitized, episode_number=self.start_episode)
+            for _k_path, k_node in tree_entries(self.knowledge):
+                if k_node.description:
+                    k_clean = sanitize_unentered_indoor_door_coords_in_text(k_node.description, self.global_map)
+                    if k_clean != k_node.description:
+                        k_node.description = k_clean
+            g_front = self.goals.frontier()
+            if g_front is not None and g_front.root.details:
+                g_clean = sanitize_unentered_indoor_door_coords_in_text(g_front.root.details, self.global_map)
+                if g_clean != g_front.root.details:
+                    g_path = self.goals.path_to(g_front)
+                    if g_path is not None:
+                        self.goals.edit(g_path, details=g_clean, episode_number=self.start_episode)
         if false_loss_episodes:
             if (self.start_episode - 1) in false_loss_episodes and self.notepad.text.strip():
                 cleaned_notes = sanitize_false_loss_notepad(self.notepad.text)
@@ -1351,6 +1407,8 @@ class PokemonStrategist:
             desc = (node.description or "").strip()
             if not desc or (len(path) == 2 and desc in DEFAULT_CATEGORY_DESCRIPTIONS):
                 continue
+            if self.global_map.current:
+                desc = sanitize_unentered_indoor_door_coords_in_text(desc, self.global_map)
             top = path[1]
             include = False
             if top in ("Active Story", "NPCs", "Game Lore"):
@@ -2738,10 +2796,13 @@ class PokemonStrategist:
                     + (f" (next priorities: {other_str})." if other_str else ".")
                 )
                 notepad_text = f"{notepad_text}\n{p_note}".strip() if notepad_text else p_note
+        goal_text = frontier_text(self.goals)
+        if self.global_map.current:
+            goal_text = sanitize_unentered_indoor_door_coords_in_text(goal_text, self.global_map)
         return (prompt.replace("[GAME]", self._game)
                 .replace("[RECENT_BLOCK]", self._recent_block())
                 .replace("[MAX_STEPS]", str(self._supervisor_max_steps))
-                .replace("[GOAL]", frontier_text(self.goals))
+                .replace("[GOAL]", goal_text)
                 .replace("[CURRENT]", self._current_place())
                 .replace("[PARTY_BLOCK]", self._party_status_block())
                 .replace("[NOTEPAD]", notepad_text or "(empty)")

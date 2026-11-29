@@ -17,7 +17,7 @@ Classify what is in the outlined cell into exactly one of these categories:
 - Ground Decoration: walkable ground with small decorations on it, such as flowers or little tufts that look like tiny Digletts
 - Ledge: a raised one-way ridge or slope along the ground that the player can hop across in one direction (such as a horizontal south-facing ledge in the bottom half of a cell or a vertical one-way ledge along the side of a cell; do not confuse with flat horizontal-bar step gaps interrupting a ledge row, which are Ground)
 - Obstacle: a solid boundary or obstacle that blocks movement from all sides and cannot be interacted with (trees, bushes, rocks, walls, fences, bollards, buildings, or a plain empty table or counter with nothing on it; never classify flat repeating ground, lawn, or indoor woven/tatami mat floor textures and their border lines as a hedge, brick wall, or obstacle, and classify one-way jumpable ground ridges as Ledge rather than a rocky cliff wall or rocky fence)
-- Entrance: a door or entrance the player can walk into to enter or leave a building, cave or another area, including doorways, cave mouths, gates between routes, and the exit mats on the floor at the edge of a room
+- Entrance: a door or entrance the player can walk into to enter or leave a building, cave or another area, including doorways, arched holes or breaches in an interior wall, cave mouths, gates between routes, and the exit mats on the floor at the edge of a room
 - Water
 - Tall Grass: tall grass where wild Pokemon can appear
 - Interactable Object: an object the player can interact with (machines, computers, bookshelves, or an object such as a Poke Ball, book, or item resting on a table, desk, or counter)
