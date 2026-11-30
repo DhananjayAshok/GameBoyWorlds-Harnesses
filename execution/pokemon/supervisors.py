@@ -3656,13 +3656,47 @@ class PokemonPlayThroughSupervisor(Supervisor):
             d for d in gmap.reachable_door_list(cur_seg)
             if d.get("leads_to") is None and d.get("cells")
         ]
-        if not unentered_doors:
-            return None
-        door_cell = unentered_doors[0]["cells"][0]
-        return (
-            f"An unentered interior doorway/staircase is present in this room at area coordinate {door_cell}; "
-            f"stopping before exiting through the entrance mat so the unentered doorway/staircase can be explored next."
+        if unentered_doors:
+            door_cell = unentered_doors[0]["cells"][0]
+            return (
+                f"An unentered interior doorway/staircase is present in this room at area coordinate {door_cell}; "
+                f"stopping before exiting through the entrance mat so the unentered doorway/staircase can be explored next."
+            )
+        is_conditional_single_room_exit = bool(
+            re.search(
+                r"\b(?:if\s+(?:it\s+is|the\s+building\s+is|there\s+are\s+no)|single[-\s]+room\s+house)\b",
+                f"{subgoal} {self._task or ''}",
+                re.IGNORECASE,
+            )
         )
+        if not is_conditional_single_room_exit:
+            return None
+        frontiers = gmap.frontier(cur_seg)
+        untalked_n = (
+            gmap._unexplored_indoor_people_count(cur_seg)
+            if hasattr(gmap, "_unexplored_indoor_people_count")
+            else 0
+        )
+        seg_cells = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else {}
+        walk_cells = [
+            g for g, mc in seg_cells.items()
+            if mc.kind == WALKABLE
+            and not (
+                mc.pixels is not None
+                and int(mc.pixels.max()) <= 60
+                and int(mc.pixels.min()) == int(mc.pixels.max())
+            )
+        ]
+        w_width = (max(g[0] for g in walk_cells) - min(g[0] for g in walk_cells) + 1) if walk_cells else 0
+        w_height = (max(g[1] for g in walk_cells) - min(g[1] for g in walk_cells) + 1) if walk_cells else 0
+        is_larger_multi_npc_room = (w_width > 10 or w_height > 8 or len(frontiers) > 10 or untalked_n >= 2)
+        if is_larger_multi_npc_room and (frontiers or untalked_n > 0):
+            return (
+                f"This building is a larger multi-NPC interior ({len(frontiers)} unexplored edge square(s) and "
+                f"{untalked_n} untalked-to person/people remaining inside) rather than a simple single-room house; "
+                f"stopping before exiting through the entrance mat so the rest of the room and its occupants can be explored next."
+            )
+        return None
 
     def _maybe_insert_untalked_room_npc_before_exit(self, subgoal_index: int) -> bool:
         if (

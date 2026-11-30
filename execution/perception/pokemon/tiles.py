@@ -401,6 +401,8 @@ def is_plain_tabletop_quarter(
 
 
 def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional[np.ndarray] = None) -> str:
+    if is_solid_shade_piece(image) and int(image.max()) <= 60:
+        return "obstacle"
     if tag in WARP_QUARTER_TAGS and is_solid_shade_piece(image):
         return "ground"
     if is_wall_breach_quarter(image):
@@ -1060,7 +1062,9 @@ class TileRecognizer(StrategistArtifact):
         for tile in getattr(self, "tiles", ()):
             img = getattr(tile, "image", None)
             new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
-            if is_wall_breach_quarter(img):
+            if is_solid_shade_piece(img) and int(img.max()) <= 60:
+                tile.description = "black void outside the room"
+            elif is_wall_breach_quarter(img):
                 tile.description = "hole in the wall"
             elif is_fruit_tree_quarter(img):
                 tile.description = "fruit-bearing tree"
@@ -1078,7 +1082,9 @@ class TileRecognizer(StrategistArtifact):
         for tile in tiles:
             img = getattr(tile, "image", None)
             new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
-            if is_wall_breach_quarter(img):
+            if is_solid_shade_piece(img) and int(img.max()) <= 60:
+                tile.description = "black void outside the room"
+            elif is_wall_breach_quarter(img):
                 tile.description = "hole in the wall"
             elif is_fruit_tree_quarter(img):
                 tile.description = "fruit-bearing tree"

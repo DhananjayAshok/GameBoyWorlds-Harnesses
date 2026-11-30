@@ -615,9 +615,9 @@ def sanitize_stale_notepad_routes(
         ):
             continue
         if is_indoor_cur and frontiers_here:
-            if re.search(r"\b0\s+unexplored\s+edges?(?:\s+squares?)?\b", line, re.IGNORECASE):
+            if re.search(r"(?<!\w)`?0`?\s+unexplored\s+edges?(?:\s+squares?)?\b", line, re.IGNORECASE):
                 continue
-            if re.match(r"^\s*1\.\s+Step\b.*\bexit\s+(?:door|mat)\b", line, re.IGNORECASE):
+            if re.match(r"^\s*1\.\s+(?:Step|From\b.*\bwalk|Walk)\b.*\bexit\s+(?:door|mat)\b", line, re.IGNORECASE):
                 continue
         elif is_indoor_cur and not frontiers_here:
             if re.search(r"\bRemaining\s+unexplored\s+edge\s+squares\s+in\s+this\s+indoor\s+room\b", line, re.IGNORECASE):
@@ -1246,7 +1246,7 @@ class PokemonStrategist:
                     segment=self.global_map.segment,
                     end_pos=self.global_map.pos,
                 )
-                self.global_map.refresh(self.tiles._by_hash)
+            self.global_map.refresh(self.tiles._by_hash)
             if self.notepad.text.strip():
                 sanitized = sanitize_stale_notepad_routes(
                     self.notepad.text,

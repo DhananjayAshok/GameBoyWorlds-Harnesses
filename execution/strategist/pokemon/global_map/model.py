@@ -5527,17 +5527,35 @@ class GlobalMap(StrategistArtifact):
         npcs = getattr(self, "_npcs", None)
         if npcs is None or not hasattr(npcs, "map_people"):
             return 0
-        if self.info(segment).kind in (OUTDOORS, CAVE):
+        info = self.info(segment)
+        if info.kind in (OUTDOORS, CAVE):
             return 0
         try:
             marks = list(npcs.map_people(self, segment))
         except Exception:  # noqa: BLE001
-            return 0
-        if not marks:
+            marks = []
+        unconf_n = 0
+        if hasattr(npcs, "unconfirmed"):
+            try:
+                unconf_n = len(list(npcs.unconfirmed(self, segment)))
+            except Exception:  # noqa: BLE001
+                unconf_n = 0
+        if not marks and unconf_n == 0:
             return 0
         talked_n = sum(1 for m in marks if getattr(m, "talked", "no") != "no")
-        untalked_n = sum(1 for m in marks if getattr(m, "talked", "no") == "no")
-        return untalked_n if talked_n == 0 else 0
+        untalked_n = sum(1 for m in marks if getattr(m, "talked", "no") == "no") + unconf_n
+        cue = (self.parent_entrance_cue(segment) or "").lower()
+        name_text = (info.name or "").lower()
+        is_pokecenter = (
+            "pokémon center" in name_text
+            or "pokemon center" in name_text
+            or "pokecenter" in name_text
+            or "pokémon center" in cue
+            or "pokemon center" in cue
+        )
+        if is_pokecenter and talked_n > 0:
+            return 0
+        return untalked_n
 
     def branch_exploration(self, from_segment: int, target_segment: int) -> Dict[str, Any]:
         from collections import deque
@@ -5616,13 +5634,16 @@ class GlobalMap(StrategistArtifact):
         has_void = bool(void_cells)
         has_north_void = has_south_void = has_west_void = has_east_void = False
         v_xspan = v_yspan = 0
+        w_width = w_height = 0
         if has_void:
-            walk_cells = [g for g, mc in seg.items() if mc.kind == WALKABLE]
+            walk_cells = [g for g, mc in seg.items() if mc.kind == WALKABLE and g not in void_cells]
             if walk_cells:
                 w_xmin = min(g[0] for g in walk_cells)
                 w_xmax = max(g[0] for g in walk_cells)
                 w_ymin = min(g[1] for g in walk_cells)
                 w_ymax = max(g[1] for g in walk_cells)
+                w_width = w_xmax - w_xmin + 1
+                w_height = w_ymax - w_ymin + 1
                 has_north_void = any(w_xmin <= vx <= w_xmax and vy > w_ymax for vx, vy in void_cells)
                 has_south_void = any(w_xmin <= vx <= w_xmax and vy < w_ymin for vx, vy in void_cells)
                 has_west_void = any(w_ymin <= vy <= w_ymax and vx < w_xmin for vx, vy in void_cells)
@@ -5633,8 +5654,8 @@ class GlobalMap(StrategistArtifact):
                     c_bl = seg.get((w_xmin, w_ymin))
                     c_br = seg.get((w_xmax, w_ymin))
                     if (
-                        6 <= (w_xmax - w_xmin + 1) <= 10
-                        and 5 <= (w_ymax - w_ymin + 1) <= 8
+                        6 <= w_width <= 10
+                        and 5 <= w_height <= 8
                         and c_tl is not None and c_tl.kind == BLOCKED
                         and c_tr is not None and c_tr.kind == BLOCKED
                         and c_bl is not None and c_bl.kind == BLOCKED
@@ -5671,7 +5692,7 @@ class GlobalMap(StrategistArtifact):
             blocked_targets |= blocked_target_cells(self, si, seg_moves)
         out = []
         for g, c in seg.items():
-            if c.kind != WALKABLE or g in blocked_targets or (reach and g not in reach):
+            if c.kind != WALKABLE or g in void_cells or g in blocked_targets or (reach and g not in reach):
                 continue
             g_blocked_dirs = seg_moves.get(g, ())
             has_open_unmapped = False
@@ -5685,16 +5706,16 @@ class GlobalMap(StrategistArtifact):
                     if dx != 0 and (g[0] in void_cols or u[0] in void_cols):
                         side_bounded = (
                             (has_east_void if dx > 0 else has_west_void)
-                            or (has_north_void and has_south_void and (v_yspan >= 2 or len(visits) >= 4))
-                            or (v_yspan >= 4 and len(visits) >= 4)
+                            or (has_north_void and has_south_void and w_width <= 10 and (v_yspan >= 2 or len(visits) >= 4))
+                            or (w_width <= 8 and w_height <= 7 and v_yspan >= 4 and len(visits) >= 4)
                         )
                         if side_bounded:
                             continue
                     if dy != 0 and (g[1] in void_rows or u[1] in void_rows):
                         side_bounded = (
                             (has_north_void if dy > 0 else has_south_void)
-                            or (has_west_void and has_east_void and (v_xspan >= 2 or v_yspan >= 1) and len(visits) >= 3)
-                            or (v_xspan >= 4 and len(visits) >= 4)
+                            or (has_west_void and has_east_void and w_height <= 8 and (v_xspan >= 2 or v_yspan >= 1) and len(visits) >= 3)
+                            or (w_width <= 8 and w_height <= 7 and v_xspan >= 4 and len(visits) >= 4)
                         )
                         if side_bounded:
                             continue
