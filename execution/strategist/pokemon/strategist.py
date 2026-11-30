@@ -1099,6 +1099,8 @@ class PokemonStrategist:
             try:
                 self.npcs._gmap = self.global_map
                 self.npcs.consolidate()
+            except (RecursionError, NameError, AttributeError, TypeError):
+                raise
             except Exception as e:  # noqa: BLE001
                 log_warn(f"NPC registry initial consolidation skipped: {type(e).__name__}: {e}", self._parameters)
         self._map_placed = True
@@ -1643,13 +1645,17 @@ class PokemonStrategist:
         ):
             try:
                 self.global_map.observe(frame, self._identified, record_visit=False)
-            except Exception:  # noqa: BLE001
-                pass
+            except (RecursionError, NameError, AttributeError, TypeError):
+                raise
+            except Exception as e:  # noqa: BLE001
+                log_warn(f"GlobalMap.observe in _perceive skipped: {type(e).__name__}: {e}", self._parameters)
         if self.npcs is not None and self.global_map.current and self.global_map.pos is not None:
             try:
                 self.npcs.refresh_screen(frame, self._identified, free=True)
-            except Exception:  # noqa: BLE001
-                pass
+            except (RecursionError, NameError, AttributeError, TypeError):
+                raise
+            except Exception as e:  # noqa: BLE001
+                log_warn(f"NPCRegistry.refresh_screen in _perceive skipped: {type(e).__name__}: {e}", self._parameters)
         self._screen_tiles = verbalize_tiles(self._identified)
         return self._screen_tiles
 
@@ -3283,6 +3289,8 @@ class PokemonStrategist:
             try:
                 self.npcs._gmap = self.global_map
                 self.npcs.consolidate()
+            except (RecursionError, NameError, AttributeError, TypeError):
+                raise
             except Exception as e:  # noqa: BLE001
                 log_warn(f"NPC registry consolidation skipped: {type(e).__name__}: {e}", self._parameters)
         self.global_map.mark_explored(self.start_episode + self._episodes_run)
@@ -3294,6 +3302,8 @@ class PokemonStrategist:
         if self.npcs is not None:
             try:
                 self.npcs.on_opening_screen(frame, self._identified if free else {}, free and self._map_placed)
+            except (RecursionError, NameError, AttributeError, TypeError):
+                raise
             except Exception as e:  # noqa: BLE001
                 log_warn(f"NPC registry skipped the opening screen: {type(e).__name__}: {e}", self._parameters)
 
@@ -3302,6 +3312,8 @@ class PokemonStrategist:
             return []
         try:
             return self.npcs.map_people(self.global_map, segment)
+        except (RecursionError, NameError, AttributeError, TypeError):
+            raise
         except Exception as e:  # noqa: BLE001
             log_warn(f"NPC registry: the people on the map were skipped: {type(e).__name__}: {e}", self._parameters)
             return []
@@ -3311,6 +3323,8 @@ class PokemonStrategist:
             return []
         try:
             return self.npcs.unconfirmed(self.global_map, segment)
+        except (RecursionError, NameError, AttributeError, TypeError):
+            raise
         except Exception as e:  # noqa: BLE001
             log_warn(f"NPC registry: the unconfirmed people were skipped: {type(e).__name__}: {e}", self._parameters)
             return []
@@ -3330,6 +3344,8 @@ class PokemonStrategist:
                 self._screen_tiles = (verbalize_tiles(self._identified, people, kinds)
                                       + "\nWalkable cells on each edge of the screen:\n"
                                       + verbalize_edges(kinds, identified=self._identified, people=people, global_map=self.global_map))
+        except (RecursionError, NameError, AttributeError, TypeError):
+            raise
         except Exception as e:
             log_warn(f"NPC registry: naming the people on screen was skipped: {type(e).__name__}: {e}",
                      self._parameters)
@@ -3501,6 +3517,8 @@ class PokemonStrategist:
             return ""
         try:
             return self.npcs.people_block(self.global_map, where=self._people_where)
+        except (RecursionError, NameError, AttributeError, TypeError):
+            raise
         except Exception as e:
             log_warn(f"NPC registry: the people block was skipped: {type(e).__name__}: {e}", self._parameters)
             return ""
@@ -4060,6 +4078,8 @@ class PokemonStrategist:
             return
         try:
             self.npcs.prepare_episode_summaries(self.global_map, vlm_caller=self._vlm_caller)
+        except (RecursionError, NameError, AttributeError, TypeError):
+            raise
         except Exception as e:
             log_warn(f"NPC registry: reading the conversations failed and was skipped: "
                      f"{type(e).__name__}: {e}", self._parameters)
@@ -4069,6 +4089,8 @@ class PokemonStrategist:
             return ""
         try:
             return self.npcs.digest_lines(n, self.global_map)
+        except (RecursionError, NameError, AttributeError, TypeError):
+            raise
         except Exception as e:
             log_warn(f"NPC registry: the conversation digest was skipped: {type(e).__name__}: {e}", self._parameters)
             return ""
@@ -4094,6 +4116,8 @@ class PokemonStrategist:
         if self.npcs is not None:
             try:
                 self.npcs.end_episode(self.global_map, vlm_caller=self._vlm_caller, episode_number=record.n)
+            except (RecursionError, NameError, AttributeError, TypeError):
+                raise
             except Exception as e:
                 log_warn(f"NPC registry end-of-episode failed and was skipped: {type(e).__name__}: {e}",
                          self._parameters)

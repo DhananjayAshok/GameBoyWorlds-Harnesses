@@ -257,6 +257,8 @@ class MapCell:
 class GlobalMap(StrategistArtifact):
     """Segments of global grid, the player's place on them, and the bookkeeping to explain both."""
 
+    FATAL_PROGRAMMING_ERRORS = (RecursionError, NameError, AttributeError, TypeError)
+
     # Set by MappingEnvironment to the tile recognizer's palette-independent hash; not saved.
     _TRANSIENT = (
         "canonical_hash",
@@ -269,10 +271,47 @@ class GlobalMap(StrategistArtifact):
         "_refresh_known_hashes",
         "_refresh_global_sig",
         "_consolidate_sig",
+        "_consolidate_pair_cache",
+        "_trail_transitions_cache_key",
+        "_trail_transitions_cache_val",
+        "_warp_anchored_cache_key",
+        "_warp_anchored_cache_val",
+        "_door_labels_cache_key",
+        "_door_labels_cache_val",
+        "_door_list_cache",
+        "_side_gatehouse_cache",
+        "_recessed_south_door_cache",
+        "_reachable_cells_cache",
+        "_frontier_cache",
+        "_warned_once",
     )
     canonical_hash: Optional[Callable[[np.ndarray], Optional[str]]] = None
     _npcs: Optional[Any] = None
     _tile_lookup: Optional[Dict[str, Any]] = None
+
+    def _warn_once(self, key: str, message: str) -> None:
+        from utils import log_warn
+
+        warned = getattr(self, "_warned_once", None)
+        if warned is None:
+            warned = set()
+            self._warned_once = warned
+        if key not in warned:
+            warned.add(key)
+            log_warn(message)
+
+    def _invalidate_query_caches(self) -> None:
+        self._seg_index_cache = {}
+        self._overlap_cache = {}
+        self._consolidate_pair_cache = {}
+        self._trail_transitions_cache_key = None
+        self._warp_anchored_cache_key = None
+        self._door_labels_cache_key = None
+        self._door_list_cache = {}
+        self._side_gatehouse_cache = {}
+        self._recessed_south_door_cache = {}
+        self._reachable_cells_cache = {}
+        self._frontier_cache = {}
 
     def attach_npcs(self, npcs: Optional[Any]) -> None:
         self._npcs = npcs
@@ -320,8 +359,13 @@ class GlobalMap(StrategistArtifact):
                     for g, mc in seg.items():
                         if getattr(mc, "kind", None) == OCCUPIED:
                             self.blocked_cells[si_idx].discard(g)
-        except Exception:  # noqa: BLE001
-            pass
+        except self.FATAL_PROGRAMMING_ERRORS:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._warn_once(
+                f"sync_guarded:{type(e).__name__}",
+                f"GlobalMap._sync_guarded_refusal_targets_from_npcs skipped: {type(e).__name__}: {e}",
+            )
 
     def cell_facility_sign_label(self, segment: Optional[int], cell: Cell) -> Optional[str]:
         lookup = getattr(self, "_tile_lookup", None)
@@ -430,7 +474,13 @@ class GlobalMap(StrategistArtifact):
         si = self.segment if segment is None else segment
         try:
             si = self.resolve(si, (0, 0))[0]
-        except Exception:  # noqa: BLE001
+        except self.FATAL_PROGRAMMING_ERRORS:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._warn_once(
+                f"guarded_resolve:{type(e).__name__}",
+                f"GlobalMap.guarded_passage_cells resolve skipped: {type(e).__name__}: {e}",
+            )
             return set()
         seg = self.segments[si] if 0 <= si < len(self.segments) else {}
         if not seg:
@@ -441,7 +491,13 @@ class GlobalMap(StrategistArtifact):
         for r_seg, t_set in guarded.items():
             try:
                 resolved_seg, _ = self.resolve(r_seg, (0, 0))
-            except Exception:  # noqa: BLE001
+            except self.FATAL_PROGRAMMING_ERRORS:
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._warn_once(
+                    f"guarded_rseg:{type(e).__name__}",
+                    f"GlobalMap.guarded_passage_cells target resolve skipped: {type(e).__name__}: {e}",
+                )
                 continue
             if resolved_seg == si:
                 for t in t_set:
@@ -460,8 +516,13 @@ class GlobalMap(StrategistArtifact):
                     txt = f"{getattr(conv, 'text', '') or ''} {getattr(conv, 'summary', '') or ''}"
                     if self.GUARD_REFUSAL_DIALOGUE_PATTERN.search(txt):
                         targets.add(r_target)
-            except Exception:  # noqa: BLE001
-                pass
+            except self.FATAL_PROGRAMMING_ERRORS:
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._warn_once(
+                    f"guarded_conv:{type(e).__name__}",
+                    f"GlobalMap.guarded_passage_cells conversation scan skipped: {type(e).__name__}: {e}",
+                )
         if not targets:
             return set()
         cur_pos = (
@@ -475,8 +536,13 @@ class GlobalMap(StrategistArtifact):
                 for mark in npcs.map_people(self, si, filter_compact_props=False):
                     if not getattr(mark, "stale", False) and getattr(mark, "square", None) is not None:
                         mark_squares.add(mark.square)
-            except Exception:  # noqa: BLE001
-                pass
+            except self.FATAL_PROGRAMMING_ERRORS:
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._warn_once(
+                    f"guarded_people:{type(e).__name__}",
+                    f"GlobalMap.guarded_passage_cells map_people skipped: {type(e).__name__}: {e}",
+                )
         out: set = set()
         for t in targets:
             gap = self._chokepoint_gap_cells(si, t)
@@ -522,7 +588,13 @@ class GlobalMap(StrategistArtifact):
                     continue
                 out.add(sq)
             return out
-        except Exception:  # noqa: BLE001
+        except self.FATAL_PROGRAMMING_ERRORS:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._warn_once(
+                f"stationary_npc:{type(e).__name__}",
+                f"GlobalMap.stationary_npc_squares skipped: {type(e).__name__}: {e}",
+            )
             return set()
 
     def _cell_hashes(self, quarters: Dict[str, np.ndarray]) -> Tuple[Optional[str], ...]:
@@ -995,8 +1067,7 @@ class GlobalMap(StrategistArtifact):
                 "old_pos": old_pos,
                 "new_pos": self.pos,
             })
-        self._seg_index_cache = {}
-        self._overlap_cache = {}
+        self._invalidate_query_caches()
         return len(restored) + projected
 
     def _heal_visited_ground(self, si: int) -> int:
@@ -3282,14 +3353,24 @@ class GlobalMap(StrategistArtifact):
         self.stats["merges_judged_same" if same else "merges_judged_different"] += 1
         return bool(same)
 
-    def _trail_anchored_overlap(self, source: int, target: int) -> Optional[Dict[str, Any]]:
-        src_seg = self.segments[source] if 0 <= source < len(self.segments) else {}
-        dst_seg = self.segments[target] if 0 <= target < len(self.segments) else {}
-        if not src_seg or not dst_seg:
-            return None
-        _, _, src_uniform, _, _, _ = self._segment_index(source)
-        _, _, dst_uniform, _, _, _ = self._segment_index(target)
-        base_offsets: List[Cell] = []
+    def _unwarped_trail_transitions_by_pair(self) -> Dict[Tuple[int, int], List[Cell]]:
+        cache_key = (
+            len(self.trail),
+            len(self.warps),
+            len(self.merged_into),
+            len(getattr(self, "defeats", ())),
+            id(self.trail),
+            id(self.warps),
+            id(getattr(self, "_seg_index_cache", None)),
+        )
+        if getattr(self, "_trail_transitions_cache_key", None) == cache_key:
+            return self._trail_transitions_cache_val
+        by_pair: Dict[Tuple[int, int], List[Cell]] = {}
+        defeat_steps = [int(d.get("step", 0)) for d in getattr(self, "defeats", ())]
+        resolved_warp_segs = [
+            (wt, self.resolve(wa, (0, 0))[0], self.resolve(wb, (0, 0))[0])
+            for wt, wa, _, wb, _ in self.warps
+        ]
         for idx in range(1, len(self.trail)):
             t_prev, s_prev, p_prev = self.trail[idx - 1]
             t_cur, s_cur, p_cur = self.trail[idx]
@@ -3297,29 +3378,37 @@ class GlobalMap(StrategistArtifact):
                 continue
             rs_prev, rp_prev = self.resolve(s_prev, p_prev)
             rs_cur, rp_cur = self.resolve(s_cur, p_cur)
-            if {rs_prev, rs_cur} != {source, target}:
+            if rs_prev == rs_cur:
                 continue
-            has_warp = any(
-                t_prev <= wt <= t_cur
-                and (
-                    self.resolve(wa, (0, 0))[0] in (source, target)
-                    or self.resolve(wb, (0, 0))[0] in (source, target)
-                )
-                for wt, wa, _, wb, _ in self.warps
-            )
-            if has_warp:
+            if any(
+                t_prev <= wt <= t_cur and (w_a in (rs_prev, rs_cur) or w_b in (rs_prev, rs_cur))
+                for wt, w_a, w_b in resolved_warp_segs
+            ):
                 continue
-            has_defeat = any(t_prev <= int(d.get("step", 0)) <= t_cur for d in getattr(self, "defeats", ()))
-            if has_defeat:
+            if any(t_prev <= d_t <= t_cur for d_t in defeat_steps):
                 continue
-            if rs_prev == target and rs_cur == source:
-                base_off = (rp_prev[0] - rp_cur[0], rp_prev[1] - rp_cur[1])
-            else:
-                base_off = (rp_cur[0] - rp_prev[0], rp_cur[1] - rp_prev[1])
-            if base_off not in base_offsets:
-                base_offsets.append(base_off)
+            off_forward = (rp_prev[0] - rp_cur[0], rp_prev[1] - rp_cur[1])
+            lst_fwd = by_pair.setdefault((rs_cur, rs_prev), [])
+            if off_forward not in lst_fwd:
+                lst_fwd.append(off_forward)
+            off_reverse = (rp_cur[0] - rp_prev[0], rp_cur[1] - rp_prev[1])
+            lst_rev = by_pair.setdefault((rs_prev, rs_cur), [])
+            if off_reverse not in lst_rev:
+                lst_rev.append(off_reverse)
+        self._trail_transitions_cache_key = cache_key
+        self._trail_transitions_cache_val = by_pair
+        return by_pair
+
+    def _trail_anchored_overlap(self, source: int, target: int) -> Optional[Dict[str, Any]]:
+        src_seg = self.segments[source] if 0 <= source < len(self.segments) else {}
+        dst_seg = self.segments[target] if 0 <= target < len(self.segments) else {}
+        if not src_seg or not dst_seg:
+            return None
+        base_offsets = self._unwarped_trail_transitions_by_pair().get((source, target))
         if not base_offsets:
             return None
+        _, _, src_uniform, _, _, _ = self._segment_index(source)
+        _, _, dst_uniform, _, _, _ = self._segment_index(target)
         best = None
         for bx, by in base_offsets:
             for dx in range(-2, 3):
@@ -3489,38 +3578,56 @@ class GlobalMap(StrategistArtifact):
             "outdoor_boundary": True,
         }
 
-    def _warp_anchored_overlap(self, source: int, target: int) -> Optional[Dict[str, Any]]:
-        src_seg = self.segments[source] if 0 <= source < len(self.segments) else {}
-        dst_seg = self.segments[target] if 0 <= target < len(self.segments) else {}
-        if not src_seg or not dst_seg or self.info(source).name is not None:
-            return None
+    def _warp_anchored_candidates_by_pair(self) -> Dict[Tuple[int, int], List[Tuple[Cell, Cell]]]:
+        cache_key = (
+            len(self.warps),
+            len(self.warp_moves),
+            len(self.merged_into),
+            id(self.warps),
+            id(getattr(self, "_seg_index_cache", None)),
+        )
+        if getattr(self, "_warp_anchored_cache_key", None) == cache_key:
+            return self._warp_anchored_cache_val
+        by_dep: Dict[int, List[Tuple[Cell, Cell, int, Cell, Cell]]] = {}
         for idx, (_, a, pa, b, pb) in enumerate(self.warps):
             m = self.warp_moves[idx] if idx < len(self.warp_moves) else None
             if self._is_scripted_cutscene_warp(a, pa, b, pb, m):
                 continue
             ra, rpa = self.resolve(a, pa)
             rb, rpb = self.resolve(b, pb)
-            if rb == source and ra != source:
-                src_entry = rpb
-                dep_seg, dep_door = ra, self._door_at(ra, rpa)
-            elif ra == source and rb != source:
-                src_entry = rpa
-                dep_seg, dep_door = rb, self._door_at(rb, rpb)
-            else:
+            if ra == rb:
                 continue
-            for idx2, (_, a2, pa2, b2, pb2) in enumerate(self.warps):
-                m2 = self.warp_moves[idx2] if idx2 < len(self.warp_moves) else None
-                if self._is_scripted_cutscene_warp(a2, pa2, b2, pb2, m2):
-                    continue
-                ra2, rpa2 = self.resolve(a2, pa2)
-                rb2, rpb2 = self.resolve(b2, pb2)
-                if ra2 == dep_seg and rb2 == target and self._same_door(dep_seg, dep_door, rpa2):
-                    dst_door = self._door_at(target, rpb2)
-                elif rb2 == dep_seg and ra2 == target and self._same_door(dep_seg, dep_door, rpb2):
-                    dst_door = self._door_at(target, rpa2)
-                else:
-                    continue
-                offset = (dst_door[0] - src_entry[0], dst_door[1] - src_entry[1])
+            da = self._door_at(ra, rpa)
+            db = self._door_at(rb, rpb)
+            by_dep.setdefault(ra, []).append((rpa, da, rb, rpb, db))
+            by_dep.setdefault(rb, []).append((rpb, db, ra, rpa, da))
+        pair_offsets: Dict[Tuple[int, int], List[Tuple[Cell, Cell]]] = {}
+        for dep_seg, entries in by_dep.items():
+            if len(entries) < 2:
+                continue
+            for p1, d1, seg1, entry1, _door1 in entries:
+                for p2, _d2, seg2, _entry2, door2 in entries:
+                    if seg1 == seg2:
+                        continue
+                    if self._same_door(dep_seg, d1, p2):
+                        off = (door2[0] - entry1[0], door2[1] - entry1[1])
+                        lst = pair_offsets.setdefault((seg1, seg2), [])
+                        if (entry1, off) not in lst:
+                            lst.append((entry1, off))
+        self._warp_anchored_cache_key = cache_key
+        self._warp_anchored_cache_val = pair_offsets
+        return pair_offsets
+
+    def _warp_anchored_overlap(self, source: int, target: int) -> Optional[Dict[str, Any]]:
+        src_seg = self.segments[source] if 0 <= source < len(self.segments) else {}
+        dst_seg = self.segments[target] if 0 <= target < len(self.segments) else {}
+        if not src_seg or not dst_seg or self.info(source).name is not None:
+            return None
+        cand_list = self._warp_anchored_candidates_by_pair().get((source, target))
+        if not cand_list:
+            return None
+        for src_entry, offset in cand_list:
+            if True:
                 matches = shared = core_matches = core_shared = 0
                 for (x, y), c in src_seg.items():
                     if c.kind == OCCUPIED or (c.pixels is not None and int(c.pixels.min()) == int(c.pixels.max())):
@@ -3829,7 +3936,7 @@ class GlobalMap(StrategistArtifact):
                         healed += 1
                         break
         if healed > 0:
-            self._seg_index_cache = {}
+            self._invalidate_query_caches()
         return healed
 
     def _heal_unwarped_segment_splits(self) -> int:
@@ -3997,8 +4104,7 @@ class GlobalMap(StrategistArtifact):
                 info_cur.name, info_cur.description = old_name, old_desc
             if not self.frontier(rs_cur) and info_cur.explored is None:
                 info_cur.explored = info_cur.episode
-            self._seg_index_cache = {}
-            self._overlap_cache = {}
+            self._invalidate_query_caches()
             healed += 1
         return healed
 
@@ -4235,8 +4341,7 @@ class GlobalMap(StrategistArtifact):
                 "old_pos": old_pos,
                 "new_pos": self.pos,
             })
-        self._seg_index_cache = {}
-        self._overlap_cache = {}
+        self._invalidate_query_caches()
         return 1
 
     def consolidate(self, judge: Optional[Callable[[int, int, Dict[str, Any]], Optional[bool]]] = None
@@ -4247,12 +4352,38 @@ class GlobalMap(StrategistArtifact):
         self._heal_unwarped_segment_splits()
         self.prune_transient_segments()
         self._heal_aliased_merged_doors()
+        pair_cache = getattr(self, "_consolidate_pair_cache", None)
+        if pair_cache is None:
+            pair_cache = {}
+            self._consolidate_pair_cache = pair_cache
         merged = []
         while True:
             live = [si for si, seg in enumerate(self.segments) if seg and si not in self.merged_into]
+            seg_vers = {si: self._segment_index(si)[5] for si in live}
+            seg_infos = {si: (self.info(si).kind, self.info(si).name) for si in live}
+            global_pair_sig = (
+                len(self.warps),
+                len(self.trail),
+                len(self.merged_into),
+                len(getattr(self, "defeats", ())),
+                judge is not None,
+            )
             best = None
             for i, target in enumerate(live):
+                ver_t = seg_vers[target]
+                info_t = seg_infos[target]
                 for source in live[i + 1:]:
+                    pair_key = (
+                        source,
+                        target,
+                        seg_vers[source],
+                        ver_t,
+                        seg_infos[source],
+                        info_t,
+                        global_pair_sig,
+                    )
+                    if pair_key in pair_cache and pair_cache[pair_key] is False:
+                        continue
                     o = self.overlap(source, target)
                     valid_o = (
                         o is not None
@@ -4273,19 +4404,23 @@ class GlobalMap(StrategistArtifact):
                         if o is None:
                             o = self._outdoor_boundary_overlap(source, target)
                         if o is None:
+                            pair_cache[pair_key] = False
                             continue
                     if best is not None and o["matches"] <= best["matches"]:
                         continue
                     if self.merge_breaks_doors(source, target, o["offset"]):
                         self.stats["merge_door_vetoes"] += 1
+                        pair_cache[pair_key] = False
                         continue
                     if not self._judged_same(source, target, o, judge):
+                        pair_cache[pair_key] = False
                         continue
                     best = dict(o, source=source, target=target)
             if best is None:
                 self._heal_aliased_merged_doors()
                 return merged
             self._merge(best["source"], best["target"], best["offset"])
+            pair_cache.clear()
             self.stats["consolidated"] += 1
             merged.append(best)
 
@@ -5467,8 +5602,17 @@ class GlobalMap(StrategistArtifact):
         if not (0 <= si < len(self.segments)):
             return []
         seg = self.segments[si]
-        if not seg or self.info(si).kind == OUTDOORS:
+        kind = self.info(si).kind
+        if not seg or kind == OUTDOORS:
             return []
+        cache = getattr(self, "_recessed_south_door_cache", None)
+        if cache is None:
+            cache = {}
+            self._recessed_south_door_cache = cache
+        cache_key = (self._segment_index(si)[5], kind)
+        cached = cache.get(si)
+        if cached is not None and cached[0] == cache_key:
+            return list(cached[1])
         out: List[Cell] = []
         for (x, y), c in seg.items():
             if c.kind != WALKABLE or is_door(c):
@@ -5504,27 +5648,36 @@ class GlobalMap(StrategistArtifact):
             if not ((cnw is not None and cnw.kind == WALKABLE) or (cne is not None and cne.kind == WALKABLE)):
                 continue
             out.append((x, y))
-        return sorted(out)
+        res = sorted(out)
+        cache[si] = (cache_key, res)
+        return list(res)
 
     def side_gatehouse_doorways(self, segment: Optional[int] = None) -> List[Dict[str, Any]]:
         si = self.segment if segment is None else segment
         if not (0 <= si < len(self.segments)):
             return []
         seg = self.segments[si]
-        if not seg or self.info(si).kind != OUTDOORS:
+        kind = self.info(si).kind
+        if not seg or kind != OUTDOORS:
             return []
         blocked_targets = set(self.blocked_cells[si]) if si < len(self.blocked_cells) else set()
         seg_moves = self.segment_blocked_moves(si)
+        cache = getattr(self, "_side_gatehouse_cache", None)
+        if cache is None:
+            cache = {}
+            self._side_gatehouse_cache = cache
+        cache_key = (
+            self._segment_index(si)[5],
+            kind,
+            len(blocked_targets),
+            len(seg_moves),
+            sum(len(v) for v in seg_moves.values()),
+        )
+        cached = cache.get(si)
+        if cached is not None and cached[0] == cache_key:
+            return [dict(d, road_cells=list(d["road_cells"]), wall_cells=list(d["wall_cells"])) for d in cached[1]]
         doorways: List[Dict[str, Any]] = []
         seen_road: set = set()
-        def _is_obstacle_wall(cell: Cell) -> bool:
-            c = seg.get(cell)
-            return (
-                c is not None
-                and c.kind == BLOCKED
-                and "obstacle" in c.tags
-                and set(c.tags) <= {"obstacle", "ground"}
-            )
 
         def _is_barrier(cell: Cell) -> bool:
             c = seg.get(cell)
@@ -5537,9 +5690,24 @@ class GlobalMap(StrategistArtifact):
             bh = c.hashes
             return bool(bh and len(bh) == 4 and bh[0] == bh[1] and bh[2] == bh[3])
 
-        for x0, y0 in sorted(seg):
+        wall_set = {
+            g
+            for g, c in seg.items()
+            if c.kind == BLOCKED and "obstacle" in c.tags and set(c.tags) <= {"obstacle", "ground"}
+        }
+        sorted_walls = sorted(wall_set)
+        walk_set = {
+            g
+            for g, c in seg.items()
+            if c.kind == WALKABLE and not is_door(c) and g not in blocked_targets
+        }
+        sorted_walks = sorted(walk_set)
+
+        for x0, y0 in sorted_walls:
+            if (x0, y0 + 1) not in wall_set or (x0 + 1, y0) not in wall_set:
+                continue
             block = [(x0 + dx, y0 + dy) for dx in range(4) for dy in range(4)]
-            if not all(_is_obstacle_wall(b) for b in block):
+            if not all(b in wall_set for b in block):
                 continue
             if any(len(seg[b].hashes) != 4 or None in seg[b].hashes or len(set(seg[b].hashes)) == 1 for b in block):
                 continue
@@ -5561,13 +5729,7 @@ class GlobalMap(StrategistArtifact):
             for wall_x, road_x, step_dir in ((x0 + 3, x0 + 4, "left"), (x0, x0 - 1, "right")):
                 road_cells = [(road_x, y0), (road_x, y0 + 1)]
                 wall_cells = [(wall_x, y0), (wall_x, y0 + 1)]
-                if not all(
-                    rc in seg
-                    and seg[rc].kind == WALKABLE
-                    and not is_door(seg[rc])
-                    and rc not in blocked_targets
-                    for rc in road_cells
-                ):
+                if not all(rc in walk_set for rc in road_cells):
                     continue
                 if not (_is_barrier((road_x, y0 - 1)) and _is_barrier((road_x, y0 + 2))):
                     continue
@@ -5579,10 +5741,10 @@ class GlobalMap(StrategistArtifact):
                     "wall_cells": wall_cells,
                     "direction": step_dir,
                 })
-        for wx, y0 in sorted(seg):
-            col = [(wx, y0 + dy) for dy in range(4)]
-            if not all(_is_obstacle_wall(b) for b in col):
+        for wx, y0 in sorted_walls:
+            if (wx, y0 + 1) not in wall_set or (wx, y0 + 2) not in wall_set or (wx, y0 + 3) not in wall_set:
                 continue
+            col = [(wx, y0 + dy) for dy in range(4)]
             if any(len(seg[b].hashes) != 4 or None in seg[b].hashes or len(set(seg[b].hashes)) == 1 for b in col):
                 continue
             h0, h1, h2, h3 = [seg[(wx, y0 + dy)].hashes for dy in range(4)]
@@ -5593,13 +5755,7 @@ class GlobalMap(StrategistArtifact):
                 if tuple(road_cells) in seen_road:
                     continue
                 wall_cells = [(wx, y0), (wx, y0 + 1)]
-                if not all(
-                    rc in seg
-                    and seg[rc].kind == WALKABLE
-                    and not is_door(seg[rc])
-                    and rc not in blocked_targets
-                    for rc in road_cells
-                ):
+                if not all(rc in walk_set for rc in road_cells):
                     continue
                 if all(step_dir in seg_moves.get(rc, ()) for rc in road_cells):
                     continue
@@ -5646,7 +5802,7 @@ class GlobalMap(StrategistArtifact):
                     and (
                         (not used_h0_door and is_door(seg[b]))
                         or (
-                            not _is_obstacle_wall(b)
+                            b not in wall_set
                             and not (used_h0_door and b[1] == y0 and is_door(seg[b]))
                             and not (
                                 used_h0_door
@@ -5665,13 +5821,13 @@ class GlobalMap(StrategistArtifact):
                     "wall_cells": wall_cells,
                     "direction": step_dir,
                 })
-        for wx, y0 in sorted(seg):
-            c0 = seg.get((wx, y0))
-            c1 = seg.get((wx, y0 + 1))
-            if not (_is_obstacle_wall((wx, y0)) and _is_obstacle_wall((wx, y0 + 1))):
+        for wx, y0 in sorted_walls:
+            if (wx, y0 + 1) not in wall_set:
                 continue
-            h0 = c0.hashes if c0 is not None else None
-            h1 = c1.hashes if c1 is not None else None
+            c0 = seg[(wx, y0)]
+            c1 = seg[(wx, y0 + 1)]
+            h0 = c0.hashes
+            h1 = c1.hashes
             if (
                 not h0
                 or not h1
@@ -5689,13 +5845,7 @@ class GlobalMap(StrategistArtifact):
                 if tuple(road_cells) in seen_road:
                     continue
                 wall_cells = [(wx, y0), (wx, y0 + 1)]
-                if not all(
-                    rc in seg
-                    and seg[rc].kind == WALKABLE
-                    and not is_door(seg[rc])
-                    and rc not in blocked_targets
-                    for rc in road_cells
-                ):
+                if not all(rc in walk_set for rc in road_cells):
                     continue
                 if all(step_dir in seg_moves.get(rc, ()) for rc in road_cells):
                     continue
@@ -5754,19 +5904,13 @@ class GlobalMap(StrategistArtifact):
                     "wall_cells": wall_cells,
                     "direction": step_dir,
                 })
-        for x0, ry in sorted(seg):
+        for x0, ry in sorted_walks:
+            if (x0 + 1, ry) not in walk_set:
+                continue
             road_cells = [(x0, ry), (x0 + 1, ry)]
             if tuple(road_cells) in seen_road:
                 continue
             wall_cells = [(x0, ry - 1), (x0 + 1, ry - 1)]
-            if not all(
-                rc in seg
-                and seg[rc].kind == WALKABLE
-                and not is_door(seg[rc])
-                and rc not in blocked_targets
-                for rc in road_cells
-            ):
-                continue
             if all("down" in seg_moves.get(rc, ()) for rc in road_cells):
                 continue
             rc0 = seg[road_cells[0]]
@@ -5797,8 +5941,8 @@ class GlobalMap(StrategistArtifact):
             s_row1 = [(x, ry - 1) for x in (x0 - 1, x0, x0 + 1, x0 + 2)]
             s_row2 = [(x, ry - 2) for x in (x0 - 1, x0, x0 + 1, x0 + 2)]
             if not (
-                all(_is_obstacle_wall(b) and "ground" not in seg[b].tags for b in s_row1)
-                and all(_is_obstacle_wall(b) and "ground" not in seg[b].tags for b in s_row2)
+                all(b in wall_set and "ground" not in seg[b].tags for b in s_row1)
+                and all(b in wall_set and "ground" not in seg[b].tags for b in s_row2)
             ):
                 continue
             if not all(
@@ -5817,7 +5961,8 @@ class GlobalMap(StrategistArtifact):
                 "wall_cells": wall_cells,
                 "direction": "down",
             })
-        return doorways
+        cache[si] = (cache_key, doorways)
+        return [dict(d, road_cells=list(d["road_cells"]), wall_cells=list(d["wall_cells"])) for d in doorways]
 
     def side_gatehouse_step_direction(self, cell: Cell, segment: Optional[int] = None) -> Optional[str]:
         si = self.segment if segment is None else segment
@@ -5828,16 +5973,40 @@ class GlobalMap(StrategistArtifact):
 
     def door_list(self, segment: Optional[int] = None) -> List[Dict[str, Any]]:
         si = self.segment if segment is None else segment
+        if not (0 <= si < len(self.segments)):
+            return []
         seg = self.segments[si]
-        labels = {p: b for (s, p), b in self.door_labels().items() if s == si}
+        if not seg:
+            return []
+        all_labels = self.door_labels()
+        kind = self.info(si).kind
+        visits_si = self.visits[si] if 0 <= si < len(self.visits) else {}
+        blocked_len = len(self.blocked_cells[si]) if si < len(self.blocked_cells) else 0
+        moves_len = len(self.blocked_moves[si]) if si < len(self.blocked_moves) else 0
+        cache = getattr(self, "_door_list_cache", None)
+        if cache is None:
+            cache = {}
+            self._door_list_cache = cache
+        cache_key = (
+            self._segment_index(si)[5],
+            kind,
+            len(visits_si),
+            visits_si.get((0, 0), 0) > 0,
+            blocked_len,
+            moves_len,
+            getattr(self, "_door_labels_cache_key", None),
+        )
+        cached = cache.get(si)
+        if cached is not None and cached[0] == cache_key:
+            return [dict(d, cells=list(d["cells"])) for d in cached[1]]
+        labels = {p: b for (s, p), b in all_labels.items() if s == si}
         order = {key: i for i, key in enumerate(labels)}
         side_door_cells: set = set()
         for dw in self.side_gatehouse_doorways(si):
             if not any(rc in labels or wc in labels for rc in dw["road_cells"] for wc in dw["wall_cells"]):
                 side_door_cells.update(dw["road_cells"])
         cells = {g for g, c in seg.items() if is_door(c)} | set(labels) | side_door_cells
-        if self.info(si).kind != OUTDOORS:
-            visits_si = self.visits[si] if 0 <= si < len(self.visits) else {}
+        if kind != OUTDOORS:
             for r_door in self.recessed_south_wall_doorways(si):
                 if visits_si.get(r_door, 0) == 0 or r_door in labels:
                     cells.add(r_door)
@@ -5908,7 +6077,8 @@ class GlobalMap(StrategistArtifact):
                 stack += [(h[0] + ox, h[1] + oy) for ox, oy in NEIGHBOURS_8]
             known = sorted((order[h], labels[h]) for h in group if h in labels)
             out.append({"cells": sorted(group), "leads_to": known[-1][1] if known else None})
-        return out
+        cache[si] = (cache_key, out)
+        return [dict(d, cells=list(d["cells"])) for d in out]
 
     def resolve(self, segment: int, pos: Cell) -> Tuple[int, Cell]:
         while segment in self.merged_into:
@@ -6060,6 +6230,31 @@ class GlobalMap(StrategistArtifact):
             count += 1
         return count
 
+    def _reachability_cache_key(self, si: int) -> Tuple[Any, ...]:
+        visits_si = self.visits[si] if 0 <= si < len(self.visits) else {}
+        blocked_si = self.blocked_cells[si] if si < len(self.blocked_cells) else set()
+        moves_si = self.blocked_moves[si] if si < len(self.blocked_moves) else {}
+        guarded = getattr(self, "guarded_refusal_targets", None) or {}
+        npcs = getattr(self, "_npcs", None)
+        return (
+            self._segment_index(si)[5],
+            self.info(si).kind,
+            len(visits_si),
+            sum(visits_si.values()),
+            self.segment == si,
+            self.pos if self.segment == si else None,
+            len(self.warps),
+            len(self.merged_into),
+            len(blocked_si),
+            len(moves_si),
+            sum(len(v) for v in moves_si.values()),
+            len(guarded),
+            sum(len(v) for v in guarded.values()),
+            getattr(npcs, "_episode", 0) if npcs is not None else 0,
+            len(getattr(npcs, "conversations", {})) if npcs is not None else 0,
+            len(getattr(npcs, "npcs", {})) if npcs is not None else 0,
+        )
+
     def reachable_cells(self, segment: Optional[int] = None) -> set:
         from collections import deque
         from .routes import blocked_target_cells, walked_squares
@@ -6068,6 +6263,14 @@ class GlobalMap(StrategistArtifact):
         seg = self.segments[si] if 0 <= si < len(self.segments) else {}
         if not seg:
             return set()
+        cache = getattr(self, "_reachable_cells_cache", None)
+        if cache is None:
+            cache = {}
+            self._reachable_cells_cache = cache
+        cache_key = self._reachability_cache_key(si)
+        cached = cache.get(si)
+        if cached is not None and cached[0] == cache_key:
+            return set(cached[1])
         seg_moves = self.segment_blocked_moves(si)
         blocked_targets = blocked_target_cells(self, si, seg_moves)
         if self.segment == si and self.pos is not None:
@@ -6076,7 +6279,9 @@ class GlobalMap(StrategistArtifact):
         if self.segment == si and self.pos in seg:
             seeds.add(self.pos)
         if not seeds:
-            return {g for g, c in seg.items() if c.kind == WALKABLE and g not in blocked_targets}
+            res = {g for g, c in seg.items() if c.kind == WALKABLE and g not in blocked_targets}
+            cache[si] = (cache_key, res)
+            return set(res)
         visited = set(seeds)
         queue = deque(seeds)
         while queue:
@@ -6108,7 +6313,8 @@ class GlobalMap(StrategistArtifact):
                     if nxt not in visited:
                         visited.add(nxt)
                         queue.append(nxt)
-        return visited
+        cache[si] = (cache_key, visited)
+        return set(visited)
 
     MAX_DOOR_UNEXPLORED_GAP = 6
 
@@ -6230,7 +6436,7 @@ class GlobalMap(StrategistArtifact):
         w_height = w_ymax - w_ymin + 1
         if w_width > 10 or w_height > 8:
             return False
-        f_cells = self.frontier(si)
+        f_cells = self.frontier(si, reachable=set(), ignore_npcs=True)
         if len(f_cells) > 12:
             return False
         if not f_cells:
@@ -6280,13 +6486,25 @@ class GlobalMap(StrategistArtifact):
             return 0
         try:
             marks = list(npcs.map_people(self, segment))
-        except Exception:  # noqa: BLE001
+        except self.FATAL_PROGRAMMING_ERRORS:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._warn_once(
+                f"unexplored_people:{type(e).__name__}",
+                f"GlobalMap._unexplored_indoor_people_count map_people skipped: {type(e).__name__}: {e}",
+            )
             marks = []
         unconf_n = 0
         if hasattr(npcs, "unconfirmed"):
             try:
                 unconf_n = len(list(npcs.unconfirmed(self, segment)))
-            except Exception:  # noqa: BLE001
+            except self.FATAL_PROGRAMMING_ERRORS:
+                raise
+            except Exception as e:  # noqa: BLE001
+                self._warn_once(
+                    f"unexplored_unconf:{type(e).__name__}",
+                    f"GlobalMap._unexplored_indoor_people_count unconfirmed skipped: {type(e).__name__}: {e}",
+                )
                 unconf_n = 0
         if not marks and unconf_n == 0:
             return 0
@@ -6407,12 +6625,28 @@ class GlobalMap(StrategistArtifact):
             "untalked_people": total_untalked,
         }
 
-    def frontier(self, segment: Optional[int] = None, reachable: Optional[set] = None) -> List[Cell]:
+    def frontier(
+        self,
+        segment: Optional[int] = None,
+        reachable: Optional[set] = None,
+        *,
+        ignore_npcs: bool = False,
+    ) -> List[Cell]:
         si = self.segment if segment is None else segment
         seg = self.segments[si] if 0 <= si < len(self.segments) else {}
         if not seg:
             return []
-        reach = self.reachable_cells(si) if reachable is None else reachable
+        cache = getattr(self, "_frontier_cache", None)
+        if cache is None:
+            cache = {}
+            self._frontier_cache = cache
+        cache_key = None
+        if reachable is None and not ignore_npcs:
+            cache_key = self._reachability_cache_key(si)
+            cached = cache.get(si)
+            if cached is not None and cached[0] == cache_key:
+                return list(cached[1])
+        reach = set() if ignore_npcs else (self.reachable_cells(si) if reachable is None else reachable)
         info = self.info(si)
         visits = self.visits[si] if si < len(self.visits) else Counter()
         check_void = info.kind not in (OUTDOORS, CAVE) and len(visits) > 1
@@ -6485,7 +6719,23 @@ class GlobalMap(StrategistArtifact):
         from .routes import blocked_target_cells
 
         seg_moves = self.segment_blocked_moves(si)
-        blocked_targets = blocked_target_cells(self, si, seg_moves)
+        if ignore_npcs:
+            blocked_targets = set(self.blocked_cells[si]) if 0 <= si < len(self.blocked_cells) else set()
+            for g_cell, mc in seg.items():
+                if mc.kind == WALKABLE and visits.get(g_cell, 0) == 0:
+                    incoming = [
+                        (g_cell[0] - dx, d_name)
+                        for d_name, (dx, dy) in DIRECTIONS.items()
+                        if (g_cell[0] - dx, g_cell[1] - dy) in seg
+                        and seg[(g_cell[0] - dx, g_cell[1] - dy)].kind != BLOCKED
+                    ]
+                    if incoming and all(
+                        d_name in seg_moves.get((g_cell[0] - DIRECTIONS[d_name][0], g_cell[1] - DIRECTIONS[d_name][1]), ())
+                        for _, d_name in incoming
+                    ):
+                        blocked_targets.add(g_cell)
+        else:
+            blocked_targets = blocked_target_cells(self, si, seg_moves)
         out = []
         for g, c in seg.items():
             if c.kind != WALKABLE or g in void_cells or g in blocked_targets or (reach and g not in reach):
@@ -6582,4 +6832,6 @@ class GlobalMap(StrategistArtifact):
                 for r_door in r_doors:
                     if r_door not in labels_si:
                         out.append(r_door)
-        return out
+        if cache_key is not None:
+            cache[si] = (cache_key, out)
+        return list(out)

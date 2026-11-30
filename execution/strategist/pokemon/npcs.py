@@ -265,6 +265,8 @@ class NPCRegistry(StrategistArtifact):
         self._last_battle_step: Optional[int] = None
         self._last_battle_pos: Optional[Tuple[int, Cell]] = None
 
+    FATAL_PROGRAMMING_ERRORS = (RecursionError, NameError, AttributeError, TypeError)
+
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         self._reset_transient()
@@ -277,8 +279,10 @@ class NPCRegistry(StrategistArtifact):
         try:
             from execution.strategist.pokemon.npc_model import sanitize_character_looks
             sanitize_character_looks(self)
-        except Exception:  # noqa: BLE001
-            pass
+        except self.FATAL_PROGRAMMING_ERRORS:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log_warn(f"NPC registry: sanitize_character_looks skipped: {type(e).__name__}: {e}")
 
     @property
     def _p(self) -> Dict[str, Any]:
@@ -389,6 +393,8 @@ class NPCRegistry(StrategistArtifact):
         # Conversations first: dialogue steps are not free.
         try:
             self._conversation_step(ev)
+        except self.FATAL_PROGRAMMING_ERRORS:
+            raise
         except Exception as e:
             log_warn(f"NPC registry: conversation step skipped: {type(e).__name__}: {e}")
         if not ev.free:
@@ -1963,6 +1969,8 @@ class NPCRegistry(StrategistArtifact):
                 self.apply_real_names()
             self._attribute_by_text(conv)
             self._update_sign_text(conv)
+        except self.FATAL_PROGRAMMING_ERRORS:
+            raise
         except Exception as e:
             log_warn(f"NPC registry: summarising {conv.id} on the spot failed ({type(e).__name__}: {e}); "
                      f"it is retried at the end of the episode")
@@ -2316,13 +2324,18 @@ class NPCRegistry(StrategistArtifact):
 
     def _prune_cross_map_indoor_sightings(self, gmap: GlobalMap) -> None:
         pruned_unlinked_doors: Dict[int, Set[Cell]] = {}
+        doors_by_seg: Dict[int, List[Dict[str, Any]]] = {}
         for src in getattr(gmap, "merged_into", {}):
             if 0 <= src < len(gmap.segments) and gmap.segments[src]:
                 continue
             r_seg, r_off = gmap.resolve(src, (0, 0))
             if gmap.info(r_seg).kind != "outdoors":
                 continue
-            for d in gmap.door_list(r_seg):
+            doors_r = doors_by_seg.get(r_seg)
+            if doors_r is None:
+                doors_r = gmap.door_list(r_seg)
+                doors_by_seg[r_seg] = doors_r
+            for d in doors_r:
                 leads = d.get("leads_to")
                 if (leads is None or leads > src) and any(
                     abs(c[0] - r_off[0]) + abs(c[1] - r_off[1]) <= 1 for c in d["cells"]
@@ -2504,15 +2517,18 @@ class NPCRegistry(StrategistArtifact):
         if gmap is not None:
             self._normalize_coordinates(gmap)
             self._split_distant_same_segment_sightings(gmap)
+        had_look_merges = False
         for a, b in sorted(self._look_merges):
             a, b = self.look_aliases.get(a, a), self.look_aliases.get(b, b)
             if a != b and a in self.looks and b in self.looks:
                 self.merge_looks(a, b)
+                had_look_merges = True
         self._look_merges = set()
         if gmap is not None:
             self._reconcile_conversations()
-            self._normalize_coordinates(gmap)
-            self._split_distant_same_segment_sightings(gmap)
+            if had_look_merges:
+                self._normalize_coordinates(gmap)
+                self._split_distant_same_segment_sightings(gmap)
         people = sorted(self.live_npcs(), key=lambda n: n.created)
         for i, older in enumerate(people):
             if older.merged_into is not None:
@@ -2533,6 +2549,8 @@ class NPCRegistry(StrategistArtifact):
         if vlm_caller is not None:
             try:
                 self.read_conversations(vlm_caller("npc_ocr"))
+            except self.FATAL_PROGRAMMING_ERRORS:
+                raise
             except Exception as e:
                 log_warn(f"NPC registry: reading conversations failed and was skipped: {type(e).__name__}: {e}")
         self.consolidate()
@@ -2542,6 +2560,8 @@ class NPCRegistry(StrategistArtifact):
                                 ("text attribution", self.attribute_conversations)):
                 try:
                     step()
+                except self.FATAL_PROGRAMMING_ERRORS:
+                    raise
                 except Exception as e:
                     log_warn(f"NPC registry: {label} skipped: {type(e).__name__}: {e}")
         npc_model._settle_routine_npc_needs(self, gmap)
@@ -2562,6 +2582,8 @@ class NPCRegistry(StrategistArtifact):
                                                                        vlm_caller("npc_judge"), gmap))):
             try:
                 step()
+            except self.FATAL_PROGRAMMING_ERRORS:
+                raise
             except Exception as e:
                 log_warn(f"NPC registry: {label} skipped: {type(e).__name__}: {e}")
 
