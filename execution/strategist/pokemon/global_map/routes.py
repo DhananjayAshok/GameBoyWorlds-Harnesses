@@ -143,8 +143,10 @@ def path_in_segment(
             if nxt in blocked_targets and nxt != goal:
                 continue
             c = seg.get(nxt)
-            if nxt == goal or (nxt in walked and (c is None or c.kind not in (BLOCKED, LEDGE, LEDGE_LEFT))):
+            if nxt == goal:
                 step = 1
+            elif nxt in walked and (c is None or c.kind not in (BLOCKED, LEDGE, LEDGE_LEFT)):
+                step = STEP_COSTS[OCCUPIED] if nxt in stat_npcs else 1
             elif c is None:
                 continue
             elif (c.kind == LEDGE and direction == "down") or (c.kind == LEDGE_LEFT and direction == "left"):

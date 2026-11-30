@@ -1784,16 +1784,6 @@ class GridMoveExecutor(PolicyExecutor):
             step_cell = DIRECTIONS[direction]
             self._refresh_local_perception()
             if _is_npc_target_cell(step_cell, self.identified, self._people_now()):
-                gmap = getattr(self._env, "_map", None)
-                if gmap is not None and place is not None and hasattr(gmap, "_chokepoint_gap_cells"):
-                    try:
-                        si, (px, py) = place
-                        target = (px + step_cell[0], py + step_cell[1])
-                        gap = gmap._chokepoint_gap_cells(si, target)
-                        if len(gap) == 2:
-                            gmap.record_guarded_chokepoint(target=target)
-                    except Exception:  # noqa: BLE001
-                        pass
                 return
         if not physical_block:
             return
@@ -2591,13 +2581,12 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         return False
 
     def _task_targets_front_entity(self) -> bool:
-        return bool(
-            re.search(
-                r"\b(?:person|npc|nurse|clerk|trainer|guard|sign(?:post)?|counter|desk|table|pc|computer|machine|item|ball|talk|interact|speak|heal|approach)\b",
-                self._task,
-                re.IGNORECASE,
-            )
-        )
+        pat = r"\b(?:person|people|npc|nurse|clerk|trainer|guard|waiter|sailor|receptionist|sign(?:post)?|counter|desk|table|pc|computer|machine|item|ball|talk|interact|speak|heal|approach)\b"
+        if re.search(pat, self._task or "", re.IGNORECASE):
+            return True
+        if self._subgoal and re.search(pat, self._subgoal, re.IGNORECASE):
+            return True
+        return False
 
     def _can_step_from_current(self, direction: str) -> Optional[bool]:
         kinds, identified = self._live_perception()
@@ -2662,7 +2651,11 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         kinds, identified = self._live_perception()
         if kinds is None:
             return []
-        if self._steps_taken > 0 and self._at_front_target(direction, kinds=kinds, identified=identified):
+        if (
+            self._steps_taken > 0
+            and self._task_targets_front_entity()
+            and self._at_front_target(direction, kinds=kinds, identified=identified)
+        ):
             return []
         gmap = getattr(self._env, "_map", None)
         avoid_warps = set() if self._task_targets_warp() else warp_cells(identified=identified, global_map=gmap)
@@ -3102,6 +3095,7 @@ Location: <(x, y) or Not Found>
                 live_people_block = self._people_now()
                 if (
                     self._steps_taken > 0
+                    and self._task_targets_front_entity()
                     and abs(shifted_target[0]) + abs(shifted_target[1]) == 1
                     and _is_npc_target_cell(shifted_target, live_id_block, live_people_block)
                 ):
