@@ -108,34 +108,6 @@ DECLINED_TRADE_PATTERN = re.compile(
     r"|\bdo\s+you\s+have\s+(?:a\s+|an\s+)?[A-Z0-9.'♂♀\-]+\?\s*(?:want\s+to\s+trade[\s\S]*?)?(?:that's\s+too\s+bad|aw,?\s+too\s+bad|well,?\s+if\s+you\s+don't)"
     r")"
 )
-POKEMON_CRY_DIALOGUE_PATTERN = re.compile(
-    r"^\s*([A-Z0-9♂♀.'\-]{2,12}):\s*([A-Za-z0-9!'’.,\-\s]{1,25}[!?.])\s*$"
-)
-HUMAN_SPEECH_TOKENS = frozenset({
-    "hey", "wait", "hi", "hello", "yo", "what", "who", "where", "why", "how",
-    "this", "that", "there", "here", "you", "me", "my", "we", "our", "your",
-    "i", "i'm", "i'll", "it", "it's", "is", "are", "was", "were", "do", "don't",
-    "can", "can't", "go", "come", "stop", "look", "see", "take", "one", "then",
-    "gramps", "yes", "no", "ok", "okay", "thanks", "sorry", "please",
-})
-ACTIONABLE_DIALOGUE_PATTERN = re.compile(
-    r"(?i)(?:"
-    r"\b(?:received|handed|delivered|gave|gives|giving|obtained|found|recovered|got\s+(?:a|an|the|[A-Z0-9])|"
-    r"take\s+this|took\s+the|order\s+came\s+in|give\s+you\s+a\s+gift|here's\s+the|here\s+you\s+go|"
-    r"flashed|checked\s+the\s+player's|welcomes\s+them\s+aboard)\b"
-    r"|\b(?:hm\s*0?\d|tm\s*0?\d\d?|badge|gym|leader|elite\s+four|champion|key\s+pocket|voucher|ticket|parcel|"
-    r"old\s+rod|good\s+rod|super\s+rod|bike\s+shop|"
-    r"pok[eé]gear|mystery\s+egg|pok[eé]mon\s+egg|fossil|scope|flute|card\s+key|lift\s+key|secret\s+key|"
-    r"itemfinder|squirtbottle|water\s+bottle|medicine|secretpotion|machine\s+part|pass|mail|exp\.?\s*share|coin\s+case|tea)\b"
-    r"|\b(?:cut\s+(?:down|trees|bushes|through)|use\s+(?:cut|surf|strength|flash|fly|whirlpool|waterfall|rock\s+smash)\s+(?:outside|any\s*time|to\s+clear)|"
-    r"can\s+cut\s+down\s+trees|cuts\s+trees)\b"
-    r"|\b(?:tunnel|cave|road|bridge|tower|well|island|forest|dock|harbor|teleporter|hideout|warehouse|basement|underground\s+path)\b"
-    r"|\b(?:route\s+\d+)\b"
-    r"|\b(?:goes\s+right\s+to|leads\s+(?:directly\s+)?to|connects|next\s+city\s+over|beyond\s+[A-Z])\b"
-    r"|\b(?:block(?:ed|ing|s)?\s+(?:the\s+)?(?:road|path|way|door|entrance|cave|route|stairs|tree)|off[-\s]+limits|cannot\s+pass|can't\s+pass|can't\s+afford|need\s+a|requires?|"
-    r"absent|missing|stole|stolen|robbed|disguise|wriggles|weird\s+tree|strange\s+tree|wiggly\s+tree|jiggly\s+tree|cuttable|thirsty)\b"
-    r")"
-)
 
 
 def _clean_dialogue_lines(text: str) -> List[str]:
@@ -200,40 +172,12 @@ def _match_declined_trade_summary(text: str) -> Optional[Tuple[str, str]]:
     return ("The speaker offered an in-game Pokémon trade, which was not completed.", "choice")
 
 
-def _match_pokemon_cry_summary(text: str) -> Optional[Tuple[str, str]]:
-    if not text or not text.strip():
-        return None
-    if GIFT_OR_QUEST_PATTERN.search(text) or ACTIONABLE_DIALOGUE_PATTERN.search(text):
-        return None
-    lines = _clean_dialogue_lines(text)
-    if not (1 <= len(lines) <= 2):
-        return None
-    joined = " ".join(lines)
-    if len(joined) > 40 or "?" in joined:
-        return None
-    m = POKEMON_CRY_DIALOGUE_PATTERN.match(joined)
-    if not m:
-        return None
-    mon_name = m.group(1).strip()
-    cry_body = m.group(2).strip()
-    words = [w.strip("!'’.,-") for w in cry_body.split() if w.strip("!'’.,-")]
-    if not (1 <= len(words) <= 3):
-        return None
-    if any(w.casefold() in HUMAN_SPEECH_TOKENS for w in words):
-        return None
-    return (f'{mon_name} makes its cry ("{cry_body}").', "other")
-
-
 def is_routine_service_text(text: str) -> bool:
     if not text or not text.strip():
         return False
     if GIFT_OR_QUEST_PATTERN.search(text):
         return False
-    if (
-        _match_item_pickup(text) is not None
-        or _match_declined_trade_summary(text) is not None
-        or _match_pokemon_cry_summary(text) is not None
-    ):
+    if _match_item_pickup(text) is not None or _match_declined_trade_summary(text) is not None:
         return True
     return bool(HEALING_SERVICE_PATTERN.search(text) or SHOP_SERVICE_PATTERN.search(text))
 
@@ -248,9 +192,6 @@ def routine_service_summary(text: str) -> Optional[Tuple[str, str]]:
     trade_summary = _match_declined_trade_summary(text)
     if trade_summary is not None:
         return trade_summary
-    cry_summary = _match_pokemon_cry_summary(text)
-    if cry_summary is not None:
-        return cry_summary
     if HEALING_SERVICE_PATTERN.search(text):
         return ("The Pokémon Center nurse welcomed the player and healed their Pokémon to full health.", "other")
     if SHOP_SERVICE_PATTERN.search(text):
@@ -258,23 +199,10 @@ def routine_service_summary(text: str) -> Optional[Tuple[str, str]]:
     return None
 
 
-def _is_routine_trainer_npc(reg: Any, npc_id: Optional[str]) -> bool:
-    if not npc_id or npc_id not in getattr(reg, "npcs", {}):
-        return False
-    npc = reg.get(npc_id)
-    if npc.real_name and npc.name_type == "personal":
-        return False
-    if getattr(npc, "kind", None) == "trainer":
-        return True
-    convs = getattr(reg, "conversations", {})
-    return any(
-        cid in convs and (convs[cid].led_to == "battle" or convs[cid].outcome == "battle")
-        for cid in getattr(npc, "conversations", ())
-    )
-
-
 def routine_trainer_challenge_summary(reg: Any, conv: Any) -> Optional[Tuple[str, str]]:
     if getattr(conv, "trigger", None) not in ("npc_started", "a_press"):
+        return None
+    if getattr(conv, "led_to", None) != "battle" and getattr(conv, "outcome", None) != "battle":
         return None
     text = (getattr(conv, "text", None) or "").strip()
     if not text or not is_routine_conversation(reg, conv):
@@ -282,11 +210,7 @@ def routine_trainer_challenge_summary(reg: Any, conv: Any) -> Optional[Tuple[str
     if is_battle_start_text(text) or is_routine_service_text(text):
         return None
     first = " ".join(_clean_dialogue_lines(text))[:120]
-    if getattr(conv, "led_to", None) == "battle" or getattr(conv, "outcome", None) == "battle":
-        return (f'A trainer challenged the player to a battle: "{first}"', "battle")
-    if _is_routine_trainer_npc(reg, getattr(conv, "npc", None)):
-        return (f'A defeated trainer remarked: "{first}"', "other")
-    return None
+    return (f'A trainer challenged the player to a battle: "{first}"', "battle")
 
 
 def is_routine_conversation(reg: Any, conv: Any) -> bool:
@@ -297,13 +221,8 @@ def is_routine_conversation(reg: Any, conv: Any) -> bool:
         return True
     if is_battle_start_text(text) or is_routine_service_text(text):
         return True
-    is_battle_conv = getattr(conv, "led_to", None) == "battle" or getattr(conv, "outcome", None) == "battle"
-    is_post_battle_trainer = (
-        getattr(conv, "trigger", None) == "a_press"
-        and _is_routine_trainer_npc(reg, getattr(conv, "npc", None))
-        and not ACTIONABLE_DIALOGUE_PATTERN.search(text)
-    )
-    if getattr(conv, "trigger", None) in ("npc_started", "a_press") and (is_battle_conv or is_post_battle_trainer):
+    if getattr(conv, "trigger", None) in ("npc_started", "a_press") and (
+            getattr(conv, "led_to", None) == "battle" or getattr(conv, "outcome", None) == "battle"):
         if GIFT_OR_QUEST_PATTERN.search(text) or NAMED_SPEAKER_INTRO_PATTERN.search(text):
             return False
         if getattr(conv, "trigger", None) == "a_press":
@@ -318,30 +237,6 @@ def is_routine_conversation(reg: Any, conv: Any) -> bool:
                     return False
         return True
     return False
-
-
-def is_actionable_conversation(reg: Any, conv: Any) -> bool:
-    if is_routine_conversation(reg, conv):
-        return False
-    text = (getattr(conv, "text", None) or "").strip()
-    if not text:
-        return False
-    if getattr(conv, "sign", None) is not None:
-        return True
-    if getattr(conv, "outcome", None) in ("gift", "choice"):
-        return True
-    if getattr(conv, "speaker_name", None) and getattr(conv, "name_type", None) == "personal":
-        return True
-    npc_id = getattr(conv, "npc", None)
-    if npc_id in getattr(reg, "npcs", {}):
-        npc = reg.get(npc_id)
-        if npc.real_name and npc.name_type == "personal":
-            return True
-    summary = (getattr(conv, "summary", None) or "").strip()
-    combined = f"{text}\n{summary}" if summary else text
-    if GIFT_OR_QUEST_PATTERN.search(combined) or NAMED_SPEAKER_INTRO_PATTERN.search(text):
-        return True
-    return bool(ACTIONABLE_DIALOGUE_PATTERN.search(combined))
 
 
 def _grey(frame: np.ndarray) -> np.ndarray:
@@ -576,16 +471,7 @@ def sanitize_character_looks(reg) -> None:
             for c in convs:
                 if is_routine_service_text(c.text) and c.led_to == "battle":
                     c.led_to = "free_roam"
-                if _match_pokemon_cry_summary(c.text) is not None:
-                    c.speaker_name, c.name_type = None, None
-            if all(_match_pokemon_cry_summary(c.text) is not None for c in convs if (c.text or "").strip()):
-                npc.kind = "pokemon"
-                if npc.real_name and any(
-                    (c.text or "").lstrip().upper().startswith(npc.real_name.upper() + ":")
-                    for c in convs
-                ):
-                    npc.real_name, npc.name_type = None, None
-            elif any(is_routine_service_text(c.text) for c in convs) and not any(c.outcome == "battle" for c in convs):
+            if any(is_routine_service_text(c.text) for c in convs) and not any(c.outcome == "battle" for c in convs):
                 if npc.kind in ("unknown", "object", "trainer"):
                     npc.kind = "person"
             elif any(c.led_to == "battle" or c.outcome == "battle" for c in convs):
@@ -629,16 +515,6 @@ def _settle_routine_npc_needs(reg, gmap=None) -> None:
         if convs and all(is_routine_conversation(reg, c) for c in convs):
             if npc.needs == "judge":
                 _adopt_peer_description(reg, npc)
-            npc.needs = None
-            continue
-        if (
-            convs
-            and all(getattr(c, "summarised", False) or not (getattr(c, "text", "") or "").strip() for c in convs)
-            and all(not is_actionable_conversation(reg, c) for c in convs)
-        ):
-            _adopt_peer_description(reg, npc)
-            if npc.kind == "unknown":
-                npc.kind = "person"
             npc.needs = None
             continue
         if npc.needs == "judge" and _interacted_with(reg, npc):
@@ -908,11 +784,7 @@ def run_summaries(reg, vlm_call: Callable[..., Any], game: str, gmap, only=None)
             c.summary, c.outcome, c.summarised = service[0], service[1], True
             if is_routine_service_text(c.text) and c.led_to == "battle":
                 c.led_to = "free_roam"
-            if _match_pokemon_cry_summary(c.text) is not None:
-                c.speaker_name, c.name_type = None, None
-                if c.npc in reg.npcs:
-                    reg.get(c.npc).kind = "pokemon"
-            elif c.outcome == "battle":
+            if c.outcome == "battle":
                 tag = TAG.match(c.text)
                 if tag and not c.speaker_name:
                     c.speaker_name, c.name_type = tag.group(1).strip()[:40], "personal"
@@ -928,20 +800,8 @@ def run_summaries(reg, vlm_call: Callable[..., Any], game: str, gmap, only=None)
             todo.remove(c)
     if not todo:
         return
-    unique_todo: List[Any] = []
-    batch_dups: Dict[int, List[Any]] = {}
-    for c in todo:
-        matched_head = None
-        for head in unique_todo:
-            if _same_text(c.text) == _same_text(head.text) or _is_short_cry_or_repeat_suffix(c, head):
-                matched_head = head
-                break
-        if matched_head is not None:
-            batch_dups.setdefault(id(matched_head), []).append(c)
-        else:
-            unique_todo.append(c)
     prompts = []
-    for c in unique_todo:
+    for c in todo:
         # a label is not a name the game knows: only a name the person gave is passed on
         real = reg.get(c.npc).real_name if c.npc in reg.npcs else None
         with_whom = (f"with {real}" if real else "with a person" if c.npc in reg.npcs
@@ -951,26 +811,20 @@ def run_summaries(reg, vlm_call: Callable[..., Any], game: str, gmap, only=None)
         prompts.append(NPC_SUMMARY_PROMPT.replace("[GAME]", game).replace("[WITH]", with_whom)
                        .replace("[AREA]", _area(reg, gmap, gmap.resolve(c.segment, c.square)[0]))
                        .replace("[TEXT]", c.text[:1500]).replace("[HINT]", hint))
-    out = _replies(vlm_call(texts=prompts, max_new_tokens=1500), len(unique_todo))
-    for c, reply in zip(unique_todo, out):
+    out = _replies(vlm_call(texts=prompts, max_new_tokens=1500), len(todo))
+    for c, reply in zip(todo, out):
         parsed, problem = parse_summary(reply)
         if parsed is None:
             log_warn(f"NPC summary of {c.id} unusable: {problem}")
-            for item in [c, *batch_dups.get(id(c), ())]:
-                item.tries += 1
-                if item.tries >= MAX_TRIES:
-                    item.summarised = True
+            c.tries += 1
+            if c.tries >= MAX_TRIES:
+                c.summarised = True
             continue
-        for item in [c, *batch_dups.get(id(c), ())]:
-            item.summary, item.speaker_name, item.name_type, item.summarised = (
-                parsed["summary"],
-                parsed["name"],
-                parsed["name_type"],
-                True,
-            )
-            item.outcome = "battle" if item.led_to == "battle" else parsed["outcome"]
-            if item.outcome == "battle" and item.npc in reg.npcs and reg.get(item.npc).kind in ("unknown", "person"):
-                reg.get(item.npc).kind = "trainer"
+        c.summary, c.speaker_name, c.name_type, c.summarised = (parsed["summary"], parsed["name"],
+                                                                parsed["name_type"], True)
+        c.outcome = "battle" if c.led_to == "battle" else parsed["outcome"]
+        if c.outcome == "battle" and c.npc in reg.npcs and reg.get(c.npc).kind in ("unknown", "person"):
+            reg.get(c.npc).kind = "trainer"
         reg.stats["summaries"] += 1
 
 

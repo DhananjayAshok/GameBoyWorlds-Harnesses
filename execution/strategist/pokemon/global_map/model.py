@@ -1683,19 +1683,13 @@ class GlobalMap(StrategistArtifact):
                 return True
         return False
 
-    def queue_grown(self, visited_segments: Optional[set] = None) -> None:
+    def queue_grown(self) -> None:
         queued = {entry["segment"] for entry in self.naming_queue}
-        cur_seg = self.resolve(self.segment, (0, 0))[0] if self.current else None
         for si, seg in enumerate(self.segments):
             info = self.info(si)
             if (seg and si not in queued and si not in self.merged_into
                     and self._has_min_observations(si)
                     and (info.name is None or getattr(info, "needs_merge_rename", False))
-                    and (
-                        info.name is None
-                        or si == cur_seg
-                        or (visited_segments is not None and si in visited_segments)
-                    )
                     and self.filled_pixels(si) - info.named_pixels >= RENAME_GROWTH_PIXELS):
                 self.naming_queue.append({"segment": si, "exit": None, "step": self.step, "marker": None,
                                           "reason": "grew"})
