@@ -24,7 +24,7 @@ from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE,
                                                      edge_runs, filter_open_lane_edge_cells, format_path_runs,
                                                      in_bounds, is_boundary_exit_direction, is_corner_wall_closed_unmapped_cell,
                                                      is_on_edge, parse_all_cells, parse_cell, parse_edge_direction, shortest_path,
-                                                     verbalize_edges, warp_cells)
+                                                     tall_grass_cells, verbalize_edges, warp_cells)
 from execution.perception.pokemon.tiles import TileRecognizer, describe_state_screen, verbalize_tiles
 from execution.pokemon.executors import (CombatExecutor, DialogueExecutor, FreeExecutor,
                                          InteractionExecutor, MenuExecutor,
@@ -182,7 +182,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
     MAX_CONTINUATION_REPLANS = 3
     MAX_TOTAL_EXECUTOR_CALLS = 30
     MAX_INTERRUPTION_CHAIN = 6
-    MAX_WILD_MOVE_RESUMES = 2
+    MAX_WILD_MOVE_RESUMES = 3
     WILD_FLEE_INSTRUCTION = "Run away from the wild Pokemon immediately to continue your task."
 
     def __init__(self, task: str, env, game: str, max_steps: int,
@@ -868,6 +868,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         )
         gmap = self._global_map()
         warps = warp_cells(identified=identified, global_map=gmap)
+        grass = tall_grass_cells(identified=identified, global_map=gmap)
         lines = []
         for direction in DIRECTIONS:
             cells = edge_cells(kinds, direction)
@@ -879,7 +880,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 )
                 listed = ", ".join(f"({x}, {y})" for x, y in cells)
                 path = shortest_path(
-                    kinds, (0, 0), open_lane_cells or open_cells or cells, avoid_cells=warps, people=people
+                    kinds,
+                    (0, 0),
+                    open_lane_cells or open_cells or cells,
+                    avoid_cells=warps,
+                    people=people,
+                    grass_cells=grass,
                 )
                 if path:
                     target = path[-1][2]
@@ -890,6 +896,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         prefer_lateral=True,
                         avoid_cells=warps,
                         people=people,
+                        grass_cells=grass,
                     )
                     runs_text = format_path_runs(compress_path(lat_path or path))
                     listed += f" (shortest path to {target}: {runs_text})"
@@ -1697,7 +1704,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
             open_cells, direction, local_kinds, gmap, identified=self._identified, people=people
         )
         candidates = open_lane_cells or open_cells
-        path = shortest_path(local_kinds, (0, 0), candidates, avoid_cells=warps, people=people)
+        grass = tall_grass_cells(identified=self._identified, global_map=gmap)
+        path = shortest_path(
+            local_kinds, (0, 0), candidates, avoid_cells=warps, people=people, grass_cells=grass
+        )
         return path[-1][2] if path else candidates[0]
 
     def _coerce_free_navigation_decision(
@@ -2703,10 +2713,158 @@ class PokemonPlayThroughSupervisor(Supervisor):
             drop_prefix_crops([crop], crops)
         return frame, (crops if crops else pending_crops)
 
-    def _battle_instructions(self, frame, *, direct_from_free_roam: bool = False) -> str:
+    def _deterministic_battle_instructions(
+        self,
+        frame,
+        *,
+        pre_battle_dialogue: Optional[str] = None,
+        from_move_interruption: bool = False,
+    ) -> Optional[str]:
+        if not from_move_interruption:
+            return None
+        if not self._active_pokemon_hp_healthy(frame) or self._active_pokemon_status:
+            return None
+        active_moves = getattr(self.party_state, "active_move_names", None) or {}
+        if not active_moves:
+            return None
+        active_subgoal = getattr(self, "_active_subgoal", None) or ""
+        combined_text = " ".join(
+            str(part)
+            for part in (self._task, self._guidance, active_subgoal, pre_battle_dialogue)
+            if part
+        )
+        if re.search(
+            r"\b(?:gym\s+leader|leader|rival|champion|elite\s+four|executive|boss|captain|elder|master|catch|capture)\b",
+            combined_text,
+            re.IGNORECASE,
+        ):
+            return None
+        zero_slots: set = set()
+        zero_names: set = set()
+        for entry in (self._zero_pp_moves or ()):
+            text = str(entry).strip()
+            if not text:
+                continue
+            m_slot = re.search(r"\bmove\s*([1-4])\b", text, re.IGNORECASE)
+            m_name = re.search(r"\(([A-Z0-9 -]+)\)", text)
+            name_val = m_name.group(1).strip().upper() if m_name else ""
+            if not name_val and not m_slot:
+                name_val = text.upper()
+            if m_slot:
+                zero_slots.add(int(m_slot.group(1)))
+            if name_val:
+                zero_names.add(name_val)
+        non_direct_moves = set(PartyInventoryState.NON_DAMAGING_TM_MOVES) | {
+            "BIDE",
+            "METRONOME",
+            "COUNTER",
+            "MIRROR COAT",
+            "FOCUS ENERGY",
+            "SUBSTITUTE",
+            "REST",
+            "RECOVER",
+            "SOFTBOILED",
+            "MILK DRINK",
+            "SYNTHESIS",
+            "MORNING SUN",
+            "MOONLIGHT",
+            "AMNESIA",
+            "AGILITY",
+            "BARRIER",
+            "ACID ARMOR",
+            "SWORDS DANCE",
+            "MEDITATE",
+            "SHARPEN",
+            "GROWTH",
+            "MINIMIZE",
+            "DOUBLE TEAM",
+            "REFLECT",
+            "LIGHT SCREEN",
+            "MIST",
+            "SAFEGUARD",
+            "HAZE",
+            "CONVERSION",
+            "TRANSFORM",
+            "MIMIC",
+            "SKETCH",
+            "ENCORE",
+            "DISABLE",
+            "SPITE",
+            "PAIN SPLIT",
+            "DESTINY BOND",
+            "PERISH SONG",
+            "MEAN LOOK",
+            "SPIDER WEB",
+            "ATTRACT",
+            "CONFUSE RAY",
+            "SUPERSONIC",
+            "SWEET KISS",
+            "SWAGGER",
+            "THUNDER WAVE",
+            "STUN SPORE",
+            "GLARE",
+            "POISONPOWDER",
+            "POISON GAS",
+            "TOXIC",
+            "SLEEP POWDER",
+            "HYPNOSIS",
+            "SING",
+            "LOVELY KISS",
+            "SPORE",
+            "LEECH SEED",
+        }
+        low_power_hm = set(CombatExecutor.LOW_POWER_UTILITY_HM_MOVES)
+        move_types = getattr(self.party_state, "active_move_types", None) or {}
+        primary_moves: List[Tuple[int, int, str]] = []
+        fallback_moves: List[Tuple[int, str]] = []
+        for slot in sorted(active_moves):
+            m_name = (active_moves.get(slot) or "").strip().upper()
+            if not m_name or slot in zero_slots:
+                continue
+            if any(m_name == zn or m_name.startswith(zn) or zn.startswith(m_name) for zn in zero_names):
+                continue
+            if m_name in non_direct_moves:
+                continue
+            if m_name in low_power_hm:
+                fallback_moves.append((slot, m_name))
+                continue
+            m_type = (move_types.get(slot) or "").strip().upper()
+            is_non_normal = 0 if (m_type and m_type != "NORMAL") else 1
+            is_basic = 1 if m_name in ("SCRATCH", "TACKLE", "POUND") else 0
+            primary_moves.append((is_non_normal + is_basic, slot, m_name))
+        primary_moves.sort()
+        ordered_names = [m_name for _, _, m_name in primary_moves] + [m_name for _, m_name in fallback_moves]
+        if not ordered_names:
+            return None
+        best_move = ordered_names[0]
+        alt_moves = ordered_names[1:]
+        if alt_moves:
+            alt_str = " or ".join(alt_moves[:2])
+            return (
+                f"Defeat the trainer's Pokemon using {best_move} "
+                f"(or {alt_str} if {best_move} is resisted or runs out of PP)."
+            )
+        return f"Defeat the trainer's Pokemon using {best_move}."
+
+    def _battle_instructions(
+        self,
+        frame,
+        *,
+        direct_from_free_roam: bool = False,
+        pre_battle_dialogue: Optional[str] = None,
+        from_move_interruption: bool = False,
+    ) -> str:
         if self._agent_state() == AgentState.IN_BATTLE and is_unrevealed_battle_intro_frame(frame):
             frame, _ = self._settle_battle_intro_frame(frame)
         self._scan_frame_for_party_move_status(frame)
+        if not direct_from_free_roam:
+            det_inst = self._deterministic_battle_instructions(
+                frame,
+                pre_battle_dialogue=pre_battle_dialogue,
+                from_move_interruption=from_move_interruption,
+            )
+            if det_inst is not None:
+                return det_inst
         tips = PLAYTHROUGH_BATTLE_TIPS_BLOCK.replace("[TIPS]", self._tips_text()) if self._battle_tips else ""
         hp_line = self._party_hp_block()
         if hp_line:
@@ -2856,13 +3014,35 @@ class PokemonPlayThroughSupervisor(Supervisor):
             and not self._task_wants_wild_battles()
             and self._active_pokemon_hp_healthy()
         )
+        active_subgoal = getattr(self, "_active_subgoal", None) or ""
+        subgoal_targets_trainer_or_npc = bool(
+            re.search(
+                r"\b(?:trainer|leader|rival|champion|elite\s+four|executive|boss|grunt|rocket|person|people|npc|clerk|nurse|guard|receptionist|captain|professor|elder|guide|battle|defeat|fight|challenge|talk|speak|interact)\b",
+                active_subgoal,
+                re.IGNORECASE,
+            )
+            and not re.search(
+                r"\b(?:defeat\s+or\s+run\s+from\s+any|any\s+(?:wild\s+encounters?\s+or\s+)?trainers?\s+(?:blocking|along))\b",
+                active_subgoal,
+                re.IGNORECASE,
+            )
+        )
+        is_trainer_battle_clear = (
+            action in ("MoveOff", "MoveTo")
+            and not subgoal_targets_trainer_or_npc
+            and handled.get("reason") == "battle_ended"
+            and "in_battle" in state_chain
+            and not self._is_wild_encounter_dialogue(handled.get("dialogue"))
+            and self._active_pokemon_hp_healthy()
+            and (not self._active_pokemon_status or self._status_heal_bag_empty)
+        )
         is_async_dialogue_clear = (
             allow_async_dialogue
             and handled.get("reason") == "dialogue_cleared"
             and "in_battle" not in state_chain
             and "in_menu" not in state_chain
         )
-        if not (is_wild_battle_clear or is_async_dialogue_clear):
+        if not (is_wild_battle_clear or is_trainer_battle_clear or is_async_dialogue_clear):
             return False, None, False
         if action == "Free":
             resumed_arg = current_argument if current_argument is not None else current_task
@@ -3109,7 +3289,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 instructions = (
                     self.WILD_FLEE_INSTRUCTION
                     if is_wild_flee
-                    else self._battle_instructions(frame, direct_from_free_roam=direct_wild_interrupt)
+                    else self._battle_instructions(
+                        frame,
+                        direct_from_free_roam=direct_wild_interrupt,
+                        pre_battle_dialogue=pre_battle_dialogue,
+                        from_move_interruption=from_move_interruption,
+                    )
                 )
                 active_battle_instructions = instructions
                 handled = self._combat(
@@ -4126,7 +4311,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if avoids_tall_grass:
             exit_c = parse_cell(mapped_next_arg)
             if exit_c is not None and in_bounds(exit_c):
-                path_to_exit = shortest_path(after_kinds, (0, 0), [exit_c], people=after_people)
+                path_to_exit = shortest_path(
+                    after_kinds,
+                    (0, 0),
+                    [exit_c],
+                    people=after_people,
+                    grass_cells=tall_grass_cells(identified=after_identified, global_map=gmap),
+                )
                 if path_to_exit is not None:
                     dx_n, dy_n = DIRECTIONS[next_dir]
                     beyond_c = (a_pos[0] + exit_c[0] + dx_n, a_pos[1] + exit_c[1] + dy_n)

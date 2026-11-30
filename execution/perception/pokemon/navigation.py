@@ -1219,6 +1219,33 @@ def is_ledge_roofed_edge_cell(
     return False
 
 
+def tall_grass_cells(
+    identified: Optional[Dict[Tuple[int, int, str], Any]] = None,
+    global_map: Optional[Any] = None,
+) -> set:
+    grass: set = set()
+    if identified:
+        for (x, y, _), tile in identified.items():
+            if in_bounds((x, y)) and getattr(tile, "tag", None) == "tall grass":
+                grass.add((x, y))
+    if (
+        global_map is not None
+        and getattr(global_map, "current", None) is not None
+        and getattr(global_map, "pos", None) is not None
+    ):
+        try:
+            si, (px, py) = global_map.resolve(global_map.segment, global_map.pos)
+            seg = global_map.segments[si] if 0 <= si < len(global_map.segments) else {}
+            for x in X_RANGE:
+                for y in Y_RANGE:
+                    mc = seg.get((px + x, py + y))
+                    if mc is not None and "tall grass" in getattr(mc, "tags", ()):
+                        grass.add((x, y))
+        except Exception:  # noqa: BLE001
+            pass
+    return grass
+
+
 def shortest_path(
     kinds: Dict[Cell, str],
     start: Cell,
@@ -1227,6 +1254,7 @@ def shortest_path(
     avoid_cells: Optional[Collection[Cell]] = None,
     people: Optional[Dict[Cell, str]] = None,
     initial_facing: Optional[str] = None,
+    grass_cells: Optional[Collection[Cell]] = None,
 ) -> Optional[List[Tuple[str, str, Cell]]]:
     goal_set = set(goals)
     if start in goal_set:
@@ -1239,15 +1267,24 @@ def shortest_path(
     dir_rank = {d: i for i, d in enumerate(direction_order)}
     avoid_set = (set(avoid_cells) - goal_set - {start}) if avoid_cells else set()
     los_set = set(trainer_los_cells(kinds, people)) if people else set()
+    grass_set = (set(grass_cells) - {start}) if grass_cells else set()
     start_dir = initial_facing if (initial_facing in DIRECTIONS and not prefer_lateral) else None
-    best: Dict[Tuple[Cell, Optional[str]], Tuple[int, int, int, int, int, int]] = {(start, start_dir): (0, 0, 0, 0, 0, 0)}
-    previous: Dict[Tuple[Cell, Optional[str]], Optional[Tuple[Tuple[Cell, Optional[str]], str, str]]] = {(start, start_dir): None}
+    best: Dict[Tuple[Cell, Optional[str]], Tuple[int, int, int, int, int, int, int, int]] = {
+        (start, start_dir): (0, 0, 0, 0, 0, 0, 0, 0)
+    }
+    previous: Dict[Tuple[Cell, Optional[str]], Optional[Tuple[Tuple[Cell, Optional[str]], str, str]]] = {
+        (start, start_dir): None
+    }
     counter = 0
-    heap: List[Tuple[int, int, int, int, int, int, int, Cell, Optional[str]]] = [(0, 0, 0, 0, 0, 0, 0, start, start_dir)]
+    heap: List[Tuple[int, int, int, int, int, int, int, int, int, Cell, Optional[str]]] = [
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, start, start_dir)
+    ]
     while heap:
-        jumps, avoids, los_hits, steps, turns, first_rank, _, cell, prev_dir = heapq.heappop(heap)
+        jumps, avoids, los_hits, eff_steps, grass_hits, steps, turns, first_rank, _, cell, prev_dir = heapq.heappop(heap)
         state = (cell, prev_dir)
-        if (jumps, avoids, los_hits, steps, turns, first_rank) > best.get(state, (jumps + 1, 0, 0, 0, 0, 0)):
+        if (jumps, avoids, los_hits, eff_steps, grass_hits, steps, turns, first_rank) > best.get(
+            state, (jumps + 1, 0, 0, 0, 0, 0, 0, 0)
+        ):
             continue
         if cell in goal_set:
             path = []
@@ -1275,16 +1312,21 @@ def shortest_path(
             step_avoid = int((nxt in avoid_set and nxt not in goal_set) or (landing in avoid_set and landing not in goal_set))
             n_avoids = avoids + step_avoid
             n_los = los_hits + (1 if landing in los_set else 0)
+            n_grass = grass_hits + (1 if landing in grass_set else 0)
             n_steps = steps + 1
+            n_eff_steps = n_steps + n_grass
             n_turns = turns + (1 if (prev_dir is not None and direction != prev_dir) else 0)
             rank = dir_rank[direction] if cell == start else first_rank
-            cost = (n_jumps, n_avoids, n_los, n_steps, n_turns, rank)
+            cost = (n_jumps, n_avoids, n_los, n_eff_steps, n_grass, n_steps, n_turns, rank)
             next_state = (landing, direction)
-            if cost < best.get(next_state, (n_jumps + 1, 0, 0, 0, 0, 0)):
+            if cost < best.get(next_state, (n_jumps + 1, 0, 0, 0, 0, 0, 0, 0)):
                 best[next_state] = cost
                 previous[next_state] = (state, direction, move)
                 counter += 1
-                heapq.heappush(heap, (n_jumps, n_avoids, n_los, n_steps, n_turns, rank, counter, landing, direction))
+                heapq.heappush(
+                    heap,
+                    (n_jumps, n_avoids, n_los, n_eff_steps, n_grass, n_steps, n_turns, rank, counter, landing, direction),
+                )
     return None
 
 
@@ -2862,6 +2904,7 @@ def verbalize_edges(
     global_map: Optional[Any] = None,
 ) -> str:
     warps = warp_cells(identified=identified, global_map=global_map)
+    grass = tall_grass_cells(identified=identified, global_map=global_map)
     lines = []
     for direction in DIRECTIONS:
         cells = edge_cells(kinds, direction)
@@ -2870,7 +2913,9 @@ def verbalize_edges(
                 cells, direction, kinds, global_map=global_map, identified=identified, people=people
             )
             listed = ", ".join(f"({x}, {y})" for x, y in cells)
-            path = shortest_path(kinds, (0, 0), open_cells or cells, avoid_cells=warps, people=people)
+            path = shortest_path(
+                kinds, (0, 0), open_cells or cells, avoid_cells=warps, people=people, grass_cells=grass
+            )
             if path:
                 target = path[-1][2]
                 lat_path = shortest_path(
@@ -2880,6 +2925,7 @@ def verbalize_edges(
                     prefer_lateral=True,
                     avoid_cells=warps,
                     people=people,
+                    grass_cells=grass,
                 )
                 runs_text = format_path_runs(compress_path(lat_path or path))
                 listed += f" (shortest path to {target}: {runs_text})"
@@ -2946,7 +2992,13 @@ def describe_target_reachability(
                 "cannot be triggered or interacted with from this path]"
             )
         return " [no walkable approach tile adjacent on current screen]"
-    path = shortest_path(kinds, (0, 0), goals, people=people)
+    path = shortest_path(
+        kinds,
+        (0, 0),
+        goals,
+        people=people,
+        grass_cells=tall_grass_cells(identified=identified),
+    )
     if path is not None:
         if not path:
             if abs(target[0]) + abs(target[1]) == 2:

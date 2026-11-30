@@ -70,7 +70,7 @@ from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE,
                                                      is_ledge_roofed_edge_cell, is_on_edge, parse_all_cells,
                                                      parse_avoided_cells, parse_cell, parse_edge_direction,
                                                      resolve_interaction_target_and_constraints, shortest_path,
-                                                     verbalize_edges, warp_cells)
+                                                     tall_grass_cells, verbalize_edges, warp_cells)
 from execution.executor_action import coords_to_string
 from execution.pokemon.executor_actions import CheckInteractionAction
 from execution.report import EnvironmentStepRecord, ExecutorVLMCallRecord
@@ -916,9 +916,14 @@ class InteractionExecutor(PolicyExecutor):
             if people
             else None
         )
-        path = shortest_path(kinds, (0, 0), goals, avoid_cells=avoid, people=people_for_los, initial_facing=cur_facing)
+        grass = tall_grass_cells(identified=self.identified, global_map=gmap)
+        path = shortest_path(
+            kinds, (0, 0), goals, avoid_cells=avoid, people=people_for_los, initial_facing=cur_facing, grass_cells=grass
+        )
         if (path is None or len(path) > self.MAX_ALIGN_STEPS) and non_goal_adjacent:
-            path = shortest_path(kinds, (0, 0), goals, avoid_cells=base_avoid, people=people_for_los, initial_facing=cur_facing)
+            path = shortest_path(
+                kinds, (0, 0), goals, avoid_cells=base_avoid, people=people_for_los, initial_facing=cur_facing, grass_cells=grass
+            )
         if path is None or len(path) > self.MAX_ALIGN_STEPS:
             return None
         if not path:
@@ -1768,6 +1773,7 @@ class GridMoveExecutor(PolicyExecutor):
             max_cutscene_wait=MOVE_MAX_CUTSCENE_WAIT,
             post_motion_wait=MOVE_POST_MOTION_WAIT,
             post_warp_banner_wait=MOVE_POST_WARP_BANNER_WAIT,
+            stop_on_overlay=True,
             include_top_box=False,
             record_dialogue_settled=False,
             respect_last_settled=True,
@@ -2051,6 +2057,9 @@ class GridMoveExecutor(PolicyExecutor):
         except Exception:  # noqa: BLE001
             return None
 
+    def _grass_cells_now(self) -> set:
+        return tall_grass_cells(identified=self.identified, global_map=getattr(self._env, "_map", None))
+
     def _walk(self, goals: Dict[Tuple[int, int], Optional[str]], prefer_lateral: bool = False) -> Optional[int]:
         current_goals = dict(goals)
         current_avoid = {c for c in parse_avoided_cells(self._task) if in_bounds(c)} | warp_cells(
@@ -2068,6 +2077,7 @@ class GridMoveExecutor(PolicyExecutor):
                 avoid_cells=current_avoid,
                 people=people,
                 initial_facing=cur_facing,
+                grass_cells=self._grass_cells_now(),
             )
             if path is None:
                 if reroutes > 0:
@@ -2168,6 +2178,7 @@ class GridMoveExecutor(PolicyExecutor):
                                 avoid_cells=shifted_avoid,
                                 people=self._people_now(),
                                 initial_facing=getattr(self._env, "facing", None),
+                                grass_cells=self._grass_cells_now(),
                             ) is not None:
                                 current_goals = shifted_goals
                                 current_avoid = shifted_avoid
@@ -2657,12 +2668,18 @@ class OffScreenMoveExecutor(GridMoveExecutor):
                     preferred = safe_explicit or open_cells
                 else:
                     preferred = candidate_explicit or open_cells or on_edge_coords
-            path = shortest_path(self.cell_kinds, (0, 0), preferred, avoid_cells=path_avoid, people=people)
+            grass = self._grass_cells_now()
+            path = shortest_path(
+                self.cell_kinds, (0, 0), preferred, avoid_cells=path_avoid, people=people, grass_cells=grass
+            )
             if path is None and open_cells:
-                path = shortest_path(self.cell_kinds, (0, 0), open_cells, avoid_cells=path_avoid, people=people)
+                path = shortest_path(
+                    self.cell_kinds, (0, 0), open_cells, avoid_cells=path_avoid, people=people, grass_cells=grass
+                )
             target = path[-1][2] if path else preferred[0]
             return direction, target
 
+        grass = self._grass_cells_now()
         if len(coords) == 1:
             waypoint = coords[0]
             if self.cell_kinds.get(waypoint) in (WALKABLE, LEDGE, LEDGE_LEFT):
@@ -2677,7 +2694,9 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         unreached_edge_coords = [c for c in coords if is_on_edge(c, direction)]
         if unreached_edge_coords and (open_cells or forward_cells or cells):
             candidates = open_cells or forward_cells or cells
-            path = shortest_path(self.cell_kinds, (0, 0), candidates, avoid_cells=path_avoid, people=people)
+            path = shortest_path(
+                self.cell_kinds, (0, 0), candidates, avoid_cells=path_avoid, people=people, grass_cells=grass
+            )
             if path:
                 return direction, path[-1][2]
 
@@ -2687,11 +2706,15 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         if len(runs) == 1:
             run = runs[0]
             if is_bare_direction or len(run) <= self.MAX_DETERMINISTIC_CORRIDOR_WIDTH:
-                path = shortest_path(self.cell_kinds, (0, 0), run, avoid_cells=path_avoid, people=people)
+                path = shortest_path(
+                    self.cell_kinds, (0, 0), run, avoid_cells=path_avoid, people=people, grass_cells=grass
+                )
                 target = path[-1][2] if path else run[0]
                 return direction, target
         elif open_cells and (is_bare_direction or not coords):
-            path = shortest_path(self.cell_kinds, (0, 0), open_cells, avoid_cells=path_avoid, people=people)
+            path = shortest_path(
+                self.cell_kinds, (0, 0), open_cells, avoid_cells=path_avoid, people=people, grass_cells=grass
+            )
             if path:
                 return direction, path[-1][2]
         return None
@@ -2808,18 +2831,24 @@ Location: <(x, y) or Not Found>
                 if adjacent_open:
                     target = min(adjacent_open, key=lambda c: (abs(c[axis] - target[axis]), abs(c[axis])))
                 elif not has_offscreen_continuation(gmap, target, direction):
-                    safe_open_path = shortest_path(self.cell_kinds, (0, 0), open_cells, people=people)
+                    safe_open_path = shortest_path(
+                        self.cell_kinds, (0, 0), open_cells, people=people, grass_cells=self._grass_cells_now()
+                    )
                     if safe_open_path:
                         target = safe_open_path[-1][2]
                     else:
                         target = min(open_cells, key=lambda c: (abs(c[axis] - target[axis]), abs(c[axis])))
-                elif not re.search(r"(?:ledge|jump)", self._task, re.IGNORECASE):
-                    target_path = shortest_path(self.cell_kinds, (0, 0), [target], people=people)
+                elif not re.search(r"\b(?:ledge|jump)\b", self._task, re.IGNORECASE):
+                    target_path = shortest_path(
+                        self.cell_kinds, (0, 0), [target], people=people, grass_cells=self._grass_cells_now()
+                    )
                     target_is_trap = is_ledge_roofed_edge_cell(target, direction, self.cell_kinds) or bool(
                         target_path and any(m == "jump" for _, m, _ in target_path)
                     )
                     if target_is_trap:
-                        safe_open_path = shortest_path(self.cell_kinds, (0, 0), open_cells, people=people)
+                        safe_open_path = shortest_path(
+                            self.cell_kinds, (0, 0), open_cells, people=people, grass_cells=self._grass_cells_now()
+                        )
                         if safe_open_path:
                             target = safe_open_path[-1][2]
         initial_cells = edge_cells(self.cell_kinds, direction)
@@ -2888,6 +2917,7 @@ Location: <(x, y) or Not Found>
                         prefer_lateral=True,
                         avoid_cells=fb_avoid,
                         people=self._people_now(),
+                        grass_cells=self._grass_cells_now(),
                     )
                     if fb_path is not None:
                         rel_fb = fb_path[-1][2]
@@ -7510,6 +7540,7 @@ class _DialogueSettlingExecutor(PolicyExecutor):
             max_cutscene_wait=DIALOGUE_MAX_CUTSCENE_WAIT,
             post_motion_wait=DIALOGUE_POST_MOTION_WAIT,
             post_warp_banner_wait=DIALOGUE_POST_WARP_BANNER_WAIT,
+            stop_on_overlay=True,
             include_top_box=True,
             record_dialogue_settled=True,
         )
