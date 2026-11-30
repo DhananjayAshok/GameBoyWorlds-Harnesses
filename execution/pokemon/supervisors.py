@@ -23,7 +23,7 @@ from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE,
                                                      approach_cells, boundary_exit_direction, cell_kinds, compress_path, edge_cells,
                                                      edge_runs, filter_open_lane_edge_cells, format_path_runs,
                                                      in_bounds, is_boundary_exit_direction, is_corner_wall_closed_unmapped_cell,
-                                                     is_on_edge, parse_all_cells, parse_cell, parse_edge_direction, shortest_path,
+                                                     is_on_edge, parse_all_cells, parse_avoided_cells, parse_cell, parse_edge_direction, shortest_path,
                                                      tall_grass_cells, verbalize_edges, warp_cells)
 from execution.perception.pokemon.tiles import TileRecognizer, describe_state_screen, verbalize_tiles
 from execution.pokemon.executors import (CombatExecutor, DialogueExecutor, FreeExecutor,
@@ -3731,8 +3731,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     interacted_here.add(r_pos)
             except Exception:  # noqa: BLE001
                 pass
-        if not interacted_here:
-            return None
         npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
         if npc_reg is not None and hasattr(npc_reg, "map_people"):
             try:
@@ -3747,12 +3745,31 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     continue
                 if not any(abs(m.square[0] - ts[0]) + abs(m.square[1] - ts[1]) <= 1 for ts in talked_squares):
                     return None
+        elif not interacted_here:
+            return None
         doors_here = gmap.reachable_door_list(cur_seg)
         unentered_doors = [d for d in doors_here if d.get("leads_to") is None and d.get("cells")]
         entered_doors = [
             d for d in doors_here
             if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] == s_seg and d.get("cells")
         ]
+        other_entered_doors = [
+            d for d in doors_here
+            if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] != s_seg and d.get("cells")
+        ]
+        if not interacted_here and not (len(doors_here) == 2 and len(unentered_doors) == 0 and len(other_entered_doors) == 1):
+            return None
+        if len(doors_here) == 2 and len(unentered_doors) == 0 and len(other_entered_doors) == 1:
+            target_cell = min(
+                other_entered_doors[0]["cells"],
+                key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]),
+            )
+            rel_c = (target_cell[0] - cur_pos[0], target_cell[1] - cur_pos[1])
+            self._auto_appended_small_building_exit = True
+            return (
+                f"The player has walked across the room to the outgoing doorway at {rel_c} "
+                f"(area coordinate {target_cell}) and exited into the area beyond."
+            )
         if len(doors_here) == 2 and len(unentered_doors) == 1:
             target_cell = min(
                 unentered_doors[0]["cells"],
@@ -3968,23 +3985,30 @@ class PokemonPlayThroughSupervisor(Supervisor):
         after_kinds: Dict[Tuple[int, int], str],
         after_people: Optional[Dict[Tuple[int, int], str]],
         subgoal: str,
+        *,
+        b_pos: Optional[Tuple[int, int]] = None,
+        subgoal_index: int = 0,
     ) -> Tuple[Optional[str], int, bool]:
         from execution.strategist.pokemon.global_map.routes import _snap, path_in_segment, walked_squares
         from execution.strategist.pokemon.global_map.text import project_route_next_leg
 
         doors = list(gmap.reachable_door_list(a_seg) or [])
-        plan_text = " ".join(self.plan) if self.plan else ""
-        raw_context = f"{self._task or ''} {self._guidance or ''} {subgoal or ''} {plan_text}"
+        rem_plan_text = " ".join(self.plan[subgoal_index:]) if self.plan else ""
+        raw_context = f"{self._task or ''} {self._guidance or ''} {subgoal or ''} {rem_plan_text}"
         combined = self._normalize_ascii_text(raw_context)
-        subgoal_and_task = self._normalize_ascii_text(f"{self._task or ''} {subgoal or ''} {plan_text}")
+        active_subgoal_text = self._normalize_ascii_text(f"{subgoal or ''} {rem_plan_text}")
+        subgoal_and_task = self._normalize_ascii_text(
+            f"{subgoal or ''} {rem_plan_text}" if self.plan else f"{self._task or ''} {subgoal or ''}"
+        )
         mentioned_coords = set(parse_all_cells(raw_context))
+        avoided_coords = set(parse_avoided_cells(f"{self._task or ''} {self._guidance or ''} {subgoal or ''} {rem_plan_text}"))
         task_coords = set(parse_all_cells(f"{self._task or ''} {self._guidance or ''}"))
         start_seg = gmap.resolve(self._start_place[0], self._start_place[1])[0] if self._start_place is not None else None
         start_pos = gmap.resolve(self._start_place[0], self._start_place[1])[1] if self._start_place is not None else None
         seg_blocked = self._current_segment_blocked_moves()
         walked = walked_squares(gmap, a_seg)
         candidates: List[Tuple[int, int, str]] = []
-        target_reached_on_screen = False
+        best_reached_priority = 4
         stop_words = {"area", "the", "and", "overworld", "interior", "floor"}
         door_goal_cells = []
         for door in doors:
@@ -3999,6 +4023,21 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if (start_seg == a_seg and start_pos is not None)
                 else None
             )
+            if (
+                (dx, dy) in avoided_coords
+                or goal_cell in avoided_coords
+                or (
+                    rel_start is not None
+                    and any(abs(rel_start[0] - ac[0]) + abs(rel_start[1] - ac[1]) <= 1 for ac in avoided_coords)
+                )
+            ):
+                continue
+            if (
+                b_pos is not None
+                and abs(goal_cell[0] - b_pos[0]) + abs(goal_cell[1] - b_pos[1]) <= 2
+                and abs(dx) + abs(dy) > abs(goal_cell[0] - b_pos[0]) + abs(goal_cell[1] - b_pos[1])
+            ):
+                continue
             coord_matched = (
                 (dx, dy) in mentioned_coords
                 or (rel_start is not None and rel_start in mentioned_coords)
@@ -4028,6 +4067,31 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         w for w in re.findall(r"[a-z0-9]+", label)
                         if len(w) >= 3 and w not in stop_words
                     ]
+                    specific_words = [
+                        w for w in primary_words
+                        if w not in {"city", "town", "route", "island", "building", "house", "room"}
+                    ] or primary_words
+                    is_pass_by_only = bool(
+                        specific_words
+                        and re.search(
+                            r"\b(?:past|beyond|from|outside|after|avoid(?:ing)?|do\s+not\s+(?:re-?)?enter)\s+(?:the\s+)?"
+                            + r"(?:\w+\s+){0,3}"
+                            + re.escape(specific_words[-1])
+                            + r"\b",
+                            active_subgoal_text or subgoal_and_task,
+                            re.IGNORECASE,
+                        )
+                        and not re.search(
+                            r"\b(?:enter(?:ed)?|into|toward|to\s+the|reach(?:ed)?|inside)\s+(?:the\s+)?"
+                            + r"(?:\w+\s+){0,3}"
+                            + re.escape(specific_words[-1])
+                            + r"\b",
+                            active_subgoal_text or subgoal_and_task,
+                            re.IGNORECASE,
+                        )
+                    )
+                    if is_pass_by_only:
+                        continue
                     if primary_words and all(w in subgoal_and_task for w in primary_words):
                         priority = 1
                     elif primary_words and any(w in subgoal_and_task for w in primary_words):
@@ -4042,7 +4106,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 continue
             if (dx, dy) == (0, 0):
                 if priority in (0, 1):
-                    target_reached_on_screen = True
+                    best_reached_priority = min(best_reached_priority, priority)
                 continue
             on_screen_blocked = False
             if in_bounds((dx, dy)):
@@ -4053,7 +4117,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 )
                 if goals and shortest_path(after_kinds, (0, 0), goals, people=after_people) is not None:
                     if priority in (0, 1):
-                        target_reached_on_screen = True
+                        best_reached_priority = min(best_reached_priority, priority)
                     continue
                 on_screen_blocked = True
             snapped = _snap(gmap, a_seg, goal_cell, walked)
@@ -4083,7 +4147,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     continue
                 dx, dy = cand_goal[0] - a_pos[0], cand_goal[1] - a_pos[1]
                 if (dx, dy) == (0, 0):
-                    target_reached_on_screen = True
+                    best_reached_priority = min(best_reached_priority, 0)
                     continue
                 if in_bounds((dx, dy)):
                     goals = (
@@ -4092,7 +4156,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         else list(approach_cells(after_kinds, (dx, dy), identified=self._identified, people=after_people))
                     )
                     if goals and shortest_path(after_kinds, (0, 0), goals, people=after_people) is not None:
-                        target_reached_on_screen = True
+                        best_reached_priority = min(best_reached_priority, 0)
                         continue
                 snapped = _snap(gmap, a_seg, cand_goal, walked)
                 if snapped is None:
@@ -4109,14 +4173,17 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if n_leg and n_leg.startswith("MoveOff("):
                     candidates.append((0, len(found[1]), n_leg[len("MoveOff("):-1]))
 
-        if target_reached_on_screen and (not candidates or candidates[0][0] >= 1):
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        target_reached_on_screen = best_reached_priority <= 1 and (
+            not candidates or candidates[0][0] >= best_reached_priority
+        )
+        if target_reached_on_screen:
             return None, 0, True
         if not candidates:
-            return None, 4, target_reached_on_screen
-        candidates.sort(key=lambda item: (item[0], item[1]))
+            return None, 4, False
         if len(candidates) > 1 and candidates[0][0] == candidates[1][0] and candidates[0][2] != candidates[1][2]:
-            return None, candidates[0][0], target_reached_on_screen
-        return candidates[0][2], candidates[0][0], target_reached_on_screen
+            return None, candidates[0][0], False
+        return candidates[0][2], candidates[0][0], False
 
     def _projected_door_route_next_leg(
         self,
@@ -4174,6 +4241,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         move_dir = parse_edge_direction(task)
         if move_dir not in DIRECTIONS:
             return None
+        opposite_dir = {"up": "down", "down": "up", "left": "right", "right": "left"}[move_dir]
 
         after_frame = self._current_frame()
         if self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
@@ -4211,7 +4279,14 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         return None
 
         door_arg, door_priority, target_reached_on_screen = self._projected_route_destination_info(
-            gmap, a_seg, a_pos, after_kinds, after_people, movement_window_text
+            gmap,
+            a_seg,
+            a_pos,
+            after_kinds,
+            after_people,
+            movement_window_text,
+            b_pos=b_pos,
+            subgoal_index=subgoal_index,
         )
         if target_reached_on_screen:
             return None

@@ -307,7 +307,7 @@ def settle_overworld_free_roam(
     saw_overlay_or_fade = False
     saw_emote_or_dialogue = False
     saw_activity = False
-    pure_move_settle = not record_dialogue_settled and not stop_on_overlay
+    pure_move_settle = not record_dialogue_settled and not include_top_box
     seen_frames: List[np.ndarray] = []
 
     def _is_overlay(fr) -> bool:
@@ -1673,7 +1673,7 @@ LOCATION_FAIL_CODES = (MOVE_TARGET_NOT_FOUND, MOVE_TARGET_AMBIGUOUS, MOVE_BAD_LO
 MOVE_SETTLE_WAIT = 2
 MOVE_MAX_CUTSCENE_WAIT = 30
 MOVE_POST_MOTION_WAIT = 5
-MOVE_POST_WARP_BANNER_WAIT = 6
+MOVE_POST_WARP_BANNER_WAIT = 2
 
 GRID_DESCRIPTION = """The screen is a grid of cells. The player is at (0, 0). x increases to the right, from -4 at the left edge to 5 at the right edge. y increases upward, from 4 at the top edge to -4 at the bottom edge."""
 
@@ -2340,8 +2340,6 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
             if not self._is_usable_target_cell(target, people=self._people_now()):
                 return self._fail(MOVE_BAD_LOCATION, "bad_location", f"Unusable location {location!r}")
         self.target_cell = target
-        if target == (0, 0):
-            return MOVE_OK
         gmap = getattr(self._env, "_map", None)
         side_door_dir = None
         if gmap is not None and getattr(gmap, "pos", None) is not None and hasattr(gmap, "side_gatehouse_step_direction"):
@@ -2351,7 +2349,7 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
             except Exception:  # noqa: BLE001
                 side_door_dir = None
         exit_dir = None
-        if self.cell_kinds.get(target) == WALKABLE:
+        if target == (0, 0) or self.cell_kinds.get(target) == WALKABLE:
             exit_dir = boundary_exit_direction(
                 self.cell_kinds, self.identified, target, global_map=gmap
             )
@@ -2364,10 +2362,15 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
                 return self._fail(MOVE_NO_PATH, "no_path", f"Nothing walkable next to the target at {target}")
             if side_door_dir is not None:
                 exit_dir = side_door_dir
+        if target == (0, 0) and exit_dir is None:
+            return MOVE_OK
         before_walk_place = self._current_map_place()
-        code = self._walk(goals)
-        if code is not None:
-            return code
+        if target == (0, 0):
+            self._begin_scripted(f"step {exit_dir} at {target}")
+        else:
+            code = self._walk(goals)
+            if code is not None:
+                return code
         if (
             exit_dir is not None
             and not self._has_warped_since(before_walk_place)
@@ -2487,7 +2490,7 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         return kinds
 
     def _task_targets_warp(self) -> bool:
-        warp_pat = r"\b(?:ladder|stair(?:s|case)?|door(?:way)?|entrance|exit|elevator|warp)\b"
+        warp_pat = r"\b(?:ladder|stair(?:s|case)?|door(?:way)?|entrance|exit|elevator|warp|gate(?:house)?)\b"
         if re.search(warp_pat, self._task or "", re.IGNORECASE):
             return True
         if self._subgoal and re.search(warp_pat, self._subgoal, re.IGNORECASE):
@@ -2944,6 +2947,7 @@ Location: <(x, y) or Not Found>
         target_run = next((r for r in initial_edge_runs if target in r), [target])
         self.target_cell = target
         initial_frame = self._get_state()["core"]["current_frame"]
+        before_walk_place = self._current_map_place()
         use_prefer_lateral = getattr(self._env, "facing", None) != direction
         code = self._walk({target: None}, prefer_lateral=use_prefer_lateral)
         if code == MOVE_BLOCKED:
@@ -3021,12 +3025,38 @@ Location: <(x, y) or Not Found>
                             code = None
         if code is not None:
             return code
+        if self._has_warped_since(before_walk_place):
+            state = self._settle_free_roam()
+            if self._last_terminated:
+                return self._fail(MOVE_TERMINATED, "terminated")
+            if self._last_truncated:
+                return self._fail(MOVE_TRUNCATED, "truncated")
+            interrupted = self._check_post_settle_interruption(state, f"after warping at {target}")
+            if interrupted is not None:
+                return interrupted
+            self.report.termination_reason = "left_screen"
+            self.report.notes = f"Walked to {target} and stepped off the screen {direction}"
+            return MOVE_OK
         after_walk_frame = self._get_state()["core"]["current_frame"]
         scrolled_to_edge = self._steps_taken > 0 and (
             self._screen_scrolled_along(initial_frame, after_walk_frame, direction)
             or self._at_exterior_boundary(direction)
         )
         can_step = self._can_step_from_current(direction)
+        if can_step is False and self._task_targets_warp():
+            live_kinds_mat, live_id_mat = self._live_perception()
+            if (
+                live_kinds_mat is not None
+                and boundary_exit_direction(
+                    live_kinds_mat,
+                    live_id_mat,
+                    (0, 0),
+                    preferred=direction,
+                    global_map=getattr(self._env, "_map", None),
+                )
+                == direction
+            ):
+                can_step = True
         if can_step is False:
             dx_dir, dy_dir = DIRECTIONS[direction]
             step_cell = (dx_dir, dy_dir)
@@ -3113,6 +3143,26 @@ Location: <(x, y) or Not Found>
                 self.report.notes = f"Walked to {target} at the {direction} boundary"
                 return MOVE_OK
             return code
+        if (
+            self._task_targets_warp()
+            and not self._has_warped_since(before_walk_place)
+            and self._get_state()["pokemon_core"]["agent_state"] == AgentState.FREE_ROAM
+        ):
+            live_kinds_after, live_id_after = self._live_perception()
+            if (
+                live_kinds_after is not None
+                and boundary_exit_direction(
+                    live_kinds_after,
+                    live_id_after,
+                    (0, 0),
+                    preferred=direction,
+                    global_map=getattr(self._env, "_map", None),
+                )
+                == direction
+            ):
+                post_code = self._step(direction, 1)
+                if post_code is not None and post_code != MOVE_BLOCKED:
+                    return post_code
         state = self._settle_free_roam()
         if self._last_terminated:
             return self._fail(MOVE_TERMINATED, "terminated")

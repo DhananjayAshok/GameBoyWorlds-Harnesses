@@ -2800,7 +2800,7 @@ def _is_known_map_exit_cell(global_map: Optional[Any], cell: Cell) -> Tuple[bool
                         if pc is not None and getattr(pc, "hashes", None) == mc_hashes:
                             matched_warp = True
                             break
-        if not matched_warp and cell != (0, 0) and getattr(info, "kind", None) != "cave":
+        if not matched_warp and getattr(info, "kind", None) != "cave":
             mc = seg.get(abs_cell)
             if mc is not None and "entrance" in getattr(mc, "tags", ()):
                 for p in labels:

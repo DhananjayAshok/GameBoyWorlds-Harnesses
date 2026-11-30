@@ -761,6 +761,34 @@ def _leads_to_description(gmap: GlobalMap, leads_to: int) -> str:
             rem_parts.append(f"{p_cnt} untalked-to {'person' if p_cnt == 1 else 'people'}")
         if rem_parts:
             return f"leads to {label} (not fully explored: {', '.join(rem_parts)} inside)"
+    cur_seg = gmap.resolve(gmap.segment, (0, 0))[0]
+    if gmap.info(target_seg).kind not in ("outdoors", "cave") and not gmap.frontier(target_seg):
+        t_doors = gmap.reachable_door_list(target_seg)
+        if len(t_doors) == 2:
+            d_from = [
+                d for d in t_doors
+                if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] == cur_seg and d.get("cells")
+            ]
+            d_to = [
+                d for d in t_doors
+                if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] != cur_seg and d.get("cells")
+            ]
+            if len(d_from) == 1 and len(d_to) == 1:
+                c_from = d_from[0]["cells"][0]
+                c_to = d_to[0]["cells"][0]
+                cdx, cdy = c_to[0] - c_from[0], c_to[1] - c_from[1]
+                c_steps = abs(cdx) + abs(cdy)
+                if 1 <= c_steps <= 14:
+                    c_dir = (
+                        ("right" if cdx > 0 else "left")
+                        if abs(cdx) >= abs(cdy)
+                        else ("up" if cdy > 0 else "down")
+                    )
+                    other_lbl = gmap.area_label(d_to[0]["leads_to"])
+                    return (
+                        f"leads to {label}, fully explored "
+                        f"(pass-through corridor: {c_steps} moves {c_dir} across room to exit doorway -> {other_lbl})"
+                    )
     if gmap.info(leads_to).explored is not None and not gmap.frontier(leads_to):
         return f"leads to {label}, fully explored"
     return f"leads to {label}"

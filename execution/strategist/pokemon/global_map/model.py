@@ -2825,7 +2825,7 @@ class GlobalMap(StrategistArtifact):
         for si in range(len(self.segments)):
             if si == self.segment or si in self.merged_into or not self.segments[si]:
                 continue
-            if self._has_min_observations(si) or self._has_door_warp(si):
+            if self._has_min_observations(si):
                 continue
             if self.info(si).name is not None and len(self.visits[si]) > 1:
                 continue
@@ -2835,6 +2835,13 @@ class GlobalMap(StrategistArtifact):
             t_min, t_max = min(si_steps), max(si_steps)
             before = [(t, s, p) for t, s, p in self.trail if s != si and t < t_min]
             after = [(t, s, p) for t, s, p in self.trail if s != si and t > t_max]
+            unwarped_exit_after = bool(
+                after
+                and t_max - t_min <= 2
+                and not any(self.resolve(w[1], w[2])[0] == si for w in self.warps)
+            )
+            if self._has_door_warp(si) and not unwarped_exit_after:
+                continue
             target_sp = (after[0][1], after[0][2]) if after else ((before[-1][1], before[-1][2]) if before else None)
             if target_sp is None:
                 continue
@@ -5387,6 +5394,69 @@ class GlobalMap(StrategistArtifact):
                     "wall_cells": wall_cells,
                     "direction": step_dir,
                 })
+        for x0, ry in sorted(seg):
+            road_cells = [(x0, ry), (x0 + 1, ry)]
+            if tuple(road_cells) in seen_road:
+                continue
+            wall_cells = [(x0, ry - 1), (x0 + 1, ry - 1)]
+            if not all(
+                rc in seg
+                and seg[rc].kind == WALKABLE
+                and not is_door(seg[rc])
+                and rc not in blocked_targets
+                for rc in road_cells
+            ):
+                continue
+            if all("down" in seg_moves.get(rc, ()) for rc in road_cells):
+                continue
+            rc0 = seg[road_cells[0]]
+            rc1 = seg[road_cells[1]]
+            if not (
+                rc0.hashes
+                and rc0.hashes == rc1.hashes
+                and len(rc0.hashes) == 4
+                and None not in rc0.hashes
+                and len(set(rc0.hashes)) == 1
+            ):
+                continue
+            w_adj = seg.get((x0 - 1, ry))
+            e_adj = seg.get((x0 + 2, ry))
+            if (w_adj is not None and w_adj.hashes == rc0.hashes) or (e_adj is not None and e_adj.hashes == rc0.hashes):
+                continue
+            n0 = seg.get((x0, ry + 1))
+            n1 = seg.get((x0 + 1, ry + 1))
+            if not (
+                n0 is not None
+                and n0.kind == WALKABLE
+                and n0.hashes != rc0.hashes
+                and n1 is not None
+                and n1.kind == WALKABLE
+                and n1.hashes != rc0.hashes
+            ):
+                continue
+            s_row1 = [(x, ry - 1) for x in (x0 - 1, x0, x0 + 1, x0 + 2)]
+            s_row2 = [(x, ry - 2) for x in (x0 - 1, x0, x0 + 1, x0 + 2)]
+            if not (
+                all(_is_obstacle_wall(b) and "ground" not in seg[b].tags for b in s_row1)
+                and all(_is_obstacle_wall(b) and "ground" not in seg[b].tags for b in s_row2)
+            ):
+                continue
+            if not all(
+                seg[(x, ry - 1)].hashes
+                and seg[(x, ry - 2)].hashes
+                and len(seg[(x, ry - 1)].hashes) == 4
+                and len(seg[(x, ry - 2)].hashes) == 4
+                and len(set(seg[(x, ry - 1)].hashes)) > 1
+                and seg[(x, ry - 1)].hashes[2:4] == seg[(x, ry - 2)].hashes[0:2]
+                for x in (x0, x0 + 1)
+            ):
+                continue
+            seen_road.add(tuple(road_cells))
+            doorways.append({
+                "road_cells": road_cells,
+                "wall_cells": wall_cells,
+                "direction": "down",
+            })
         return doorways
 
     def side_gatehouse_step_direction(self, cell: Cell, segment: Optional[int] = None) -> Optional[str]:
