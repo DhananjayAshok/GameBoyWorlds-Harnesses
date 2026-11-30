@@ -608,7 +608,7 @@ class NPCRegistry(StrategistArtifact):
             self.tagged_squares[(gmap.segment, pos)] = False
         if (rseg_now, rpos_now) in self.tagged_squares:
             self.tagged_squares[(rseg_now, rpos_now)] = False
-        live_npc_ids = set(self._live.values())
+        live_npc_ids = set((self._last_people or {}).values())
         for npc in self.live_npcs():
             if npc.id in live_npc_ids or npc.conversations:
                 continue

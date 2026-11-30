@@ -393,7 +393,7 @@ def settle_overworld_free_roam(
         )
         if screen_wide:
             saw_overlay_or_fade = True
-        if ignore_localized_motion and not overlay_or_emote_now and not screen_wide and not saw_emote_or_dialogue and not saw_fade:
+        if ignore_localized_motion and not overlay_or_emote_now and not screen_wide and not saw_emote_or_dialogue:
             frame_changing = False
         if (
             stage_now
@@ -1878,6 +1878,7 @@ class GridMoveExecutor(PolicyExecutor):
             include_top_box=False,
             record_dialogue_settled=False,
             respect_last_settled=True,
+            ignore_localized_motion=True,
             settle_menu_fn=self._settle_menu_state,
         )
         self._saw_cutscene_activity = saw_activity
