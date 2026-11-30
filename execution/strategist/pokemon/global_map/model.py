@@ -5552,6 +5552,26 @@ class GlobalMap(StrategistArtifact):
                         if ca is not None and ("entrance" in (ca.tags or ()) or adj_mat in labels):
                             cells.add((0, 0))
                             break
+            if (
+                c0 is not None
+                and c0.kind != BLOCKED
+                and (visits_si.get((0, 0), 0) > 0 or "player" in (c0.tags or ()) or "entrance" in (c0.tags or ()))
+                and (-1, 0) not in cells
+                and (1, 0) not in cells
+            ):
+                for adj_vmat in ((0, 1), (0, -1)):
+                    if adj_vmat in cells:
+                        ca = seg.get(adj_vmat)
+                        if (
+                            ca is not None
+                            and "entrance" in (ca.tags or ())
+                            and (
+                                (seg.get((-1, 0)) is not None and seg[(-1, 0)].kind == BLOCKED and seg.get((-1, adj_vmat[1])) is not None and seg[(-1, adj_vmat[1])].kind == BLOCKED)
+                                or (seg.get((1, 0)) is not None and seg[(1, 0)].kind == BLOCKED and seg.get((1, adj_vmat[1])) is not None and seg[(1, adj_vmat[1])].kind == BLOCKED)
+                            )
+                        ):
+                            cells.add((0, 0))
+                            break
             for (mx, my) in list(cells):
                 cm = seg.get((mx, my))
                 if cm is None or "entrance" not in (cm.tags or ()):

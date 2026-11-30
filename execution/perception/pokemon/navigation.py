@@ -2812,6 +2812,18 @@ def _is_known_map_exit_cell(global_map: Optional[Any], cell: Cell) -> Tuple[bool
                         if pc is not None and ("entrance" in getattr(pc, "tags", ()) or p in labels):
                             matched_warp = True
                             break
+                    if (
+                        p[0] == abs_cell[0]
+                        and abs(p[1] - abs_cell[1]) == 1
+                        and (
+                            (seg.get((abs_cell[0] - 1, abs_cell[1])) is not None and seg[(abs_cell[0] - 1, abs_cell[1])].kind == BLOCKED)
+                            or (seg.get((abs_cell[0] + 1, abs_cell[1])) is not None and seg[(abs_cell[0] + 1, abs_cell[1])].kind == BLOCKED)
+                        )
+                    ):
+                        pc = seg.get(p)
+                        if pc is not None and "entrance" in getattr(pc, "tags", ()):
+                            matched_warp = True
+                            break
         if not matched_warp:
             return False, None
         pref_dir = None

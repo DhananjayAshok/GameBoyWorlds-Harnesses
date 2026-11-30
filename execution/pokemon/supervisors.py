@@ -3841,8 +3841,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 re.IGNORECASE,
             )
         )
-        if not is_conditional_single_room_exit:
-            return None
         frontiers = gmap.frontier(cur_seg)
         untalked_n = (
             gmap._unexplored_indoor_people_count(cur_seg)
@@ -3865,6 +3863,14 @@ class PokemonPlayThroughSupervisor(Supervisor):
             hasattr(gmap, "is_compact_enclosed_room") and not gmap.is_compact_enclosed_room(cur_seg)
         )
         is_larger_multi_npc_room = (not_compact or w_width > 10 or w_height > 8 or len(frontiers) > 10 or untalked_n >= 2)
+        started_outdoors = False
+        try:
+            s_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
+            started_outdoors = (s_seg != cur_seg and gmap.info(s_seg).kind == "outdoors")
+        except Exception:  # noqa: BLE001
+            started_outdoors = False
+        if not is_conditional_single_room_exit and not (started_outdoors and is_larger_multi_npc_room):
+            return None
         if is_larger_multi_npc_room and (frontiers or untalked_n > 0):
             return (
                 f"This building is a larger multi-NPC interior ({len(frontiers)} unexplored edge square(s) and "
@@ -4057,6 +4063,25 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 (dx, dy) in mentioned_coords
                 or (rel_start is not None and rel_start in mentioned_coords)
                 or (goal_cell != (0, 0) and goal_cell in mentioned_coords)
+                or any(
+                    (cx - a_pos[0], cy - a_pos[1]) in mentioned_coords
+                    or (start_seg == a_seg and start_pos is not None and (cx - start_pos[0], cy - start_pos[1]) in mentioned_coords)
+                    or ((cx, cy) != (0, 0) and (cx, cy) in mentioned_coords)
+                    for (cx, cy) in door.get("cells", ())
+                )
+            )
+            is_sole_outgoing_connector_door = (
+                len(doors) == 2
+                and b_pos is not None
+                and abs(goal_cell[0] - b_pos[0]) + abs(goal_cell[1] - b_pos[1]) > 2
+                and gmap.info(a_seg).kind not in ("outdoors", "cave")
+                and bool(
+                    re.search(
+                        r"\b(?:exit|leave|across|through|door(?:way)?|mat)\b",
+                        active_subgoal_text or subgoal_and_task,
+                        re.IGNORECASE,
+                    )
+                )
             )
             if (
                 start_seg == a_seg
@@ -4068,6 +4093,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
             priority = 4
             if coord_matched:
                 priority = 0
+            elif is_sole_outgoing_connector_door:
+                priority = 1
             elif leads_to is None:
                 priority = 2
             else:
@@ -4304,6 +4331,47 @@ class PokemonPlayThroughSupervisor(Supervisor):
             subgoal_index=subgoal_index,
         )
         if target_reached_on_screen:
+            if (
+                gmap.info(a_seg).kind not in ("outdoors", "cave")
+                and re.search(
+                    r"\b(?:exited|left\s+the\s+(?:building|gatehouse|hall|room)|stepped\s+(?:out|through)|outside)\b",
+                    subgoal or "",
+                    re.IGNORECASE,
+                )
+            ):
+                doors_here = list(gmap.reachable_door_list(a_seg) or [])
+                outgoing_doors = [
+                    d for d in doors_here
+                    if d.get("cells")
+                    and (
+                        b_pos is None
+                        or min(abs(c[0] - b_pos[0]) + abs(c[1] - b_pos[1]) for c in d["cells"]) > 2
+                    )
+                ]
+                if len(outgoing_doors) == 1:
+                    out_cells = outgoing_doors[0]["cells"]
+                    best_c = min(out_cells, key=lambda c: abs(c[0] - a_pos[0]) + abs(c[1] - a_pos[1]))
+                    rel_out = (best_c[0] - a_pos[0], best_c[1] - a_pos[1])
+                    if (
+                        rel_out != (0, 0)
+                        and in_bounds(rel_out)
+                        and boundary_exit_direction(
+                            after_kinds, after_identified, rel_out, preferred=move_dir, global_map=gmap
+                        ) is not None
+                        and shortest_path(after_kinds, (0, 0), [rel_out], people=after_people) is not None
+                    ):
+                        dx, dy = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
+                        steps_taken = abs(dx) + abs(dy)
+                        cardinal_name = {"up": "north", "down": "south", "left": "west", "right": "east"}[move_dir]
+                        summary = (
+                            f"The player walked {steps_taken} step{'s' if steps_taken != 1 else ''} {cardinal_name} "
+                            f"from {b_pos} to {a_pos} ({task}), bringing the exit doorway at {rel_out} into view."
+                        )
+                        next_reasoning = (
+                            f"The player advanced to {a_pos} and the outgoing exit doorway is now visible on screen "
+                            f"at {rel_out} with an unobstructed path."
+                        )
+                        return summary, ("MoveTo", f"{rel_out}"), next_reasoning
             return None
         has_explicit_offscreen_target = door_arg is not None and door_priority in (0, 1)
 
