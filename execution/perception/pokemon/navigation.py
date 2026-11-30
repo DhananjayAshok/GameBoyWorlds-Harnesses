@@ -923,6 +923,14 @@ def classify_cell_from_quarters(
     ):
         return WALKABLE, ("entrance",)
     if (
+        cell == (0, 1)
+        and len(cell_q) == 4
+        and cell_q.get("top_left") in WARP_TAGS
+        and cell_q.get("top_right") in WARP_TAGS
+        and {cell_q.get("bottom_left"), cell_q.get("bottom_right")} <= (WALKABLE_TAGS | {"unknown"})
+    ):
+        return WALKABLE, (cell_q["top_left"],)
+    if (
         len(cell_q) == 4
         and list(cell_q.values()).count("staircase") >= 3
         and "obstacle" not in cell_tag_set
@@ -2823,8 +2831,9 @@ def _is_known_map_exit_cell(global_map: Optional[Any], cell: Cell) -> Tuple[bool
                         if pc is not None and getattr(pc, "hashes", None) == mc_hashes:
                             matched_warp = True
                             break
-        if not matched_warp and getattr(info, "kind", None) != "cave":
+        if not matched_warp:
             mc = seg.get(abs_cell)
+            is_cave_seg = getattr(info, "kind", None) == "cave"
             if mc is not None and (
                 "entrance" in getattr(mc, "tags", ())
                 or (abs_cell == (0, 0) and "player" in getattr(mc, "tags", ()))
@@ -2832,7 +2841,11 @@ def _is_known_map_exit_cell(global_map: Optional[Any], cell: Cell) -> Tuple[bool
                 for p in labels:
                     if abs(p[0] - abs_cell[0]) == 1 and p[1] == abs_cell[1]:
                         pc = seg.get(p)
-                        if pc is not None and ("entrance" in getattr(pc, "tags", ()) or p in labels):
+                        pc_hashes = getattr(pc, "hashes", None) if pc is not None else None
+                        if pc is not None and (
+                            (not is_cave_seg and ("entrance" in getattr(pc, "tags", ()) or p in labels))
+                            or (is_cave_seg and "entrance" in getattr(pc, "tags", ()) and pc_hashes and len(set(pc_hashes)) <= 2)
+                        ):
                             matched_warp = True
                             break
                     if (
@@ -2881,10 +2894,34 @@ def _has_exterior_void_beyond(
             if getattr(info, "kind", None) == "outdoors":
                 return False
             seg = global_map.segments[si]
-            mc = seg.get((px + nb[0], py + nb[1]))
+            abs_cell = (px + cell[0], py + cell[1])
+            abs_nb = (px + nb[0], py + nb[1])
+            mc = seg.get(abs_nb)
             p = getattr(mc, "pixels", None) if mc is not None else None
             if p is not None and getattr(p, "size", 0) > 0:
-                return getattr(mc, "kind", None) == BLOCKED and int(p.min()) == int(p.max())
+                if getattr(mc, "kind", None) != BLOCKED:
+                    return False
+                if int(p.min()) == int(p.max()):
+                    return True
+                mc_hashes = getattr(mc, "hashes", None)
+                mc2 = seg.get((abs_nb[0] + dx, abs_nb[1] + dy))
+                inward_mc = seg.get((abs_cell[0] - dx, abs_cell[1] - dy))
+                if (
+                    mc_hashes
+                    and None not in mc_hashes
+                    and mc2 is not None
+                    and getattr(mc2, "kind", None) == BLOCKED
+                    and getattr(mc2, "hashes", None) == mc_hashes
+                    and inward_mc is not None
+                    and getattr(inward_mc, "kind", None) == WALKABLE
+                    and not any(
+                        getattr(c_mc, "kind", None) == WALKABLE
+                        and ((cx - abs_cell[0]) * dx + (cy - abs_cell[1]) * dy) > 0
+                        for (cx, cy), c_mc in seg.items()
+                    )
+                ):
+                    return True
+                return False
         except Exception:  # noqa: BLE001
             pass
     if in_bounds(nb) and identified is not None:

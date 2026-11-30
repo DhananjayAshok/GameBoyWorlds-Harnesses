@@ -304,11 +304,34 @@ def _register(before: np.ndarray, after: np.ndarray, direction: Optional[str], m
     eb, ea = (edges(before), edges(after)) if structural else (None, None)
     threshold = STRUCTURE_THRESHOLD if structural else PIXEL_THRESHOLD
     best_by_k: Dict[int, Tuple[float, int]] = {}
+    settled_non_dir = False
+    settled_perp_by_k: Dict[int, bool] = {}
+    perp_rx = residual[0] if ux == 0 else 0
+    perp_ry = residual[1] if uy == 0 else 0
     for s in span:
         if not (ux or uy or s == 0):
             continue
         diff = (structure_diff(eb, ea, ux * s, uy * s) if structural
                 else pixel_diff(before, after, ux * s, uy * s))
+        used_perp_settle = False
+        if (ux or uy) and (perp_rx != 0 or perp_ry != 0):
+            p_diff = (
+                structure_diff(eb, ea, ux * s - perp_rx, uy * s - perp_ry)
+                if structural
+                else pixel_diff(before, after, ux * s - perp_rx, uy * s - perp_ry)
+            )
+            if p_diff is not None and (diff is None or p_diff < diff):
+                diff = p_diff
+                used_perp_settle = True
+        elif not (ux or uy) and s == 0 and residual != (0, 0):
+            s_diff = (
+                structure_diff(eb, ea, -residual[0], -residual[1])
+                if structural
+                else pixel_diff(before, after, -residual[0], -residual[1])
+            )
+            if s_diff is not None and (diff is None or s_diff < diff):
+                diff = s_diff
+                settled_non_dir = True
         if diff is None:
             continue
         # s = 16 k + (residual_after - residual_before) along the axis, |residual| <= PX_SLACK
@@ -318,6 +341,7 @@ def _register(before: np.ndarray, after: np.ndarray, direction: Optional[str], m
             continue
         if k not in best_by_k or diff < best_by_k[k][0]:
             best_by_k[k] = (diff, s)
+            settled_perp_by_k[k] = used_perp_settle
     if not best_by_k:
         return None
     k_best = min(best_by_k, key=lambda k: best_by_k[k][0])
@@ -368,9 +392,10 @@ def _register(before: np.ndarray, after: np.ndarray, direction: Optional[str], m
             else:
                 return None
     along_after = s + (residual[0] * ux + residual[1] * uy) - GRID_SKIP * k_best
-    new_residual = (residual[0], residual[1])
+    new_residual = (0, 0) if (not (ux or uy) and settled_non_dir) else (residual[0], residual[1])
+    perp_cleared = settled_perp_by_k.get(k_best, False)
     if ux:
-        new_residual = (along_after * ux, residual[1])
+        new_residual = (along_after * ux, 0 if perp_cleared else residual[1])
     elif uy:
-        new_residual = (residual[0], along_after * uy)
+        new_residual = (0 if perp_cleared else residual[0], along_after * uy)
     return k_best, new_residual

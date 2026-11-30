@@ -1828,6 +1828,10 @@ class GlobalMap(StrategistArtifact):
                 self.pos,
                 tuple((-r) % GRID_SKIP for r in self.residual),
             )
+            and (
+                self.residual == (0, 0)
+                or self._blacks_out(frame, self.segment, self.pos, (0, 0))
+            )
         ):
             self.stats["blackout_frames"] += 1
             return "blank"

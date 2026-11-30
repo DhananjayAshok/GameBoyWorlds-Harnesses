@@ -307,6 +307,7 @@ def settle_overworld_free_roam(
     saw_overlay_or_fade = False
     saw_emote_or_dialogue = False
     saw_activity = False
+    static_stage_waits = 0
     pure_move_settle = not record_dialogue_settled and not include_top_box
     seen_frames: List[np.ndarray] = []
 
@@ -394,6 +395,18 @@ def settle_overworld_free_roam(
             saw_overlay_or_fade = True
         if ignore_localized_motion and not overlay_or_emote_now and not screen_wide and not saw_emote_or_dialogue and not saw_fade:
             frame_changing = False
+        if (
+            stage_now
+            and not frame_changing
+            and not fade_now
+            and not has_emote_bubble(before_frame)
+            and not has_emote_bubble(after_frame)
+        ):
+            static_stage_waits += 1
+            if static_stage_waits >= max(3, settle_wait):
+                break
+        else:
+            static_stage_waits = 0
         active_now = frame_changing or overlay_or_emote_now
         if active_now:
             saw_activity = True
@@ -2344,6 +2357,29 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
                 return target
         return target
 
+    def _task_targets_warp(self) -> bool:
+        neg_pat = r"(?:beside|next\s+to|near|without\s+(?:immediately\s+)?(?:entering|descending|ascending|stepping\s+onto|taking))"
+        if self._subgoal and re.search(neg_pat, self._subgoal, re.IGNORECASE):
+            return False
+        if re.search(neg_pat, self._task or "", re.IGNORECASE):
+            return False
+        warp_pat = r"(?:ladder|stair(?:s|case)?|door(?:way)?|entrance|exit|elevator|warp|gate(?:house)?|board(?:ing)?|gangplank)"
+        if re.search(warp_pat, self._task or "", re.IGNORECASE):
+            return True
+        if self._subgoal and re.search(warp_pat, self._subgoal, re.IGNORECASE):
+            return True
+        return False
+
+    def _target_is_blocked_warp_or_doorway(self, target: Tuple[int, int]) -> bool:
+        if _is_npc_target_cell(target, self.identified, self._people_now()):
+            return False
+        if self.identified is not None:
+            for q in ("top_left", "top_right", "bottom_left", "bottom_right"):
+                t = self.identified.get((target[0], target[1], q))
+                if t is not None and getattr(t, "tag", None) in ("entrance", "staircase"):
+                    return True
+        return self._task_targets_warp()
+
     def _execute(self) -> int:
         code = self._check_inputs()
         if code is not None:
@@ -2373,6 +2409,7 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
             except Exception:  # noqa: BLE001
                 side_door_dir = None
         exit_dir = None
+        blocked_warp_target = False
         if target == (0, 0) or self.cell_kinds.get(target) == WALKABLE:
             exit_dir = boundary_exit_direction(
                 self.cell_kinds, self.identified, target, global_map=gmap
@@ -2386,6 +2423,8 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
                 return self._fail(MOVE_NO_PATH, "no_path", f"Nothing walkable next to the target at {target}")
             if side_door_dir is not None:
                 exit_dir = side_door_dir
+            elif self._target_is_blocked_warp_or_doorway(target):
+                blocked_warp_target = True
         if target == (0, 0) and exit_dir is None:
             return MOVE_OK
         before_walk_place = self._current_map_place()
@@ -2395,6 +2434,12 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
             code = self._walk(goals)
             if code is not None:
                 return code
+        if exit_dir is None and blocked_warp_target:
+            rem_step = (target[0] - self._displacement[0], target[1] - self._displacement[1])
+            for d_name, d_vec in DIRECTIONS.items():
+                if d_vec == rem_step:
+                    exit_dir = d_name
+                    break
         if (
             exit_dir is not None
             and not self._has_warped_since(before_walk_place)
@@ -8296,6 +8341,29 @@ Press: <one of a, b, start, up, down, left, right>
         return None
 
     @staticmethod
+    def _required_initial_turn_before_interact(task: str) -> Optional[Tuple[str, str]]:
+        if not task:
+            return None
+        m = re.search(
+            r"\b(?:press(?:ing)?|turn(?:ing)?(?:\s+to\s+face)?|face)\s+(up|down|left|right)\b.*?\b(?:then|and\s+then|before)\s+(?:press(?:ing)?\s+)?([ab])\b",
+            task,
+            re.IGNORECASE,
+        )
+        if m is not None:
+            return (m.group(1).lower(), m.group(2).lower())
+        return None
+
+    @staticmethod
+    def _is_warp_transition_task(task: str, termination: str = "") -> bool:
+        combined = f"{task or ''} {termination or ''}".lower()
+        return bool(
+            re.search(
+                r"\b(?:warp(?:s|ed)?|transition(?:s|ed)?|enter(?:s|ed)?|exit(?:s|ed)?|leave(?:s)?|board(?:s|ed)?|step\s+off|inside|outside)\b",
+                combined,
+            )
+        )
+
+    @staticmethod
     def _player_sprite_turned(frame_before: Optional[np.ndarray], frame_after: Optional[np.ndarray]) -> bool:
         if frame_before is None or frame_after is None or frame_before.shape != frame_after.shape:
             return False
@@ -8443,7 +8511,14 @@ Press: <one of a, b, start, up, down, left, right>
                 if already_tried or self._last_was_turn_at_place:
                     self._no_displacement_directional_presses += 1
                 self._last_was_turn_at_place = True
-                outcome_label = f"{press} (turned to face {press} at {before_place[1]} — press {press} again to step {press})"
+                turn_then_ab = self._required_initial_turn_before_interact(self._task or "")
+                if turn_then_ab is not None and turn_then_ab[0] == press:
+                    outcome_label = (
+                        f"{press} (turned to face {press} at {before_place[1]} — now facing {press}; "
+                        f"press {turn_then_ab[1]} next to interact)"
+                    )
+                else:
+                    outcome_label = f"{press} (turned to face {press} at {before_place[1]} — press {press} again to step {press})"
         elif was_free and still_free and press in ("a", "b"):
             cur_p = self._current_map_place()
             facing_now = getattr(self._env, "facing", None) or "here"
@@ -8508,6 +8583,14 @@ Press: <one of a, b, start, up, down, left, right>
                     press = self._default_first_press(self._task) or ""
                 elif self._repeated_blocked_presses > 0 or self._no_displacement_directional_presses >= 2:
                     return self._finish(FREE_OUT_OF_STEPS, "out_of_steps")
+            if not self.presses and started_in_free_roam:
+                turn_then_ab = self._required_initial_turn_before_interact(self._task or "")
+                if (
+                    turn_then_ab is not None
+                    and press in ("a", "b")
+                    and getattr(self._env, "facing", None) != turn_then_ab[0]
+                ):
+                    press = turn_then_ab[0]
             place_before = self._current_map_place()
             if not self._step_press(press):
                 self._record_invalid(output)
@@ -8521,6 +8604,14 @@ Press: <one of a, b, start, up, down, left, right>
                 return self._finish(FREE_TERMINATED, "terminated")
             if self._last_truncated:
                 return self._finish(FREE_TRUNCATED, "truncated")
+            place_after = self._current_map_place()
+            if (
+                place_before is not None
+                and place_after is not None
+                and place_after[0] != place_before[0]
+                and (is_directional_walk or self._is_warp_transition_task(self._task or "", self.termination))
+            ):
+                return self._finish(FREE_OK, "termination_met")
             after_frame = self._get_state()["core"]["current_frame"]
             if self._effective_state(after_frame) == AgentState.IN_BATTLE or is_battle_screen(after_frame):
                 return self._finish(FREE_OK, "termination_met")

@@ -1154,8 +1154,14 @@ def is_centered_stage_cutscene_screen(frame: np.ndarray) -> bool:
         float((left_margin < 40).mean()) >= 0.90
         and float((right_margin < 40).mean()) >= 0.90
         and float((lower_strip < 40).mean()) >= 0.90
+        and float((top_strip < 40).mean()) >= 0.90
+        and int((img[:16, 48:112] >= 80).sum()) <= 16
         and int((center_box >= 80).sum()) >= 50
     ):
+        if not has_bottom_dialogue_box(img):
+            bot_area = img[96:144, 8:152]
+            if float((bot_area < 40).mean()) < 0.90:
+                return False
         return True
     return False
 
