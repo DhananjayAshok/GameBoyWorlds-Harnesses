@@ -429,7 +429,7 @@ def settle_overworld_free_roam(
 
 class InteractionExecutor(PolicyExecutor):
     CARDINAL_DIRECTIONS = {cell: name for name, cell in CheckInteractionAction.cardinals.items()}
-    MAX_ALIGN_STEPS = 10
+    MAX_ALIGN_STEPS = 14
 
     def __init__(
         self,
@@ -1173,17 +1173,42 @@ class InteractionExecutor(PolicyExecutor):
     def _recover_direction_after_walkable_step(
         self,
         allowed_facings: Optional[set] = None,
+        records: Optional[List[EnvironmentStepRecord]] = None,
     ) -> Tuple[Optional[str], Optional[Tuple[int, int]]]:
         _, kinds, people = self._refresh_live_perception()
         adj_npc = find_unique_adjacent_npc_target(
-            (0, 0), kinds=kinds, identified=self.identified, people=people
+            (0, 0), kinds=kinds, identified=self.identified, people=people, max_dist=2
         )
         if adj_npc is None:
             return None, None
         new_dir = self.CARDINAL_DIRECTIONS.get(adj_npc)
-        if new_dir is None or (allowed_facings and new_dir not in allowed_facings):
+        if new_dir is not None and (not allowed_facings or new_dir in allowed_facings):
+            return new_dir, adj_npc
+        if records is None or adj_npc in self.CARDINAL_DIRECTIONS:
             return None, None
-        return new_dir, adj_npc
+        before_place = self._current_map_place()
+        rec_before = len(records)
+        align_dir = self._align_to_target(
+            adj_npc,
+            records,
+            allowed_facings=allowed_facings,
+        )
+        if self._last_terminated or self._last_truncated:
+            return align_dir, adj_npc
+        if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
+            return align_dir, adj_npc
+        if len(records) > rec_before:
+            after_place = self._current_map_place()
+            dx, dy = self._compute_walk_delta(before_place, after_place)
+            if (dx, dy) != (0, 0):
+                adj_npc = (adj_npc[0] - dx, adj_npc[1] - dy)
+            _, kinds, people = self._refresh_live_perception()
+            align_dir = self._resolve_post_walk_direction(
+                adj_npc, kinds, people, allowed_facings=allowed_facings
+            )
+        if align_dir is None or (allowed_facings and align_dir not in allowed_facings):
+            return None, None
+        return align_dir, adj_npc
 
     def _execute(self) -> int:
         self._last_terminated = False
@@ -1364,7 +1389,17 @@ class InteractionExecutor(PolicyExecutor):
                         self._clear_interaction_dialogue(records)
                     return self._finish(records)
                 if pre_taken:
-                    rec_dir, rec_cell = self._recover_direction_after_walkable_step(allowed_facings)
+                    rec_dir, rec_cell = self._recover_direction_after_walkable_step(allowed_facings, records=records)
+                    if self._last_terminated or self._last_truncated:
+                        return self._finish(records)
+                    if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
+                        if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
+                            self._advance_interaction_overlay(records)
+                        if self._agent_state() == AgentState.IN_MENU:
+                            self._settle_interaction_menu_state(records)
+                        if self._agent_state() == AgentState.IN_DIALOGUE:
+                            self._clear_interaction_dialogue(records)
+                        return self._finish(records)
                     if rec_dir is not None:
                         direction = rec_dir
                         target_cell = rec_cell
@@ -1402,7 +1437,17 @@ class InteractionExecutor(PolicyExecutor):
                     and steps_taken == 1
                     and target_cell in CheckInteractionAction.counter_cardinals.values()
                 ):
-                    rec_dir, rec_cell = self._recover_direction_after_walkable_step(allowed_facings)
+                    rec_dir, rec_cell = self._recover_direction_after_walkable_step(allowed_facings, records=records)
+                    if self._last_terminated or self._last_truncated:
+                        return self._finish(records)
+                    if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
+                        if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
+                            self._advance_interaction_overlay(records)
+                        if self._agent_state() == AgentState.IN_MENU:
+                            self._settle_interaction_menu_state(records)
+                        if self._agent_state() == AgentState.IN_DIALOGUE:
+                            self._clear_interaction_dialogue(records)
+                        return self._finish(records)
                     if rec_dir is not None:
                         direction = rec_dir
                         target_cell = rec_cell

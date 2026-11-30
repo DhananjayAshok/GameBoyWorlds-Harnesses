@@ -1408,6 +1408,19 @@ class PokemonPlayThroughSupervisor(Supervisor):
         )
         if not is_indoor:
             return None
+        if self._start_place is not None:
+            try:
+                s_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
+                if s_seg != cur_seg and gmap.info(s_seg).kind == "outdoors":
+                    if not re.search(
+                        r"\b(?:explore|reveal)\s+(?:the\s+)?(?:room|interior|inside|building|house|shop|mart|center|gatehouse|hall|chamber|floor)\b"
+                        r"|\b(?:talk|speak)\s+(?:to|with)\b[^.]*\binside\b",
+                        text or "",
+                        re.IGNORECASE,
+                    ):
+                        return None
+            except Exception:  # noqa: BLE001
+                pass
         if any(d.get("leads_to") is None for d in gmap.reachable_door_list(cur_seg)):
             return None
         if not re.search(r"\bexplore\b", text or "", re.IGNORECASE):
@@ -2017,6 +2030,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
             self._healing_bag_empty = True
         complete = bool(parse_yes_no(output, "Subgoal complete"))
         replan_needed = bool(parse_yes_no(output, "Replan needed")) and not complete
+        if (
+            not complete
+            and not replan_needed
+            and decision_reasoning
+            and self._should_replan_blocked_subgoal_for_task_fallback(subgoal, subgoal_index)
+            and re.search(r"\b(?:blocked|guards?|cannot|inaccessible|off\s+limits)\b", decision_reasoning, re.IGNORECASE)
+            and re.search(r"\b(?:exit|entrance\s+mat|exit\s+mat|fallback|instead|either)\b", decision_reasoning, re.IGNORECASE)
+        ):
+            replan_needed = True
         reached = parse_int(output, "Reached subgoal", lo=subgoal_index + 1, hi=len(self.plan)) if remaining else None
         if not complete and reached is not None and reached > subgoal_index + 1:
             complete = True
@@ -2264,6 +2286,63 @@ class PokemonPlayThroughSupervisor(Supervisor):
             ):
                 found_unreachable_water_npc = True
         return found_unreachable_water_npc
+
+    _TASK_FALLBACK_CLAUSE_RE = re.compile(
+        r"\b(?:or\s+(?:if\b|south\b|north\b|east\b|west\b|back\b|return\b|exit\b|leave\b|walk\b|step\b|through\b)|otherwise\b|if\s+(?:it\s+is\s+|that\s+is\s+)?(?:blocked|inaccessible|closed|a\s+dead\s+end))",
+        re.IGNORECASE,
+    )
+
+    def _should_replan_blocked_subgoal_for_task_fallback(
+        self,
+        subgoal: str,
+        subgoal_index: int = 0,
+    ) -> bool:
+        if not subgoal or not self._task:
+            return False
+        if not self._TASK_FALLBACK_CLAUSE_RE.search(self._task):
+            return False
+        if self._TASK_FALLBACK_CLAUSE_RE.search(subgoal):
+            return False
+        later = " ".join(self.plan[subgoal_index + 1:]) if self.plan else ""
+        if later and re.search(r"\b(?:exit\s+mat|entrance\s+mat|leave\s+the\s+building|return\s+outside)\b", later, re.IGNORECASE):
+            return False
+        gmap = self._global_map()
+        place = self._current_map_place()
+        if gmap is not None and place is not None:
+            cur_seg, cur_pos = place
+            if hasattr(gmap, "guarded_passage_cells") and gmap.guarded_passage_cells(cur_seg):
+                return True
+            m_coord = re.search(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", subgoal)
+            if m_coord and self._last_perceived_kinds:
+                tx, ty = int(m_coord.group(1)), int(m_coord.group(2))
+                s_pos = cur_pos
+                if self._start_place is not None:
+                    try:
+                        s_seg, sp = gmap.resolve(self._start_place[0], self._start_place[1])
+                        if s_seg == cur_seg:
+                            s_pos = sp
+                    except Exception:  # noqa: BLE001
+                        pass
+                abs_t = (s_pos[0] + tx, s_pos[1] + ty)
+                rel_t = (abs_t[0] - cur_pos[0], abs_t[1] - cur_pos[1])
+                if in_bounds(rel_t):
+                    goals = (
+                        [rel_t]
+                        if self._last_perceived_kinds.get(rel_t) == WALKABLE
+                        else list(
+                            approach_cells(
+                                self._last_perceived_kinds,
+                                rel_t,
+                                identified=self._identified,
+                                people=self._last_perceived_people,
+                            )
+                        )
+                    )
+                    if not goals or shortest_path(
+                        self._last_perceived_kinds, (0, 0), goals, people=self._last_perceived_people
+                    ) is None:
+                        return True
+        return True
 
     def _reconsider(self, subgoal: str, attempts: List[str], frame) -> Tuple[str, Optional[str], List[str]]:
         prompt = (self._fill_prompt(PLAYTHROUGH_ACHIEVABLE_PROMPT)
@@ -4243,6 +4322,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
             for d in (mapped_d if isinstance(mapped_d, tuple) else (mapped_d,)):
                 if d not in subgoal_dirs:
                     subgoal_dirs.append(d)
+        if (
+            not has_explicit_offscreen_target
+            and len(subgoal_dirs) == 1
+            and subgoal_dirs[0] == opposite_dir
+        ):
+            return None
         is_corridor_subgoal = bool(
             has_explicit_offscreen_target
             or re.search(
@@ -4845,6 +4930,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 attempts.append(note)
                 failed_attempts += 1
                 if self._is_dialogue_unrecoverable():
+                    return "stuck", attempts, subgoal_index
+                if (
+                    result["reason"] == "move_blocked"
+                    and is_move_action
+                    and self._should_replan_blocked_subgoal_for_task_fallback(subgoal, subgoal_index)
+                ):
                     return "stuck", attempts, subgoal_index
                 continue
 
