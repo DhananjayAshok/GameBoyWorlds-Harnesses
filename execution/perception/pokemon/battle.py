@@ -1,21 +1,247 @@
+import ast
 import re
 from typing import Dict, Iterable, List, Optional, Tuple
-
 import numpy as np
 
 TILE_SIZE = 8
 GRID_COLS = 20
 GRID_ROWS = 18
-
 LIGHT_BACKGROUND = 200
 DARK_INK = 128
-
 BOTTOM_BOX_INNER_TOP = 104
 BOTTOM_BOX_INNER_BOTTOM = 136
 BOTTOM_BOX_INNER_LEFT = 16
 BOTTOM_BOX_INNER_RIGHT = 144
 BORDER_DARK_FRACTION = 0.75
 MAX_BORDER_COLS = 12
+BATTLE_FRAME_DIFF_TOLERANCE = 32
+DIALOGUE_BOX_TOP = 96
+DIALOGUE_BOX_BOTTOM = 144
+DIALOGUE_BOX_CHECK_LEFT = 8
+DIALOGUE_BOX_CHECK_RIGHT = 104
+DIALOGUE_BOX_WHITE = 240
+DIALOGUE_BOX_MIN_WHITE_FRACTION = 0.70
+CUTSCENE_DIFF_THRESHOLD = 40
+CUTSCENE_TILE_MIN_PIXELS = 7
+CUTSCENE_MAX_TILE_SHIFT = 2
+CUTSCENE_DIFF_MIN_PIXELS = 45
+CUTSCENE_PLAYER_SPIN_MIN_PIXELS = 40
+CUTSCENE_MEAN_SHIFT_MAX = 18.0
+CUTSCENE_SCREEN_WIDE_MIN_TILES = 20
+CUTSCENE_SCREEN_WIDE_MIN_PIXELS = 450
+FADE_UPPER_BOTTOM = 88
+FADE_MAX_RANGE = 16
+FADE_SPRITE_MAX_P95 = 230
+WAVY_WIPE_MAX_SHIFT = 48
+WAVY_WIPE_ROW_TOLERANCE = 24
+WAVY_WIPE_ROW_MATCH_FRACTION = 0.78
+WAVY_WIPE_MIN_MATCHED_ROWS_FRACTION = 0.65
+WAVY_WIPE_MAX_UNIFORM_ROWS_FRACTION = 0.45
+WAVY_WIPE_MIN_SPREAD_ROWS_FRACTION = 0.35
+BANNER_TOP = 112
+BANNER_INNER_TOP = 120
+BANNER_INNER_BOTTOM = 136
+BANNER_BOTTOM = 144
+BANNER_MIN_LIGHT_FRACTION = 0.65
+MODAL_MIN_SPAN_TILES = 5
+MODAL_MIN_LIGHT_FRACTION = 0.50
+MODAL_MIN_MARGIN_LIGHT_FRACTION = 0.75
+MODAL_MIN_INNER_DARK_PIXELS = 25
+TOP_BOX_TOP = 0
+TOP_BOX_INNER_TOP = 8
+TOP_BOX_INNER_BOTTOM = 24
+TOP_BOX_BOTTOM = 32
+TOP_BOX_INNER_LEFT = 8
+TOP_BOX_INNER_RIGHT = 152
+BATTLE_UPPER_BOTTOM = 96
+BATTLE_TOP_STRIP_BOTTOM = 16
+BATTLE_MID_X = 80
+BATTLE_MIN_UPPER_WHITE_FRACTION = 0.75
+BATTLE_MIN_HALF_WHITE_FRACTION = 0.65
+LEVEL_GLYPH_SIGNATURE = (0, 0, 24, 88, 24, 88, 30, 0)
+HOLLOW_CURSOR_SIGNATURES = {
+    (96, 80, 72, 68, 72, 80, 96, 0),
+    (0, 96, 80, 72, 68, 72, 80, 96),
+}
+DEFEAT_TEXT_PATTERNS = (
+    re.compile(r"\bout\s+of\s+us(?:e?able)?\b", re.IGNORECASE),
+    re.compile(r"\b(?:blacked|whited)\s+out\b", re.IGNORECASE),
+    re.compile(r"\b(?:you|player)\s+(?:black(?:ed)?|whit(?:ed)?)\b", re.IGNORECASE),
+    re.compile(r"\bscurried\s+(?:to|back)\b", re.IGNORECASE),
+)
+PLAYER_FAINT_PATTERN = re.compile(
+    r"(?:^|[\n.!])\s*(?!enemy\b|wild\b|foe\b)[A-Za-z0-9_.'♀♂-]+\s+fainted\b",
+    re.IGNORECASE,
+)
+_ROW_BIT_WEIGHTS = np.array([128, 64, 32, 16, 8, 4, 2, 1], dtype=np.uint8)
+HUD_SLASH_TEMPLATES = {
+    (0, 2, 4, 8, 16, 32, 64, 128),
+    (2, 4, 8, 16, 32, 64, 128, 0),
+}
+HUD_DIGIT_TEMPLATES = {
+    (0, 56, 76, 198, 198, 100, 56, 0): 0,
+    (0, 24, 56, 24, 24, 24, 126, 0): 1,
+    (0, 124, 198, 14, 120, 224, 254, 0): 2,
+    (0, 124, 198, 14, 124, 224, 254, 0): 2,
+    (0, 126, 12, 56, 6, 198, 124, 0): 3,
+    (0, 28, 60, 108, 204, 254, 12, 0): 4,
+    (0, 252, 128, 252, 6, 198, 124, 0): 5,
+    (0, 252, 192, 252, 6, 198, 124, 0): 5,
+    (0, 124, 192, 252, 198, 198, 124, 0): 6,
+    (0, 254, 198, 12, 24, 48, 48, 0): 7,
+    (0, 124, 198, 124, 198, 198, 124, 0): 8,
+    (0, 124, 198, 198, 126, 6, 124, 0): 9,
+}
+HUD_LETTER_TEMPLATES: Dict[Tuple[int, ...], str] = {
+    (16, 40, 40, 68, 124, 130, 130, 0): "A",
+    (248, 132, 132, 252, 130, 130, 252, 0): "B",
+    (60, 66, 128, 128, 128, 66, 60, 0): "C",
+    (248, 132, 130, 130, 130, 132, 248, 0): "D",
+    (254, 128, 128, 252, 128, 128, 254, 0): "E",
+    (254, 128, 128, 252, 128, 128, 128, 0): "F",
+    (60, 66, 128, 158, 130, 66, 60, 0): "G",
+    (130, 130, 130, 254, 130, 130, 130, 0): "H",
+    (124, 16, 16, 16, 16, 16, 124, 0): "I",
+    (126, 8, 8, 8, 136, 136, 112, 0): "J",
+    (132, 136, 144, 176, 200, 132, 130, 0): "K",
+    (128, 128, 128, 128, 128, 128, 254, 0): "L",
+    (130, 198, 170, 146, 130, 130, 130, 0): "M",
+    (130, 194, 162, 146, 138, 134, 130, 0): "N",
+    (56, 68, 130, 130, 130, 68, 56, 0): "O",
+    (252, 130, 130, 252, 128, 128, 128, 0): "P",
+    (56, 68, 130, 130, 138, 68, 58, 0): "Q",
+    (252, 130, 130, 252, 136, 132, 130, 0): "R",
+    (120, 132, 128, 124, 2, 130, 124, 0): "S",
+    (254, 16, 16, 16, 16, 16, 16, 0): "T",
+    (130, 130, 130, 130, 130, 66, 62, 0): "U",
+    (130, 130, 68, 68, 40, 40, 16, 0): "V",
+    (130, 146, 170, 170, 198, 198, 130, 0): "W",
+    (130, 130, 146, 170, 198, 198, 130, 0): "W",
+    (198, 68, 40, 16, 40, 68, 198, 0): "X",
+    (130, 68, 40, 16, 16, 16, 16, 0): "Y",
+    (254, 4, 8, 16, 32, 64, 254, 0): "Z",
+    (48, 192, 60, 66, 126, 64, 62, 0): "E",
+    (0, 0, 0, 126, 0, 0, 0, 0): "-",
+    (0, 0, 0, 0, 126, 0, 0, 0): "-",
+}
+DIALOGUE_LOWER_TEMPLATES: Dict[Tuple[int, ...], str] = {
+    (0, 0, 56, 4, 60, 68, 62, 0): "a",
+    (64, 64, 64, 124, 66, 66, 124, 0): "b",
+    (0, 0, 62, 64, 64, 64, 62, 0): "c",
+    (2, 2, 2, 62, 66, 66, 62, 0): "d",
+    (0, 0, 60, 66, 126, 64, 62, 0): "e",
+    (12, 18, 16, 126, 16, 16, 16, 0): "f",
+    (0, 0, 62, 66, 66, 62, 2, 124): "g",
+    (64, 64, 64, 120, 68, 68, 68, 0): "h",
+    (0, 16, 0, 16, 16, 16, 16, 0): "i",
+    (64, 64, 70, 88, 96, 88, 70, 0): "k",
+    (16, 16, 16, 16, 16, 16, 16, 0): "l",
+    (0, 0, 236, 146, 146, 146, 146, 0): "m",
+    (0, 0, 60, 34, 34, 34, 34, 0): "n",
+    (0, 0, 60, 66, 66, 66, 60, 0): "o",
+    (0, 0, 124, 66, 66, 124, 64, 64): "p",
+    (0, 0, 78, 80, 96, 64, 64, 0): "r",
+    (0, 0, 60, 64, 60, 2, 124, 0): "s",
+    (0, 16, 124, 16, 16, 16, 12, 0): "t",
+    (0, 0, 68, 68, 68, 68, 60, 0): "u",
+    (0, 0, 68, 68, 68, 40, 16, 0): "v",
+    (0, 0, 130, 146, 146, 170, 68, 0): "w",
+    (0, 0, 68, 68, 68, 60, 4, 120): "y",
+    (126, 231, 206, 24, 0, 24, 24, 0): "?",
+    (24, 60, 60, 60, 24, 0, 24, 24): "!",
+    (0, 0, 0, 0, 0, 24, 24, 0): ".",
+}
+GEN1_POKEDOLLAR_SIGNATURE = (60, 36, 60, 32, 112, 32, 112, 32)
+HUD_DIGIT_TOP6_TEMPLATES: Dict[Tuple[int, ...], int] = {
+    sig[:6]: digit for sig, digit in HUD_DIGIT_TEMPLATES.items()
+}
+STATUS_CODES = ("PSN", "BRN", "PAR", "SLP", "FRZ")
+GEN1_SCROLL_ARROW_SIGNATURES = {
+    (0, 254, 254, 124, 56, 16, 0, 0),
+    (254, 254, 124, 56, 16, 0, 0, 0),
+}
+HUD_LEVEL_PREFIX_SIGNATURES = {
+    (0, 0, 24, 88, 24, 88, 30, 0),
+}
+PACK_ITEMS_POCKET_BANNER_SIGNATURE = (
+    (143, 221, 216, 221, 221, 140, 255, 255),
+    (255, 255, 204, 133, 189, 197, 255, 255),
+    (255, 255, 56, 83, 92, 81, 255, 255),
+)
+PACK_BALLS_POCKET_BANNER_SIGNATURE = (
+    (227, 237, 227, 237, 237, 225, 255, 255),
+    (250, 250, 26, 218, 26, 10, 255, 255),
+    (255, 255, 199, 159, 231, 143, 255, 255),
+)
+PACK_KEY_ITEMS_POCKET_BANNER_SIGNATURE = (
+    (255, 255, 53, 21, 245, 25, 253, 243),
+    (31, 183, 163, 182, 182, 19, 255, 255),
+    (255, 255, 48, 21, 245, 21, 255, 255),
+)
+PACK_TM_HM_POCKET_BANNER_SIGNATURE = (
+    (46, 238, 228, 234, 238, 238, 255, 255),
+    (246, 246, 238, 238, 222, 222, 255, 255),
+    (235, 235, 233, 10, 235, 235, 255, 255),
+)
+HEALING_ITEM_NAMES = (
+    "POTION",
+    "SUPER POTION",
+    "HYPER POTION",
+    "MAX POTION",
+    "FULL RESTORE",
+    "FRESH WATER",
+    "SODA POP",
+    "LEMONADE",
+    "MOOMOO MILK",
+    "GOLD BERRY",
+    "ENERGYPOWDER",
+    "ENERGY ROOT",
+    "BERRY",
+    "BERRY JUICE",
+)
+STATUS_HEAL_ITEM_NAMES = (
+    "ANTIDOTE",
+    "FULL HEAL",
+    "FULL RESTORE",
+    "PARLYZ HEAL",
+    "AWAKENING",
+    "BURN HEAL",
+    "ICE HEAL",
+    "PSNCUREBERRY",
+    "PRZCUREBERRY",
+    "MINT BERRY",
+    "BURNT BERRY",
+    "ICE BERRY",
+    "MIRACLEBERRY",
+    "HEAL POWDER",
+)
+HP_RESTORE_AMOUNT_ITEMS: Dict[int, Tuple[str, ...]] = {
+    10: ("BERRY",),
+    20: ("POTION", "BERRY JUICE"),
+    30: ("GOLD BERRY",),
+    50: ("SUPER POTION", "FRESH WATER", "ENERGYPOWDER"),
+    60: ("SODA POP",),
+    80: ("LEMONADE",),
+    100: ("MOOMOO MILK",),
+    200: ("HYPER POTION", "ENERGY ROOT"),
+}
+STATUS_CURE_MAP: Dict[str, Tuple[str, ...]] = {
+    "PSN": ("ANTIDOTE", "PSNCUREBERRY", "FULL HEAL", "FULL RESTORE", "MIRACLEBERRY", "HEAL POWDER"),
+    "PAR": ("PARLYZ HEAL", "PRZCUREBERRY", "FULL HEAL", "FULL RESTORE", "MIRACLEBERRY", "HEAL POWDER"),
+    "SLP": ("AWAKENING", "MINT BERRY", "FULL HEAL", "FULL RESTORE", "MIRACLEBERRY", "HEAL POWDER"),
+    "BRN": ("BURN HEAL", "BURNT BERRY", "FULL HEAL", "FULL RESTORE", "MIRACLEBERRY", "HEAL POWDER"),
+    "FRZ": ("ICE HEAL", "ICE BERRY", "FULL HEAL", "FULL RESTORE", "MIRACLEBERRY", "HEAL POWDER"),
+}
+PARTY_BOOST_ITEM_NAMES = (
+    "RARE CANDY",
+    "HP UP",
+    "PROTEIN",
+    "IRON",
+    "CARBOS",
+    "CALCIUM",
+    "PP UP",
+)
+MULTIPLY_SIGN_SIGNATURE = (0, 0, 68, 40, 16, 40, 68, 0)
 
 
 def _grey_frame(frame: np.ndarray) -> np.ndarray:
@@ -71,75 +297,6 @@ def is_cursor_tile(raw_tile: np.ndarray) -> bool:
     return True
 
 
-def has_menu_cursor(frame: np.ndarray) -> bool:
-    """Return True if any 8x8 grid tile on screen contains a right-pointing menu cursor (or active Pack item list)."""
-    if frame is None:
-        return False
-    img = _grey_frame(frame)
-    max_ty = min(GRID_ROWS, img.shape[0] // TILE_SIZE)
-    max_tx = min(GRID_COLS, img.shape[1] // TILE_SIZE)
-    for ty in range(max_ty):
-        y0 = ty * TILE_SIZE
-        for tx in range(max_tx):
-            x0 = tx * TILE_SIZE
-            if is_cursor_tile(img[y0:y0 + TILE_SIZE, x0:x0 + TILE_SIZE]):
-                return True
-    return is_pack_item_list_screen(img)
-
-
-def has_battle_menu_box(frame: np.ndarray) -> bool:
-    """Return True if the bottom box has an interior vertical menu border (command or move menu)."""
-    img = _grey_frame(frame)
-    if img.shape[0] < BOTTOM_BOX_INNER_BOTTOM or img.shape[1] < BOTTOM_BOX_INNER_RIGHT:
-        return False
-    interior = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM,
-                   BOTTOM_BOX_INNER_LEFT:BOTTOM_BOX_INNER_RIGHT]
-    if (interior >= LIGHT_BACKGROUND).mean() < 0.5:
-        return False
-    col_dark = (interior < DARK_INK).mean(axis=0)
-    n_border_cols = int((col_dark >= BORDER_DARK_FRACTION).sum())
-    if 1 <= n_border_cols <= MAX_BORDER_COLS:
-        return True
-    for tx in (4, 8):
-        x0 = tx * TILE_SIZE
-        if all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, x0:x0 + TILE_SIZE])
-               for ty in range(13, 17)):
-            gutter = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM, TILE_SIZE:x0]
-            if gutter.size > 0 and float((gutter >= DIALOGUE_BOX_WHITE).mean()) >= 0.85:
-                return True
-    return False
-
-
-def is_battle_command_menu(frame: np.ndarray) -> bool:
-    """Return True when the 2x2 battle command menu (FIGHT / PKMN / ITEM|PACK / RUN) is open in the bottom box."""
-    if frame is None:
-        return False
-    img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    if not has_bottom_dialogue_box(img):
-        return False
-    if not all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 8 * TILE_SIZE:9 * TILE_SIZE])
-               for ty in range(13, 17)):
-        return False
-    gutter = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM, TILE_SIZE:8 * TILE_SIZE]
-    if gutter.size == 0 or float((gutter >= DIALOGUE_BOX_WHITE).mean()) < 0.85:
-        return False
-    return any(
-        is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-        for ty in range(13, 17)
-        for tx in range(9, 19)
-    )
-
-
-def is_battle_decision_screen(frame: np.ndarray) -> bool:
-    """Return True when the battle screen displays a command menu, move list, or cursor choice box."""
-    return has_battle_menu_box(frame) or has_menu_cursor(frame)
-
-
-BATTLE_FRAME_DIFF_TOLERANCE = 32
-
-
 def is_same_battle_frame(earlier: np.ndarray, later: np.ndarray) -> bool:
     """Return True if two battle frames are identical (within minor DMG/CGB fade tolerance) outside the bottom-right scroll-arrow corner."""
     if earlier.shape != later.shape:
@@ -152,32 +309,6 @@ def is_same_battle_frame(earlier: np.ndarray, later: np.ndarray) -> bool:
     if np.any(differ[:120, :]) or np.any(differ[120:, :140]):
         return False
     return True
-
-
-DIALOGUE_BOX_TOP = 96
-DIALOGUE_BOX_BOTTOM = 144
-DIALOGUE_BOX_CHECK_LEFT = 8
-DIALOGUE_BOX_CHECK_RIGHT = 104
-DIALOGUE_BOX_WHITE = 240
-DIALOGUE_BOX_MIN_WHITE_FRACTION = 0.70
-
-CUTSCENE_DIFF_THRESHOLD = 40
-CUTSCENE_TILE_MIN_PIXELS = 7
-CUTSCENE_MAX_TILE_SHIFT = 2
-CUTSCENE_DIFF_MIN_PIXELS = 45
-CUTSCENE_PLAYER_SPIN_MIN_PIXELS = 40
-CUTSCENE_MEAN_SHIFT_MAX = 18.0
-CUTSCENE_SCREEN_WIDE_MIN_TILES = 20
-CUTSCENE_SCREEN_WIDE_MIN_PIXELS = 450
-FADE_UPPER_BOTTOM = 88
-FADE_MAX_RANGE = 16
-FADE_SPRITE_MAX_P95 = 230
-WAVY_WIPE_MAX_SHIFT = 48
-WAVY_WIPE_ROW_TOLERANCE = 24
-WAVY_WIPE_ROW_MATCH_FRACTION = 0.78
-WAVY_WIPE_MIN_MATCHED_ROWS_FRACTION = 0.65
-WAVY_WIPE_MAX_UNIFORM_ROWS_FRACTION = 0.45
-WAVY_WIPE_MIN_SPREAD_ROWS_FRACTION = 0.35
 
 
 def is_blank_or_fade_frame(frame: np.ndarray) -> bool:
@@ -238,33 +369,6 @@ def is_wavy_scanline_wipe_against(ref_frame: np.ndarray, cur_frame: np.ndarray) 
         ):
             return True
     return False
-
-
-def has_bottom_dialogue_box(frame: np.ndarray) -> bool:
-    """Return True if the bottom of the screen shows a bordered dialogue box (even if blank)."""
-    img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < DIALOGUE_BOX_CHECK_RIGHT:
-        return False
-    inner = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM,
-                DIALOGUE_BOX_CHECK_LEFT:DIALOGUE_BOX_CHECK_RIGHT]
-    if float((inner >= DIALOGUE_BOX_WHITE).mean()) < DIALOGUE_BOX_MIN_WHITE_FRACTION:
-        return False
-    top_border = img[DIALOGUE_BOX_TOP:BOTTOM_BOX_INNER_TOP,
-                     DIALOGUE_BOX_CHECK_LEFT:DIALOGUE_BOX_CHECK_RIGHT]
-    bottom_border = img[BOTTOM_BOX_INNER_BOTTOM:DIALOGUE_BOX_BOTTOM,
-                        DIALOGUE_BOX_CHECK_LEFT:DIALOGUE_BOX_CHECK_RIGHT]
-    left_border = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM, :DIALOGUE_BOX_CHECK_LEFT]
-    n_top_tiles = (DIALOGUE_BOX_CHECK_RIGHT - DIALOGUE_BOX_CHECK_LEFT) // TILE_SIZE
-    n_side_tiles = (BOTTOM_BOX_INNER_BOTTOM - BOTTOM_BOX_INNER_TOP) // TILE_SIZE
-    for i in range(n_top_tiles):
-        sl = slice(i * TILE_SIZE, (i + 1) * TILE_SIZE)
-        if not (is_horizontal_border_tile(top_border[:, sl])
-                and is_horizontal_border_tile(bottom_border[:, sl])):
-            return False
-    for i in range(n_side_tiles):
-        if not is_vertical_border_tile(left_border[i * TILE_SIZE:(i + 1) * TILE_SIZE, :]):
-            return False
-    return True
 
 
 def _evaluate_cutscene_frame_change(
@@ -536,18 +640,6 @@ def is_camera_scroll_change(earlier: np.ndarray, later: np.ndarray) -> bool:
     return best_mismatch <= 0.05
 
 
-BANNER_TOP = 112
-BANNER_INNER_TOP = 120
-BANNER_INNER_BOTTOM = 136
-BANNER_BOTTOM = 144
-BANNER_MIN_LIGHT_FRACTION = 0.65
-
-MODAL_MIN_SPAN_TILES = 5
-MODAL_MIN_LIGHT_FRACTION = 0.50
-MODAL_MIN_MARGIN_LIGHT_FRACTION = 0.75
-MODAL_MIN_INNER_DARK_PIXELS = 25
-
-
 def is_horizontal_border_tile(raw_tile: np.ndarray) -> bool:
     """Return True if an 8x8 tile has horizontal UI frame border lines."""
     if raw_tile.shape[:2] != (TILE_SIZE, TILE_SIZE):
@@ -570,6 +662,80 @@ def is_vertical_border_tile(raw_tile: np.ndarray) -> bool:
     col_dark = (tile < DARK_INK).mean(axis=0)
     col_light = (tile >= LIGHT_BACKGROUND).mean(axis=0)
     return bool((col_dark >= 0.5).any() and (col_light >= 0.5).any())
+
+
+def has_bottom_dialogue_box(frame: np.ndarray) -> bool:
+    """Return True if the bottom of the screen shows a bordered dialogue box (even if blank)."""
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < DIALOGUE_BOX_CHECK_RIGHT:
+        return False
+    inner = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM,
+                DIALOGUE_BOX_CHECK_LEFT:DIALOGUE_BOX_CHECK_RIGHT]
+    if float((inner >= DIALOGUE_BOX_WHITE).mean()) < DIALOGUE_BOX_MIN_WHITE_FRACTION:
+        return False
+    top_border = img[DIALOGUE_BOX_TOP:BOTTOM_BOX_INNER_TOP,
+                     DIALOGUE_BOX_CHECK_LEFT:DIALOGUE_BOX_CHECK_RIGHT]
+    bottom_border = img[BOTTOM_BOX_INNER_BOTTOM:DIALOGUE_BOX_BOTTOM,
+                        DIALOGUE_BOX_CHECK_LEFT:DIALOGUE_BOX_CHECK_RIGHT]
+    left_border = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM, :DIALOGUE_BOX_CHECK_LEFT]
+    n_top_tiles = (DIALOGUE_BOX_CHECK_RIGHT - DIALOGUE_BOX_CHECK_LEFT) // TILE_SIZE
+    n_side_tiles = (BOTTOM_BOX_INNER_BOTTOM - BOTTOM_BOX_INNER_TOP) // TILE_SIZE
+    for i in range(n_top_tiles):
+        sl = slice(i * TILE_SIZE, (i + 1) * TILE_SIZE)
+        if not (is_horizontal_border_tile(top_border[:, sl])
+                and is_horizontal_border_tile(bottom_border[:, sl])):
+            return False
+    for i in range(n_side_tiles):
+        if not is_vertical_border_tile(left_border[i * TILE_SIZE:(i + 1) * TILE_SIZE, :]):
+            return False
+    return True
+
+
+def has_battle_menu_box(frame: np.ndarray) -> bool:
+    """Return True if the bottom box has an interior vertical menu border (command or move menu)."""
+    img = _grey_frame(frame)
+    if img.shape[0] < BOTTOM_BOX_INNER_BOTTOM or img.shape[1] < BOTTOM_BOX_INNER_RIGHT:
+        return False
+    if not has_bottom_dialogue_box(img):
+        return False
+    interior = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM,
+                   BOTTOM_BOX_INNER_LEFT:DIALOGUE_BOX_CHECK_RIGHT]
+    if (interior >= LIGHT_BACKGROUND).mean() < 0.5:
+        return False
+    col_dark = (interior < DARK_INK).mean(axis=0)
+    n_border_cols = int((col_dark >= BORDER_DARK_FRACTION).sum())
+    if 1 <= n_border_cols <= MAX_BORDER_COLS:
+        return True
+    for tx in (4, 8):
+        x0 = tx * TILE_SIZE
+        if all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, x0:x0 + TILE_SIZE])
+               for ty in range(13, 17)):
+            gutter = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM, TILE_SIZE:x0]
+            if gutter.size > 0 and float((gutter >= DIALOGUE_BOX_WHITE).mean()) >= 0.85:
+                return True
+    return False
+
+
+def is_battle_command_menu(frame: np.ndarray) -> bool:
+    """Return True when the 2x2 battle command menu (FIGHT / PKMN / ITEM|PACK / RUN) is open in the bottom box."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    if not has_bottom_dialogue_box(img):
+        return False
+    if not all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 8 * TILE_SIZE:9 * TILE_SIZE])
+               for ty in range(13, 17)):
+        return False
+    gutter = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM, TILE_SIZE:8 * TILE_SIZE]
+    if gutter.size == 0 or float((gutter >= DIALOGUE_BOX_WHITE).mean()) < 0.85:
+        return False
+    return any(
+        is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+        for ty in range(13, 17)
+        for tx in range(9, 19)
+    )
 
 
 def is_ui_horizontal_border_tile(raw_tile: np.ndarray) -> bool:
@@ -750,20 +916,6 @@ def has_emote_bubble(frame: np.ndarray) -> bool:
     return False
 
 
-TOP_BOX_TOP = 0
-TOP_BOX_INNER_TOP = 8
-TOP_BOX_INNER_BOTTOM = 24
-TOP_BOX_BOTTOM = 32
-TOP_BOX_INNER_LEFT = 8
-TOP_BOX_INNER_RIGHT = 152
-
-BATTLE_UPPER_BOTTOM = 96
-BATTLE_TOP_STRIP_BOTTOM = 16
-BATTLE_MID_X = 80
-BATTLE_MIN_UPPER_WHITE_FRACTION = 0.75
-BATTLE_MIN_HALF_WHITE_FRACTION = 0.65
-
-
 def has_top_dialogue_box(frame: np.ndarray) -> bool:
     """Return True if a full-width 4-tile-tall bordered box is drawn at the top of the screen."""
     img = _grey_frame(frame)
@@ -786,11 +938,163 @@ def has_top_dialogue_box(frame: np.ndarray) -> bool:
     return True
 
 
-LEVEL_GLYPH_SIGNATURE = (0, 0, 24, 88, 24, 88, 30, 0)
-HOLLOW_CURSOR_SIGNATURES = {
-    (96, 80, 72, 68, 72, 80, 96, 0),
-    (0, 96, 80, 72, 68, 72, 80, 96),
-}
+def is_pack_screen(frame: np.ndarray) -> bool:
+    """Return True if the screen shows the Generation 2 Pack screen (with or without an open sub-box or transition frame)."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    if not has_bottom_dialogue_box(img):
+        return False
+    top_bar = img[:TILE_SIZE, :]
+    if float((top_bar < DARK_INK).mean()) < 0.65 or int((top_bar >= LIGHT_BACKGROUND).sum()) < 40:
+        return False
+    sidebar = img[TILE_SIZE:BATTLE_UPPER_BOTTOM, :5 * TILE_SIZE]
+    label_band = img[58:76, 2:38]
+    if float((sidebar < LIGHT_BACKGROUND).mean()) < 0.65 or float((label_band < DARK_INK).mean()) < 0.60:
+        return False
+    item_area = img[TILE_SIZE:BATTLE_UPPER_BOTTOM, 5 * TILE_SIZE:GRID_COLS * TILE_SIZE]
+    if float((item_area >= LIGHT_BACKGROUND).mean()) < 0.70:
+        return False
+    return True
+
+
+def pack_action_box_height(frame: np.ndarray) -> int:
+    """Return the vertical tile height of an enclosed Pack action sub-box, or 0 if none is open."""
+    if frame is None:
+        return 0
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return 0
+    max_h = 0
+    for left_tx in range(10, 16):
+        span_end = min(19, left_tx + 5)
+        if span_end <= left_tx + 2:
+            continue
+        for top_ty in range(3, 10):
+            if not all(
+                is_horizontal_border_tile(img[top_ty * TILE_SIZE:(top_ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+                for tx in range(left_tx + 1, span_end)
+            ):
+                continue
+            for bot_ty in range(top_ty + 3, 12):
+                if not all(
+                    is_horizontal_border_tile(img[bot_ty * TILE_SIZE:(bot_ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+                    for tx in range(left_tx + 1, span_end)
+                ):
+                    continue
+                if all(
+                    is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, left_tx * TILE_SIZE:(left_tx + 1) * TILE_SIZE])
+                    for ty in range(top_ty + 1, bot_ty)
+                ):
+                    max_h = max(max_h, bot_ty - top_ty + 1)
+    return max_h
+
+
+def is_pack_action_subbox_screen(frame: np.ndarray) -> bool:
+    """Return True if a Generation 2 Pack screen has a 2-option in-battle USE/QUIT action sub-box open."""
+    if not is_pack_screen(frame):
+        return False
+    img = _grey_frame(frame)
+    if has_quantity_selector_box(img):
+        return False
+    return 4 <= pack_action_box_height(img) <= 5
+
+
+def has_right_aligned_ui_box(frame: np.ndarray) -> bool:
+    """Return True if a bordered menu/choice box is anchored along the right edge (col 19) in the upper screen."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < 12 * TILE_SIZE or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    right_v19 = sum(
+        1 for ty in range(1, 12)
+        if is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 19 * TILE_SIZE:20 * TILE_SIZE])
+    )
+    if right_v19 < 3:
+        return False
+    return any(
+        all(
+            is_horizontal_border_tile(img[top_ty * TILE_SIZE:(top_ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+            for tx in range(15, 19)
+        )
+        for top_ty in range(0, 10)
+    )
+
+
+def is_move_selection_screen(frame: np.ndarray) -> bool:
+    """Return True when the 4-move selection menu and TYPE/PP overlay box are open in battle."""
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    if not has_bottom_dialogue_box(img):
+        return False
+    if not all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 4 * TILE_SIZE:5 * TILE_SIZE])
+               for ty in range(13, 17)):
+        return False
+    if float((img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM, TILE_SIZE:4 * TILE_SIZE]
+              >= DIALOGUE_BOX_WHITE).mean()) < 0.90:
+        return False
+    if not any(is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE])
+               for ty in range(13, 17)):
+        return False
+    if not all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, :TILE_SIZE])
+               and is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 10 * TILE_SIZE:11 * TILE_SIZE])
+               for ty in range(8, 11)):
+        return False
+    if float((img[8 * TILE_SIZE:11 * TILE_SIZE, TILE_SIZE:10 * TILE_SIZE] >= LIGHT_BACKGROUND).mean()) < 0.65:
+        return False
+    return True
+
+
+def is_battle_menu_crop(crop: np.ndarray) -> bool:
+    """Return True if a bottom-box crop shows a battle command menu or move selection menu rather than dialogue."""
+    if crop is None or crop.size == 0:
+        return False
+    img = _grey_frame(crop)
+    h, w = img.shape[:2]
+    max_ty = h // TILE_SIZE
+    max_tx = w // TILE_SIZE
+    for ty in range(max_ty):
+        y0 = ty * TILE_SIZE
+        for tx in range(max_tx):
+            x0 = tx * TILE_SIZE
+            if is_cursor_tile(img[y0:y0 + TILE_SIZE, x0:x0 + TILE_SIZE]):
+                return True
+    if h < 32 or w < 64:
+        return False
+    y0 = (h - 32) // 2 if h > 32 else 0
+    inner = img[y0:y0 + 32, :]
+    for x in range(16, w - 24, 2):
+        strip = inner[:, x:x + TILE_SIZE]
+        if all(is_vertical_border_tile(strip[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, :]) for ty in range(4)):
+            left_pad = inner[:, max(0, x - 16):x]
+            if left_pad.size > 0 and float((left_pad >= DIALOGUE_BOX_WHITE).mean()) >= 0.85:
+                return True
+    return False
+
+
+def is_battle_defeat_text(texts: Iterable[str]) -> bool:
+    """Return True if any dialogue string indicates the player lost all usable Pokemon and blacked/whited out."""
+    combined = " ".join(str(t) for t in (texts or ()) if t)
+    if not combined:
+        return False
+    return any(pattern.search(combined) is not None for pattern in DEFEAT_TEXT_PATTERNS)
+
+
+def has_player_pokemon_fainted_text(texts: Iterable[str]) -> bool:
+    """Return True if any dialogue string reports one of the player's own Pokemon fainting (excluding Enemy/Wild/Foe)."""
+    for text in (texts or ()):
+        if text and PLAYER_FAINT_PATTERN.search(str(text)) is not None:
+            return True
+    return False
+
+
+def _tile_row_signature(tile_2d: np.ndarray) -> Tuple[int, ...]:
+    dark = (tile_2d < DARK_INK).astype(np.uint8)
+    return tuple(int(v) for v in (dark @ _ROW_BIT_WEIGHTS))
 
 
 def is_party_cursor_tile(raw_tile: np.ndarray) -> bool:
@@ -803,6 +1107,250 @@ def is_party_cursor_tile(raw_tile: np.ndarray) -> bool:
     if float((tile_2d >= LIGHT_BACKGROUND).mean()) < 0.50:
         return False
     return _tile_row_signature(tile_2d) in HOLLOW_CURSOR_SIGNATURES
+
+
+def _read_tile_hp_fraction(img: np.ndarray, ty: int, slash_tx: int) -> Optional[Tuple[int, int]]:
+    y0 = ty * TILE_SIZE
+    if img.shape[0] < y0 + TILE_SIZE or img.shape[1] < (slash_tx + 4) * TILE_SIZE:
+        return None
+    slash_sig = _tile_row_signature(img[y0:y0 + TILE_SIZE, slash_tx * TILE_SIZE:(slash_tx + 1) * TILE_SIZE])
+    if slash_sig not in HUD_SLASH_TEMPLATES:
+        return None
+    cur_digits: List[str] = []
+    max_digits: List[str] = []
+    for tx, target in (
+        (slash_tx - 3, cur_digits),
+        (slash_tx - 2, cur_digits),
+        (slash_tx - 1, cur_digits),
+        (slash_tx + 1, max_digits),
+        (slash_tx + 2, max_digits),
+        (slash_tx + 3, max_digits),
+    ):
+        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
+        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.50:
+            return None
+        sig = _tile_row_signature(tile)
+        if not any(sig):
+            if target:
+                return None
+            continue
+        digit = HUD_DIGIT_TEMPLATES.get(sig)
+        if digit is None:
+            return None
+        target.append(str(digit))
+    if not cur_digits or not max_digits:
+        return None
+    cur_hp, max_hp = int("".join(cur_digits)), int("".join(max_digits))
+    if 0 <= cur_hp <= max_hp and 10 <= max_hp <= 999:
+        return (cur_hp, max_hp)
+    return None
+
+
+def read_tile_text(img: np.ndarray, ty: int, tx_start: int, tx_end: int) -> str:
+    """Read a contiguous uppercase/digit text string from 8x8 tiles on row ty in [tx_start, tx_end)."""
+    img = _grey_frame(img)
+    y0 = ty * TILE_SIZE
+    if img.shape[0] < y0 + TILE_SIZE:
+        return ""
+    max_tx = min(tx_end, img.shape[1] // TILE_SIZE)
+    chars: List[str] = []
+    for tx in range(tx_start, max_tx):
+        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
+        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
+            break
+        sig = _tile_row_signature(tile)
+        if not any(sig):
+            chars.append(" ")
+        elif sig in HUD_LETTER_TEMPLATES:
+            chars.append(HUD_LETTER_TEMPLATES[sig])
+        elif sig in HUD_DIGIT_TEMPLATES:
+            chars.append(str(HUD_DIGIT_TEMPLATES[sig]))
+        else:
+            break
+    return " ".join("".join(chars).split())
+
+
+def is_pokemon_stats_screen(frame: np.ndarray) -> bool:
+    """Return True if the screen displays a Generation 1 or Generation 2 Pokemon summary/stats screen."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    poke_name = read_tile_text(img, 1, 9, 19)
+    if len(poke_name) >= 2:
+        p1_stats = sum(
+            1
+            for ty, tok in ((9, "ATTACK"), (11, "DEFENSE"), (13, "SPEED"), (15, "SPECIAL"))
+            if tok in read_tile_text(img, ty, 1, 10)
+        )
+        status_hdr = "STATUS" in read_tile_text(img, 6, 9, 19)
+        exp_hdr = "EXP" in read_tile_text(img, 3, 9, 19) or "LEVEL UP" in read_tile_text(img, 5, 9, 19)
+        if p1_stats >= 2 or (p1_stats >= 1 and status_hdr) or exp_hdr:
+            return True
+    stat_hits = 0
+    for ty in range(2, 17):
+        row_txt = read_tile_text(img, ty, 0, 20)
+        if any(k in row_txt for k in ("ATTACK", "DEFENSE", "SPEED", "SPECIAL", "SPCL", "EXP POINTS", "LEVEL UP")):
+            stat_hits += 1
+    return stat_hits >= 2
+
+
+def read_pokemon_stats_screen_moves(frame: np.ndarray) -> Optional[Tuple[str, List[str]]]:
+    """Return (pokemon_name, move_names) when a Pokemon stats/moves summary screen is open and displays learned moves, or None."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return None
+    poke_name = read_tile_text(img, 1, 9, 19)
+    exp_hdr = read_tile_text(img, 3, 9, 19)
+    lvl_hdr = read_tile_text(img, 5, 9, 19)
+    if len(poke_name) >= 2 and ("EXP" in exp_hdr or "LEVEL UP" in lvl_hdr):
+        moves: List[str] = []
+        for ty in (9, 11, 13, 15):
+            mv = read_tile_text(img, ty, 2, 15).strip(" !.?-")
+            if len(mv) >= 3 and re.match(r"^[A-Z][A-Z0-9 -]{2,14}$", mv):
+                moves.append(mv)
+        if moves:
+            return (poke_name, moves)
+    return None
+
+
+def read_move_menu_pp(frame: np.ndarray) -> Optional[Tuple[int, int]]:
+    """Return (cur_pp, max_pp) read from the TYPE/PP overlay box at tile row 11, or None."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    y0 = 11 * TILE_SIZE
+    if img.shape[0] < y0 + TILE_SIZE or img.shape[1] < 10 * TILE_SIZE:
+        return None
+    if not all(
+        is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, :TILE_SIZE])
+        and is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 10 * TILE_SIZE:11 * TILE_SIZE])
+        for ty in range(8, 11)
+    ):
+        return None
+    slash_sig = _tile_row_signature(img[y0:y0 + TILE_SIZE, 7 * TILE_SIZE:8 * TILE_SIZE])
+    if slash_sig not in HUD_SLASH_TEMPLATES:
+        return None
+    cur_digits: List[str] = []
+    max_digits: List[str] = []
+    for tx, target in ((5, cur_digits), (6, cur_digits), (8, max_digits), (9, max_digits)):
+        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
+        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
+            return None
+        sig = _tile_row_signature(tile)
+        if not any(sig):
+            if target:
+                return None
+            continue
+        digit = HUD_DIGIT_TEMPLATES.get(sig)
+        if digit is None:
+            return None
+        target.append(str(digit))
+    if not cur_digits or not max_digits:
+        return None
+    cur_pp, max_pp = int("".join(cur_digits)), int("".join(max_digits))
+    if 0 <= cur_pp <= max_pp and 1 <= max_pp <= 99:
+        return (cur_pp, max_pp)
+    return None
+
+
+def read_move_menu_cursor_slot(frame: np.ndarray) -> Optional[int]:
+    """Return the selected move slot (1..4) when the 4-move selection menu is open, or None."""
+    if frame is None or not is_move_selection_screen(frame):
+        return None
+    img = _grey_frame(frame)
+    for slot, ty in enumerate((13, 14, 15, 16), 1):
+        if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE]):
+            return slot
+    return None
+
+
+def read_move_menu_names(frame: np.ndarray) -> Dict[int, str]:
+    """Return a dict mapping move slot (1..4) to move name (or prefix) on an open move selection screen."""
+    if frame is None or not is_move_selection_screen(frame):
+        return {}
+    img = _grey_frame(frame)
+    names: Dict[int, str] = {}
+    for slot, ty in enumerate((13, 14, 15, 16), 1):
+        name = read_tile_text(img, ty, 6, 14)
+        if name and name != "-":
+            names[slot] = name
+    return names
+
+
+def read_move_menu_type(frame: np.ndarray) -> Optional[str]:
+    """Return the selected move's type string (e.g. 'NORMAL', 'FIRE') from the TYPE/ overlay box at tile row 10, or None."""
+    if frame is None or not is_move_selection_screen(frame):
+        return None
+    img = _grey_frame(frame)
+    if read_move_menu_pp(img) is None:
+        return None
+    t_str = read_tile_text(img, 10, 1, 10)
+    if t_str and len(t_str) >= 2 and t_str != "TYPE":
+        return t_str
+    return None
+
+
+def is_no_pp_dialogue_frame(frame: np.ndarray) -> bool:
+    """Return True when the 'No PP left for this move!' dialogue box is displayed below a 0/max PP overlay box."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if not has_bottom_dialogue_box(img) or is_move_selection_screen(img):
+        return False
+    pp = read_move_menu_pp(img)
+    return pp is not None and pp[0] == 0
+
+
+def _read_status_code_on_row(img: np.ndarray, ty: int, tx_start: int, tx_end: int) -> Optional[str]:
+    y0 = ty * TILE_SIZE
+    if img.shape[0] < y0 + TILE_SIZE:
+        return None
+    max_tx = min(tx_end, img.shape[1] // TILE_SIZE)
+    row_chars: List[str] = []
+    for tx in range(tx_start, max_tx):
+        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
+        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
+            row_chars.append(" ")
+            continue
+        sig = _tile_row_signature(tile)
+        row_chars.append(HUD_LETTER_TEMPLATES.get(sig, " "))
+    joined = "".join(row_chars)
+    for code in STATUS_CODES:
+        if code in joined:
+            return code
+    return None
+
+
+def _read_hud_level_on_row(img: np.ndarray, ty: int, tx_start: int, tx_end: int) -> Optional[int]:
+    y0 = ty * TILE_SIZE
+    if img.shape[0] < y0 + TILE_SIZE:
+        return None
+    max_tx = min(tx_end, img.shape[1] // TILE_SIZE)
+    for tx in range(tx_start, max_tx - 1):
+        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
+        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
+            continue
+        if _tile_row_signature(tile) not in HUD_LEVEL_PREFIX_SIGNATURES:
+            continue
+        digits: List[str] = []
+        for dtx in range(tx + 1, min(tx + 4, max_tx)):
+            dtile = img[y0:y0 + TILE_SIZE, dtx * TILE_SIZE:(dtx + 1) * TILE_SIZE]
+            if float((dtile >= LIGHT_BACKGROUND).mean()) < 0.45:
+                break
+            dsig = _tile_row_signature(dtile)
+            if dsig in HUD_DIGIT_TEMPLATES:
+                digits.append(str(HUD_DIGIT_TEMPLATES[dsig]))
+            else:
+                break
+        if digits:
+            val = int("".join(digits))
+            if 1 <= val <= 100:
+                return val
+    return None
 
 
 def is_party_menu_screen(frame: np.ndarray) -> bool:
@@ -863,104 +1411,6 @@ def is_party_menu_screen(frame: np.ndarray) -> bool:
     return False
 
 
-def is_party_menu_selection_screen(frame: np.ndarray) -> bool:
-    """Return True if the party menu screen is waiting for a Pokemon target or action selection rather than displaying an effect dialogue box."""
-    if not is_party_menu_screen(frame):
-        return False
-    img = _grey_frame(frame)
-    if has_menu_cursor(img):
-        return True
-    return not has_bottom_dialogue_box(img)
-
-
-def is_pack_screen(frame: np.ndarray) -> bool:
-    """Return True if the screen shows the Generation 2 Pack screen (with or without an open sub-box or transition frame)."""
-    if frame is None:
-        return False
-    img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    if not has_bottom_dialogue_box(img):
-        return False
-    top_bar = img[:TILE_SIZE, :]
-    if float((top_bar < DARK_INK).mean()) < 0.65 or int((top_bar >= LIGHT_BACKGROUND).sum()) < 40:
-        return False
-    sidebar = img[TILE_SIZE:BATTLE_UPPER_BOTTOM, :5 * TILE_SIZE]
-    label_band = img[58:76, 2:38]
-    if float((sidebar < LIGHT_BACKGROUND).mean()) < 0.65 or float((label_band < DARK_INK).mean()) < 0.60:
-        return False
-    item_area = img[TILE_SIZE:BATTLE_UPPER_BOTTOM, 5 * TILE_SIZE:GRID_COLS * TILE_SIZE]
-    if float((item_area >= LIGHT_BACKGROUND).mean()) < 0.70:
-        return False
-    return True
-
-
-def pack_action_box_height(frame: np.ndarray) -> int:
-    """Return the vertical tile height of an enclosed Pack action sub-box, or 0 if none is open."""
-    if frame is None:
-        return 0
-    img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return 0
-    max_h = 0
-    for left_tx in range(10, 16):
-        span_end = min(19, left_tx + 5)
-        if span_end <= left_tx + 2:
-            continue
-        for top_ty in range(3, 10):
-            if not all(
-                is_horizontal_border_tile(img[top_ty * TILE_SIZE:(top_ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-                for tx in range(left_tx + 1, span_end)
-            ):
-                continue
-            for bot_ty in range(top_ty + 3, 12):
-                if not all(
-                    is_horizontal_border_tile(img[bot_ty * TILE_SIZE:(bot_ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-                    for tx in range(left_tx + 1, span_end)
-                ):
-                    continue
-                if all(
-                    is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, left_tx * TILE_SIZE:(left_tx + 1) * TILE_SIZE])
-                    for ty in range(top_ty + 1, bot_ty)
-                ):
-                    max_h = max(max_h, bot_ty - top_ty + 1)
-    return max_h
-
-
-def is_pack_item_list_screen(frame: np.ndarray) -> bool:
-    """Return True if the screen shows the Generation 2 Pack item list without an open action/quantity sub-box or TM/HM startup dialogue."""
-    if not is_pack_screen(frame):
-        return False
-    img = _grey_frame(frame)
-    if pack_action_box_height(img) >= 4:
-        return False
-    if has_quantity_selector_box(img):
-        return False
-    if is_tm_hm_startup_dialogue_frame(img):
-        return False
-    return True
-
-
-def is_pack_action_subbox_screen(frame: np.ndarray) -> bool:
-    """Return True if a Generation 2 Pack screen has a 2-option in-battle USE/QUIT action sub-box open."""
-    if not is_pack_screen(frame):
-        return False
-    img = _grey_frame(frame)
-    if has_quantity_selector_box(img):
-        return False
-    return 4 <= pack_action_box_height(img) <= 5
-
-
-def is_overworld_pack_menu(frame: np.ndarray) -> bool:
-    """Return True if a Generation 2 Pack screen has an overworld-only multi-row action box (3+ options), quantity selector, or TM/HM pocket open."""
-    if not is_pack_screen(frame):
-        return False
-    img = _grey_frame(frame)
-    if has_quantity_selector_box(img) or is_tm_hm_pack_pocket(img) or is_tm_hm_startup_dialogue_frame(img):
-        return True
-    return pack_action_box_height(img) >= 6
-
-
 def is_start_menu_screen(frame: np.ndarray) -> bool:
     """Return True if the right-hand overworld Start menu box is open on screen."""
     if frame is None:
@@ -987,28 +1437,6 @@ def is_start_menu_screen(frame: np.ndarray) -> bool:
     return False
 
 
-def has_right_aligned_ui_box(frame: np.ndarray) -> bool:
-    """Return True if a bordered menu/choice box is anchored along the right edge (col 19) in the upper screen."""
-    if frame is None:
-        return False
-    img = _grey_frame(frame)
-    if img.shape[0] < 12 * TILE_SIZE or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    right_v19 = sum(
-        1 for ty in range(1, 12)
-        if is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 19 * TILE_SIZE:20 * TILE_SIZE])
-    )
-    if right_v19 < 3:
-        return False
-    return any(
-        all(
-            is_horizontal_border_tile(img[top_ty * TILE_SIZE:(top_ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-            for tx in range(15, 19)
-        )
-        for top_ty in range(0, 10)
-    )
-
-
 def has_gen1_item_box_border(frame: np.ndarray) -> bool:
     """Return True when the Generation 1 ITEM list box border is drawn on the upper screen (with or without a sub-box or bottom dialogue box)."""
     if frame is None:
@@ -1031,89 +1459,291 @@ def has_gen1_item_box_border(frame: np.ndarray) -> bool:
     return float((inner >= LIGHT_BACKGROUND).mean()) >= 0.70
 
 
-def is_pokemon_stats_screen(frame: np.ndarray) -> bool:
-    """Return True if the screen displays a Generation 1 or Generation 2 Pokemon summary/stats screen."""
-    if frame is None:
-        return False
-    img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    poke_name = read_tile_text(img, 1, 9, 19)
-    if len(poke_name) >= 2:
-        p1_stats = sum(
-            1
-            for ty, tok in ((9, "ATTACK"), (11, "DEFENSE"), (13, "SPEED"), (15, "SPECIAL"))
-            if tok in read_tile_text(img, ty, 1, 10)
-        )
-        status_hdr = "STATUS" in read_tile_text(img, 6, 9, 19)
-        exp_hdr = "EXP" in read_tile_text(img, 3, 9, 19) or "LEVEL UP" in read_tile_text(img, 5, 9, 19)
-        if p1_stats >= 2 or (p1_stats >= 1 and status_hdr) or exp_hdr:
-            return True
-    stat_hits = 0
-    for ty in range(2, 17):
-        row_txt = read_tile_text(img, ty, 0, 20)
-        if any(k in row_txt for k in ("ATTACK", "DEFENSE", "SPEED", "SPECIAL", "SPCL", "EXP POINTS", "LEVEL UP")):
-            stat_hits += 1
-    return stat_hits >= 2
-
-
-def read_pokemon_stats_screen_moves(frame: np.ndarray) -> Optional[Tuple[str, List[str]]]:
-    """Return (pokemon_name, move_names) when a Pokemon stats/moves summary screen is open and displays learned moves, or None."""
+def read_battle_hud_hp(frame: np.ndarray) -> Optional[Tuple[int, int]]:
+    """Return (cur_hp, max_hp) read from the player's battle HUD at tile row 10, or None if not visible."""
     if frame is None:
         return None
     img = _grey_frame(frame)
     if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
         return None
-    poke_name = read_tile_text(img, 1, 9, 19)
-    exp_hdr = read_tile_text(img, 3, 9, 19)
-    lvl_hdr = read_tile_text(img, 5, 9, 19)
-    if len(poke_name) >= 2 and ("EXP" in exp_hdr or "LEVEL UP" in lvl_hdr):
-        moves: List[str] = []
-        for ty in (9, 11, 13, 15):
-            mv = read_tile_text(img, ty, 2, 15).strip(" !.?-")
-            if len(mv) >= 3 and re.match(r"^[A-Z][A-Z0-9 -]{2,14}$", mv):
-                moves.append(mv)
-        if moves:
-            return (poke_name, moves)
+    if is_party_menu_screen(img) or is_pack_screen(img):
+        return None
+    return _read_tile_hp_fraction(img, ty=10, slash_tx=14)
+
+
+def read_party_menu_hp(frame: np.ndarray) -> Optional[Tuple[int, int]]:
+    """Return (cur_hp, max_hp) read from the selected (or lead) Pokemon on the party menu screen, or None."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    if not is_party_menu_screen(img):
+        return None
+    for slot_ty in (1, 3, 5, 7, 9, 11):
+        for cursor_ty in (slot_ty - 1, slot_ty):
+            if 0 <= cursor_ty < 12 and is_cursor_tile(
+                img[cursor_ty * TILE_SIZE:(cursor_ty + 1) * TILE_SIZE, :TILE_SIZE]
+            ):
+                hp = _read_tile_hp_fraction(img, ty=slot_ty, slash_tx=16)
+                if hp is not None:
+                    return hp
+    return _read_tile_hp_fraction(img, ty=1, slash_tx=16)
+
+
+def read_battle_hud_level(frame: np.ndarray) -> Optional[int]:
+    """Return the active player Pokemon's level (1..100) from the battle HUD at tile row 8, or None."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    if read_battle_hud_hp(img) is None:
+        return None
+    return _read_hud_level_on_row(img, ty=8, tx_start=12, tx_end=19)
+
+
+def read_party_menu_level(frame: np.ndarray) -> Optional[int]:
+    """Return the selected (or lead) Pokemon's level (1..100) from the party menu screen, or None."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    if not is_party_menu_screen(img):
+        return None
+    target_slot_ty = 1
+    for slot_ty in (1, 3, 5, 7, 9, 11):
+        found_cursor = False
+        for cursor_ty in (slot_ty - 1, slot_ty):
+            if 0 <= cursor_ty < 12 and is_cursor_tile(
+                img[cursor_ty * TILE_SIZE:(cursor_ty + 1) * TILE_SIZE, :TILE_SIZE]
+            ):
+                if _read_tile_hp_fraction(img, ty=slot_ty, slash_tx=16) is not None:
+                    target_slot_ty = slot_ty
+                    found_cursor = True
+                    break
+        if found_cursor:
+            break
+    for check_ty in (target_slot_ty - 1, target_slot_ty, target_slot_ty + 1):
+        if 0 <= check_ty < 13:
+            lvl = _read_hud_level_on_row(img, ty=check_ty, tx_start=6, tx_end=18)
+            if lvl is not None:
+                return lvl
     return None
 
 
-def is_overworld_menu_or_ui_screen(frame: np.ndarray) -> bool:
-    """Return True if the screen displays an overworld or full-screen menu/UI layout (party, Pack, Start menu, Gen 1 item list, Pokemon stats summary, top box, or modal preview)."""
+def read_battle_hud_status(frame: np.ndarray) -> Optional[str]:
+    """Return the active Pokemon's status code ('PSN', 'BRN', 'PAR', 'SLP', 'FRZ'), '' if healthy, or None if HUD not visible."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    if read_battle_hud_hp(img) is None:
+        return None
+    code = _read_status_code_on_row(img, ty=8, tx_start=12, tx_end=19)
+    return code if code is not None else ""
+
+
+def read_party_menu_status(frame: np.ndarray) -> Optional[str]:
+    """Return the selected (or lead) Pokemon's status code ('PSN', 'BRN', 'PAR', 'SLP', 'FRZ'), '' if healthy, or None."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    if not is_party_menu_screen(img):
+        return None
+    target_slot_ty = 1
+    for slot_ty in (1, 3, 5, 7, 9, 11):
+        found_cursor = False
+        for cursor_ty in (slot_ty - 1, slot_ty):
+            if 0 <= cursor_ty < 12 and is_cursor_tile(
+                img[cursor_ty * TILE_SIZE:(cursor_ty + 1) * TILE_SIZE, :TILE_SIZE]
+            ):
+                if _read_tile_hp_fraction(img, ty=slot_ty, slash_tx=16) is not None:
+                    target_slot_ty = slot_ty
+                    found_cursor = True
+                    break
+        if found_cursor:
+            break
+    if _read_tile_hp_fraction(img, ty=target_slot_ty, slash_tx=16) is None:
+        return None
+    for check_ty in (target_slot_ty - 1, target_slot_ty, target_slot_ty + 1):
+        if 0 <= check_ty < 13:
+            code = _read_status_code_on_row(img, ty=check_ty, tx_start=9, tx_end=20)
+            if code is not None:
+                return code
+    return ""
+
+
+def read_dialogue_box_lines(frame: np.ndarray, tx_start: int = 1, tx_end: int = 18) -> Tuple[str, str]:
+    """Read the two mixed-case text lines (tile rows 14 and 16) inside the bottom dialogue box."""
+    if frame is None or not has_bottom_dialogue_box(frame):
+        return ("", "")
+    img = _grey_frame(frame)
+    lines: List[str] = []
+    max_tx = min(tx_end, img.shape[1] // TILE_SIZE)
+    for ty in (14, 16):
+        y0 = ty * TILE_SIZE
+        if img.shape[0] < y0 + TILE_SIZE:
+            lines.append("")
+            continue
+        chars: List[str] = []
+        for tx in range(tx_start, max_tx):
+            tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
+            if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
+                break
+            sig = _tile_row_signature(tile)
+            if not any(sig):
+                chars.append(" ")
+            elif sig in HUD_LETTER_TEMPLATES:
+                chars.append(HUD_LETTER_TEMPLATES[sig])
+            elif sig in DIALOGUE_LOWER_TEMPLATES:
+                chars.append(DIALOGUE_LOWER_TEMPLATES[sig])
+            elif sig in HUD_DIGIT_TEMPLATES:
+                chars.append(str(HUD_DIGIT_TEMPLATES[sig]))
+            else:
+                chars.append(" ")
+        lines.append(" ".join("".join(chars).split()))
+    return (lines[0], lines[1])
+
+
+def is_tm_hm_startup_dialogue_frame(frame: np.ndarray) -> bool:
+    """Return True when the bottom dialogue box shows a TM/HM boot or teaching confirmation prompt ('Booted up...', 'It contained...', 'Teach ... to a POKeMON?')."""
+    if frame is None or not has_bottom_dialogue_box(frame) or is_party_menu_screen(frame):
+        return False
+    line1, line2 = read_dialogue_box_lines(frame, tx_start=1, tx_end=15)
+    l1_low = line1.lower()
+    l2_low = line2.lower()
+    if "booted up" in l1_low or l1_low.startswith("booted") or "booted a" in l1_low:
+        return True
+    if l1_low.startswith("it contain") or l1_low.startswith("it ontain") or "contained" in l1_low or "ontained" in l1_low:
+        return True
+    if l1_low.startswith("teach ") or l1_low.startswith("tea h ") or l2_low.startswith("to a p") or l1_low.startswith("use tm on") or l1_low.startswith("use hm on"):
+        return True
+    return False
+
+
+def is_pack_item_list_screen(frame: np.ndarray) -> bool:
+    """Return True if the screen shows the Generation 2 Pack item list without an open action/quantity sub-box or TM/HM startup dialogue."""
+    if not is_pack_screen(frame):
+        return False
+    img = _grey_frame(frame)
+    if pack_action_box_height(img) >= 4:
+        return False
+    if has_quantity_selector_box(img):
+        return False
+    if is_tm_hm_startup_dialogue_frame(img):
+        return False
+    return True
+
+
+def has_menu_cursor(frame: np.ndarray) -> bool:
+    """Return True if any 8x8 grid tile on screen contains a right-pointing menu cursor (or active Pack item list)."""
     if frame is None:
         return False
     img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    return (
-        has_top_dialogue_box(img)
-        or has_modal_preview_box(img)
-        or is_party_menu_screen(img)
-        or is_pack_screen(img)
-        or is_start_menu_screen(img)
-        or is_gen1_item_list_screen(img)
-        or is_item_use_subbox_screen(img)
-        or has_gen1_item_box_border(img)
-        or is_pokemon_stats_screen(img)
-    )
+    max_ty = min(GRID_ROWS, img.shape[0] // TILE_SIZE)
+    max_tx = min(GRID_COLS, img.shape[1] // TILE_SIZE)
+    for ty in range(max_ty):
+        y0 = ty * TILE_SIZE
+        for tx in range(max_tx):
+            x0 = tx * TILE_SIZE
+            if is_cursor_tile(img[y0:y0 + TILE_SIZE, x0:x0 + TILE_SIZE]):
+                return True
+    return is_pack_item_list_screen(img)
 
 
-def is_false_overworld_menu_state(frame: np.ndarray) -> bool:
-    """Return True when a screen reported as IN_MENU has no menu cursor, UI/menu layout, dialogue box, battle screen, or fade."""
-    if frame is None:
+def is_battle_decision_screen(frame: np.ndarray) -> bool:
+    """Return True when the battle screen displays a command menu, move list, or cursor choice box."""
+    return has_battle_menu_box(frame) or has_menu_cursor(frame)
+
+
+def is_party_menu_selection_screen(frame: np.ndarray) -> bool:
+    """Return True if the party menu screen is waiting for a Pokemon target or action selection rather than displaying an effect dialogue box."""
+    if not is_party_menu_screen(frame):
         return False
+    img = _grey_frame(frame)
+    if has_menu_cursor(img):
+        return True
+    return not has_bottom_dialogue_box(img)
+
+
+def is_empty_battle_bag_menu(frame: np.ndarray) -> bool:
+    """Return True when the in-battle item sub-menu is open with only CANCEL at row 1 and blank rows below."""
     img = _grey_frame(frame)
     if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
         return False
-    return not (
-        has_menu_cursor(img)
-        or is_overworld_menu_or_ui_screen(img)
-        or has_bottom_dialogue_box(img)
-        or is_gen1_item_list_screen(img)
-        or has_quantity_selector_box(img)
-        or is_battle_screen(img)
-        or is_blank_or_fade_frame(img)
-    )
+    if not has_bottom_dialogue_box(img):
+        return False
+    if is_pack_item_list_screen(img):
+        if not bool((img[2 * TILE_SIZE:3 * TILE_SIZE, 8 * TILE_SIZE:14 * TILE_SIZE] < DARK_INK).any()):
+            return False
+        below_pack = img[3 * TILE_SIZE:11 * TILE_SIZE, 5 * TILE_SIZE:20 * TILE_SIZE]
+        return int((below_pack < DARK_INK).sum()) <= 5 and float((below_pack >= DIALOGUE_BOX_WHITE).mean()) >= 0.98
+    if not is_cursor_tile(img[4 * TILE_SIZE:5 * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE]):
+        return False
+    if not all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 4 * TILE_SIZE:5 * TILE_SIZE])
+               for ty in range(3, 11)):
+        return False
+    if not all(is_horizontal_border_tile(img[2 * TILE_SIZE:3 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+               for tx in range(5, 19)):
+        return False
+    if not bool((img[4 * TILE_SIZE:5 * TILE_SIZE, 6 * TILE_SIZE:12 * TILE_SIZE] < DARK_INK).any()):
+        return False
+    below = img[5 * TILE_SIZE:11 * TILE_SIZE, 5 * TILE_SIZE:18 * TILE_SIZE]
+    return int((below < DARK_INK).sum()) == 0 and float((below >= DIALOGUE_BOX_WHITE).mean()) >= 0.98
+
+
+def is_gen1_item_list_screen(frame: np.ndarray) -> bool:
+    """Return True when the Generation 1 ITEM list box is open without an action/quantity sub-box."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < 13 * TILE_SIZE or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    if is_party_menu_screen(img) or is_pack_screen(img):
+        return False
+    if has_quantity_selector_box(img):
+        return False
+    if not all(is_horizontal_border_tile(img[2 * TILE_SIZE:3 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+               for tx in range(5, 19)):
+        return False
+    if not all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 4 * TILE_SIZE:5 * TILE_SIZE])
+               for ty in range(3, 12)):
+        return False
+    if not all(is_horizontal_border_tile(img[12 * TILE_SIZE:13 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+               for tx in range(5, 13)):
+        return False
+    inner = img[3 * TILE_SIZE:12 * TILE_SIZE, 5 * TILE_SIZE:13 * TILE_SIZE]
+    if float((inner >= LIGHT_BACKGROUND).mean()) < 0.70:
+        return False
+    if any(
+        all(is_horizontal_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+            for tx in range(14, 19))
+        for ty in (8, 9, 10)
+    ):
+        return False
+    if any(
+        _tile_row_signature(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+        == GEN1_POKEDOLLAR_SIGNATURE
+        for ty in (5, 7, 9, 11)
+        for tx in (13, 14, 15)
+    ):
+        return False
+    if has_bottom_dialogue_box(img):
+        has_top_right_ui_border = (
+            sum(
+                is_horizontal_border_tile(img[0:TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+                for tx in range(12, 19)
+            ) >= 3
+            and is_vertical_border_tile(img[TILE_SIZE:2 * TILE_SIZE, 10 * TILE_SIZE:11 * TILE_SIZE])
+        )
+        has_battle_backdrop = (
+            float((img[:BATTLE_TOP_STRIP_BOTTOM, :] >= DIALOGUE_BOX_WHITE).mean())
+            >= BATTLE_MIN_UPPER_WHITE_FRACTION
+            and float((img[:BATTLE_UPPER_BOTTOM, :4 * TILE_SIZE] >= DIALOGUE_BOX_WHITE).mean())
+            >= BATTLE_MIN_HALF_WHITE_FRACTION
+        )
+        if (
+            not has_top_right_ui_border
+            and not has_battle_backdrop
+            and not is_tm_hm_startup_dialogue_frame(img)
+        ):
+            return False
+    return True
 
 
 def is_centered_stage_cutscene_screen(frame: np.ndarray) -> bool:
@@ -1220,33 +1850,6 @@ def has_positive_battle_layout(frame: np.ndarray) -> bool:
     return True
 
 
-def is_battle_screen(frame: np.ndarray) -> bool:
-    """Return True if the screen shows a battle backdrop and positive battle layout above a bottom battle box."""
-    img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    if not has_bottom_dialogue_box(img):
-        return False
-    if is_overworld_menu_or_ui_screen(img):
-        return False
-    if (
-        is_battle_command_menu(img)
-        or is_move_selection_screen(img)
-        or _read_tile_hp_fraction(img, ty=10, slash_tx=14) is not None
-    ):
-        return True
-    upper = img[:BATTLE_UPPER_BOTTOM, :]
-    if float((upper >= DIALOGUE_BOX_WHITE).mean()) < BATTLE_MIN_UPPER_WHITE_FRACTION:
-        return False
-    if float((img[:BATTLE_TOP_STRIP_BOTTOM, :] >= DIALOGUE_BOX_WHITE).mean()) < BATTLE_MIN_UPPER_WHITE_FRACTION:
-        return False
-    if float((upper[:, :BATTLE_MID_X] >= DIALOGUE_BOX_WHITE).mean()) < BATTLE_MIN_HALF_WHITE_FRACTION:
-        return False
-    if float((upper[:, BATTLE_MID_X:] >= DIALOGUE_BOX_WHITE).mean()) < BATTLE_MIN_HALF_WHITE_FRACTION:
-        return False
-    return has_positive_battle_layout(img)
-
-
 def is_evolution_screen(frame: np.ndarray) -> bool:
     """Return True if the screen shows a full-screen evolution or egg-hatching stage above a non-empty bottom dialogue box."""
     if frame is None:
@@ -1267,721 +1870,12 @@ def is_evolution_screen(frame: np.ndarray) -> bool:
     return is_centered_stage_cutscene_screen(img)
 
 
-def is_move_selection_screen(frame: np.ndarray) -> bool:
-    """Return True when the 4-move selection menu and TYPE/PP overlay box are open in battle."""
-    img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    if not has_bottom_dialogue_box(img):
-        return False
-    if not all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 4 * TILE_SIZE:5 * TILE_SIZE])
-               for ty in range(13, 17)):
-        return False
-    if float((img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM, TILE_SIZE:4 * TILE_SIZE]
-              >= DIALOGUE_BOX_WHITE).mean()) < 0.90:
-        return False
-    if not any(is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE])
-               for ty in range(13, 17)):
-        return False
-    if not all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, :TILE_SIZE])
-               and is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 10 * TILE_SIZE:11 * TILE_SIZE])
-               for ty in range(8, 11)):
-        return False
-    if float((img[8 * TILE_SIZE:11 * TILE_SIZE, TILE_SIZE:10 * TILE_SIZE] >= LIGHT_BACKGROUND).mean()) < 0.65:
-        return False
-    return True
-
-
-def is_battle_menu_crop(crop: np.ndarray) -> bool:
-    """Return True if a bottom-box crop shows a battle command menu or move selection menu rather than dialogue."""
-    if crop is None or crop.size == 0:
-        return False
-    img = _grey_frame(crop)
-    h, w = img.shape[:2]
-    max_ty = h // TILE_SIZE
-    max_tx = w // TILE_SIZE
-    for ty in range(max_ty):
-        y0 = ty * TILE_SIZE
-        for tx in range(max_tx):
-            x0 = tx * TILE_SIZE
-            if is_cursor_tile(img[y0:y0 + TILE_SIZE, x0:x0 + TILE_SIZE]):
-                return True
-    if h < 32 or w < 64:
-        return False
-    y0 = (h - 32) // 2 if h > 32 else 0
-    inner = img[y0:y0 + 32, :]
-    for x in range(16, w - 24, 2):
-        strip = inner[:, x:x + TILE_SIZE]
-        if all(is_vertical_border_tile(strip[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, :]) for ty in range(4)):
-            left_pad = inner[:, max(0, x - 16):x]
-            if left_pad.size > 0 and float((left_pad >= DIALOGUE_BOX_WHITE).mean()) >= 0.85:
-                return True
-    return False
-
-
-def is_empty_battle_bag_menu(frame: np.ndarray) -> bool:
-    """Return True when the in-battle item sub-menu is open with only CANCEL at row 1 and blank rows below."""
-    img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    if not has_bottom_dialogue_box(img):
-        return False
-    if is_pack_item_list_screen(img):
-        if not bool((img[2 * TILE_SIZE:3 * TILE_SIZE, 8 * TILE_SIZE:14 * TILE_SIZE] < DARK_INK).any()):
-            return False
-        below_pack = img[3 * TILE_SIZE:11 * TILE_SIZE, 5 * TILE_SIZE:20 * TILE_SIZE]
-        return int((below_pack < DARK_INK).sum()) <= 5 and float((below_pack >= DIALOGUE_BOX_WHITE).mean()) >= 0.98
-    if not is_cursor_tile(img[4 * TILE_SIZE:5 * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE]):
-        return False
-    if not all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 4 * TILE_SIZE:5 * TILE_SIZE])
-               for ty in range(3, 11)):
-        return False
-    if not all(is_horizontal_border_tile(img[2 * TILE_SIZE:3 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-               for tx in range(5, 19)):
-        return False
-    if not bool((img[4 * TILE_SIZE:5 * TILE_SIZE, 6 * TILE_SIZE:12 * TILE_SIZE] < DARK_INK).any()):
-        return False
-    below = img[5 * TILE_SIZE:11 * TILE_SIZE, 5 * TILE_SIZE:18 * TILE_SIZE]
-    return int((below < DARK_INK).sum()) == 0 and float((below >= DIALOGUE_BOX_WHITE).mean()) >= 0.98
-
-
-DEFEAT_TEXT_PATTERNS = (
-    re.compile(r"\bout\s+of\s+us(?:e?able)?\b", re.IGNORECASE),
-    re.compile(r"\b(?:blacked|whited)\s+out\b", re.IGNORECASE),
-    re.compile(r"\b(?:you|player)\s+(?:black(?:ed)?|whit(?:ed)?)\b", re.IGNORECASE),
-    re.compile(r"\bscurried\s+(?:to|back)\b", re.IGNORECASE),
-)
-
-PLAYER_FAINT_PATTERN = re.compile(
-    r"(?:^|[\n.!])\s*(?!enemy\b|wild\b|foe\b)[A-Za-z0-9_.'♀♂-]+\s+fainted\b",
-    re.IGNORECASE,
-)
-
-
-def is_battle_defeat_text(texts: Iterable[str]) -> bool:
-    """Return True if any dialogue string indicates the player lost all usable Pokemon and blacked/whited out."""
-    combined = " ".join(str(t) for t in (texts or ()) if t)
-    if not combined:
-        return False
-    return any(pattern.search(combined) is not None for pattern in DEFEAT_TEXT_PATTERNS)
-
-
-def has_player_pokemon_fainted_text(texts: Iterable[str]) -> bool:
-    """Return True if any dialogue string reports one of the player's own Pokemon fainting (excluding Enemy/Wild/Foe)."""
-    for text in (texts or ()):
-        if text and PLAYER_FAINT_PATTERN.search(str(text)) is not None:
-            return True
-    return False
-
-
-_ROW_BIT_WEIGHTS = np.array([128, 64, 32, 16, 8, 4, 2, 1], dtype=np.uint8)
-
-HUD_SLASH_TEMPLATES = {
-    (0, 2, 4, 8, 16, 32, 64, 128),
-    (2, 4, 8, 16, 32, 64, 128, 0),
-}
-
-HUD_DIGIT_TEMPLATES = {
-    (0, 56, 76, 198, 198, 100, 56, 0): 0,
-    (0, 24, 56, 24, 24, 24, 126, 0): 1,
-    (0, 124, 198, 14, 120, 224, 254, 0): 2,
-    (0, 124, 198, 14, 124, 224, 254, 0): 2,
-    (0, 126, 12, 56, 6, 198, 124, 0): 3,
-    (0, 28, 60, 108, 204, 254, 12, 0): 4,
-    (0, 252, 128, 252, 6, 198, 124, 0): 5,
-    (0, 252, 192, 252, 6, 198, 124, 0): 5,
-    (0, 124, 192, 252, 198, 198, 124, 0): 6,
-    (0, 254, 198, 12, 24, 48, 48, 0): 7,
-    (0, 124, 198, 124, 198, 198, 124, 0): 8,
-    (0, 124, 198, 198, 126, 6, 124, 0): 9,
-}
-
-
-def _tile_row_signature(tile_2d: np.ndarray) -> Tuple[int, ...]:
-    dark = (tile_2d < DARK_INK).astype(np.uint8)
-    return tuple(int(v) for v in (dark @ _ROW_BIT_WEIGHTS))
-
-
-def _read_tile_hp_fraction(img: np.ndarray, ty: int, slash_tx: int) -> Optional[Tuple[int, int]]:
-    y0 = ty * TILE_SIZE
-    if img.shape[0] < y0 + TILE_SIZE or img.shape[1] < (slash_tx + 4) * TILE_SIZE:
-        return None
-    slash_sig = _tile_row_signature(img[y0:y0 + TILE_SIZE, slash_tx * TILE_SIZE:(slash_tx + 1) * TILE_SIZE])
-    if slash_sig not in HUD_SLASH_TEMPLATES:
-        return None
-    cur_digits: List[str] = []
-    max_digits: List[str] = []
-    for tx, target in (
-        (slash_tx - 3, cur_digits),
-        (slash_tx - 2, cur_digits),
-        (slash_tx - 1, cur_digits),
-        (slash_tx + 1, max_digits),
-        (slash_tx + 2, max_digits),
-        (slash_tx + 3, max_digits),
-    ):
-        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
-        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.50:
-            return None
-        sig = _tile_row_signature(tile)
-        if not any(sig):
-            if target:
-                return None
-            continue
-        digit = HUD_DIGIT_TEMPLATES.get(sig)
-        if digit is None:
-            return None
-        target.append(str(digit))
-    if not cur_digits or not max_digits:
-        return None
-    cur_hp, max_hp = int("".join(cur_digits)), int("".join(max_digits))
-    if 0 <= cur_hp <= max_hp and 10 <= max_hp <= 999:
-        return (cur_hp, max_hp)
-    return None
-
-
-def read_battle_hud_hp(frame: np.ndarray) -> Optional[Tuple[int, int]]:
-    """Return (cur_hp, max_hp) read from the player's battle HUD at tile row 10, or None if not visible."""
-    if frame is None:
-        return None
-    img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return None
-    if is_party_menu_screen(img) or is_pack_screen(img):
-        return None
-    return _read_tile_hp_fraction(img, ty=10, slash_tx=14)
-
-
-def read_party_menu_hp(frame: np.ndarray) -> Optional[Tuple[int, int]]:
-    """Return (cur_hp, max_hp) read from the selected (or lead) Pokemon on the party menu screen, or None."""
-    if frame is None:
-        return None
-    img = _grey_frame(frame)
-    if not is_party_menu_screen(img):
-        return None
-    for slot_ty in (1, 3, 5, 7, 9, 11):
-        for cursor_ty in (slot_ty - 1, slot_ty):
-            if 0 <= cursor_ty < 12 and is_cursor_tile(
-                img[cursor_ty * TILE_SIZE:(cursor_ty + 1) * TILE_SIZE, :TILE_SIZE]
-            ):
-                hp = _read_tile_hp_fraction(img, ty=slot_ty, slash_tx=16)
-                if hp is not None:
-                    return hp
-    return _read_tile_hp_fraction(img, ty=1, slash_tx=16)
-
-
-HUD_LETTER_TEMPLATES: Dict[Tuple[int, ...], str] = {
-    (16, 40, 40, 68, 124, 130, 130, 0): "A",
-    (248, 132, 132, 252, 130, 130, 252, 0): "B",
-    (60, 66, 128, 128, 128, 66, 60, 0): "C",
-    (248, 132, 130, 130, 130, 132, 248, 0): "D",
-    (254, 128, 128, 252, 128, 128, 254, 0): "E",
-    (254, 128, 128, 252, 128, 128, 128, 0): "F",
-    (60, 66, 128, 158, 130, 66, 60, 0): "G",
-    (130, 130, 130, 254, 130, 130, 130, 0): "H",
-    (124, 16, 16, 16, 16, 16, 124, 0): "I",
-    (126, 8, 8, 8, 136, 136, 112, 0): "J",
-    (132, 136, 144, 176, 200, 132, 130, 0): "K",
-    (128, 128, 128, 128, 128, 128, 254, 0): "L",
-    (130, 198, 170, 146, 130, 130, 130, 0): "M",
-    (130, 194, 162, 146, 138, 134, 130, 0): "N",
-    (56, 68, 130, 130, 130, 68, 56, 0): "O",
-    (252, 130, 130, 252, 128, 128, 128, 0): "P",
-    (56, 68, 130, 130, 138, 68, 58, 0): "Q",
-    (252, 130, 130, 252, 136, 132, 130, 0): "R",
-    (120, 132, 128, 124, 2, 130, 124, 0): "S",
-    (254, 16, 16, 16, 16, 16, 16, 0): "T",
-    (130, 130, 130, 130, 130, 66, 62, 0): "U",
-    (130, 130, 68, 68, 40, 40, 16, 0): "V",
-    (130, 146, 170, 170, 198, 198, 130, 0): "W",
-    (130, 130, 146, 170, 198, 198, 130, 0): "W",
-    (198, 68, 40, 16, 40, 68, 198, 0): "X",
-    (130, 68, 40, 16, 16, 16, 16, 0): "Y",
-    (254, 4, 8, 16, 32, 64, 254, 0): "Z",
-    (48, 192, 60, 66, 126, 64, 62, 0): "E",
-    (0, 0, 0, 126, 0, 0, 0, 0): "-",
-    (0, 0, 0, 0, 126, 0, 0, 0): "-",
-}
-
-DIALOGUE_LOWER_TEMPLATES: Dict[Tuple[int, ...], str] = {
-    (0, 0, 56, 4, 60, 68, 62, 0): "a",
-    (64, 64, 64, 124, 66, 66, 124, 0): "b",
-    (0, 0, 62, 64, 64, 64, 62, 0): "c",
-    (2, 2, 2, 62, 66, 66, 62, 0): "d",
-    (0, 0, 60, 66, 126, 64, 62, 0): "e",
-    (12, 18, 16, 126, 16, 16, 16, 0): "f",
-    (0, 0, 62, 66, 66, 62, 2, 124): "g",
-    (64, 64, 64, 120, 68, 68, 68, 0): "h",
-    (0, 16, 0, 16, 16, 16, 16, 0): "i",
-    (64, 64, 70, 88, 96, 88, 70, 0): "k",
-    (16, 16, 16, 16, 16, 16, 16, 0): "l",
-    (0, 0, 236, 146, 146, 146, 146, 0): "m",
-    (0, 0, 60, 34, 34, 34, 34, 0): "n",
-    (0, 0, 60, 66, 66, 66, 60, 0): "o",
-    (0, 0, 124, 66, 66, 124, 64, 64): "p",
-    (0, 0, 78, 80, 96, 64, 64, 0): "r",
-    (0, 0, 60, 64, 60, 2, 124, 0): "s",
-    (0, 16, 124, 16, 16, 16, 12, 0): "t",
-    (0, 0, 68, 68, 68, 68, 60, 0): "u",
-    (0, 0, 68, 68, 68, 40, 16, 0): "v",
-    (0, 0, 130, 146, 146, 170, 68, 0): "w",
-    (0, 0, 68, 68, 68, 60, 4, 120): "y",
-    (126, 231, 206, 24, 0, 24, 24, 0): "?",
-    (24, 60, 60, 60, 24, 0, 24, 24): "!",
-    (0, 0, 0, 0, 0, 24, 24, 0): ".",
-}
-
-GEN1_POKEDOLLAR_SIGNATURE = (60, 36, 60, 32, 112, 32, 112, 32)
-HUD_DIGIT_TOP6_TEMPLATES: Dict[Tuple[int, ...], int] = {
-    sig[:6]: digit for sig, digit in HUD_DIGIT_TEMPLATES.items()
-}
-
-STATUS_CODES = ("PSN", "BRN", "PAR", "SLP", "FRZ")
-
-GEN1_SCROLL_ARROW_SIGNATURES = {
-    (0, 254, 254, 124, 56, 16, 0, 0),
-    (254, 254, 124, 56, 16, 0, 0, 0),
-}
-
-
-def read_tile_text(img: np.ndarray, ty: int, tx_start: int, tx_end: int) -> str:
-    """Read a contiguous uppercase/digit text string from 8x8 tiles on row ty in [tx_start, tx_end)."""
-    img = _grey_frame(img)
-    y0 = ty * TILE_SIZE
-    if img.shape[0] < y0 + TILE_SIZE:
-        return ""
-    max_tx = min(tx_end, img.shape[1] // TILE_SIZE)
-    chars: List[str] = []
-    for tx in range(tx_start, max_tx):
-        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
-        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
-            break
-        sig = _tile_row_signature(tile)
-        if not any(sig):
-            chars.append(" ")
-        elif sig in HUD_LETTER_TEMPLATES:
-            chars.append(HUD_LETTER_TEMPLATES[sig])
-        elif sig in HUD_DIGIT_TEMPLATES:
-            chars.append(str(HUD_DIGIT_TEMPLATES[sig]))
-        else:
-            break
-    return " ".join("".join(chars).split())
-
-
-def read_move_menu_pp(frame: np.ndarray) -> Optional[Tuple[int, int]]:
-    """Return (cur_pp, max_pp) read from the TYPE/PP overlay box at tile row 11, or None."""
-    if frame is None:
-        return None
-    img = _grey_frame(frame)
-    y0 = 11 * TILE_SIZE
-    if img.shape[0] < y0 + TILE_SIZE or img.shape[1] < 10 * TILE_SIZE:
-        return None
-    if not all(
-        is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, :TILE_SIZE])
-        and is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 10 * TILE_SIZE:11 * TILE_SIZE])
-        for ty in range(8, 11)
-    ):
-        return None
-    slash_sig = _tile_row_signature(img[y0:y0 + TILE_SIZE, 7 * TILE_SIZE:8 * TILE_SIZE])
-    if slash_sig not in HUD_SLASH_TEMPLATES:
-        return None
-    cur_digits: List[str] = []
-    max_digits: List[str] = []
-    for tx, target in ((5, cur_digits), (6, cur_digits), (8, max_digits), (9, max_digits)):
-        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
-        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
-            return None
-        sig = _tile_row_signature(tile)
-        if not any(sig):
-            if target:
-                return None
-            continue
-        digit = HUD_DIGIT_TEMPLATES.get(sig)
-        if digit is None:
-            return None
-        target.append(str(digit))
-    if not cur_digits or not max_digits:
-        return None
-    cur_pp, max_pp = int("".join(cur_digits)), int("".join(max_digits))
-    if 0 <= cur_pp <= max_pp and 1 <= max_pp <= 99:
-        return (cur_pp, max_pp)
-    return None
-
-
-def read_move_menu_cursor_slot(frame: np.ndarray) -> Optional[int]:
-    """Return the selected move slot (1..4) when the 4-move selection menu is open, or None."""
-    if frame is None or not is_move_selection_screen(frame):
-        return None
-    img = _grey_frame(frame)
-    for slot, ty in enumerate((13, 14, 15, 16), 1):
-        if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE]):
-            return slot
-    return None
-
-
-def read_move_menu_names(frame: np.ndarray) -> Dict[int, str]:
-    """Return a dict mapping move slot (1..4) to move name (or prefix) on an open move selection screen."""
-    if frame is None or not is_move_selection_screen(frame):
-        return {}
-    img = _grey_frame(frame)
-    names: Dict[int, str] = {}
-    for slot, ty in enumerate((13, 14, 15, 16), 1):
-        name = read_tile_text(img, ty, 6, 14)
-        if name and name != "-":
-            names[slot] = name
-    return names
-
-
-def read_move_menu_type(frame: np.ndarray) -> Optional[str]:
-    """Return the selected move's type string (e.g. 'NORMAL', 'FIRE') from the TYPE/ overlay box at tile row 10, or None."""
-    if frame is None or not is_move_selection_screen(frame):
-        return None
-    img = _grey_frame(frame)
-    if read_move_menu_pp(img) is None:
-        return None
-    t_str = read_tile_text(img, 10, 1, 10)
-    if t_str and len(t_str) >= 2 and t_str != "TYPE":
-        return t_str
-    return None
-
-
-def read_battle_opponent_hud_name(frame: np.ndarray) -> Optional[str]:
-    """Return the enemy Pokemon's name from the top-left battle HUD (tile row 0), or None."""
-    if frame is None or not is_battle_screen(frame):
-        return None
-    img = _grey_frame(frame)
-    for tx in (0, 1, 2, 3):
-        name = read_tile_text(img, 0, tx, 12)
-        if len(name) >= 2 and name not in ("LEVEL", "HP"):
-            return name
-    return None
-
-
-def is_battle_opponent_critical_hp(frame: np.ndarray) -> bool:
-    """Return True when the opponent's battle HUD HP bar is visible and in critical low HP (<= ~20% fill)."""
-    if frame is None:
-        return False
-    img = _grey_frame(frame)
-    if img.shape[0] < 24 or img.shape[1] < 84:
-        return False
-    if read_battle_opponent_hud_name(img) is None:
-        return False
-    gen1_frame = bool((img[18, 32:80] < DARK_INK).mean() >= 0.85 and (img[21, 32:80] < DARK_INK).mean() >= 0.85)
-    gen2_frame = bool((img[22, 32:80] < DARK_INK).mean() >= 0.85 and (img[19:21, 27:32] < DARK_INK).mean() >= 0.85)
-    if not (gen1_frame or gen2_frame):
-        return False
-    bar = img[19:21, 32:80]
-    filled_px = int(((bar < LIGHT_BACKGROUND).all(axis=0)).sum())
-    if gen1_frame:
-        return 1 <= filled_px <= 10
-    if not (is_battle_decision_screen(img) or filled_px > 0):
-        return False
-    return filled_px <= 10
-
-
-def is_unrevealed_battle_intro_frame(frame: Optional[np.ndarray]) -> bool:
-    """Return True during the initial IN_BATTLE sprite slide-in before the two-line intro text or HUD renders."""
-    if frame is None or not hasattr(frame, "shape") or frame.ndim < 2:
-        return False
-    if has_menu_cursor(frame) or read_battle_opponent_hud_name(frame) or read_battle_hud_hp(frame):
-        return False
-    if not has_bottom_dialogue_box(frame):
-        return True
-    grey = frame[:, :, 0] if frame.ndim == 3 else frame
-    if grey.shape[0] < 136 or grey.shape[1] < 104:
-        return False
-    line1_ink = int((grey[104:120, 8:104] < 128).sum())
-    line2_ink = int((grey[120:136, 8:104] < 128).sum())
-    return line1_ink <= 16 or line2_ink <= 16
-
-
-def is_no_pp_dialogue_frame(frame: np.ndarray) -> bool:
-    """Return True when the 'No PP left for this move!' dialogue box is displayed below a 0/max PP overlay box."""
-    if frame is None:
-        return False
-    img = _grey_frame(frame)
-    if not has_bottom_dialogue_box(img) or is_move_selection_screen(img):
-        return False
-    pp = read_move_menu_pp(img)
-    return pp is not None and pp[0] == 0
-
-
-def _read_status_code_on_row(img: np.ndarray, ty: int, tx_start: int, tx_end: int) -> Optional[str]:
-    y0 = ty * TILE_SIZE
-    if img.shape[0] < y0 + TILE_SIZE:
-        return None
-    max_tx = min(tx_end, img.shape[1] // TILE_SIZE)
-    row_chars: List[str] = []
-    for tx in range(tx_start, max_tx):
-        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
-        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
-            row_chars.append(" ")
-            continue
-        sig = _tile_row_signature(tile)
-        row_chars.append(HUD_LETTER_TEMPLATES.get(sig, " "))
-    joined = "".join(row_chars)
-    for code in STATUS_CODES:
-        if code in joined:
-            return code
-    return None
-
-
-HUD_LEVEL_PREFIX_SIGNATURES = {
-    (0, 0, 24, 88, 24, 88, 30, 0),
-}
-
-
-def _read_hud_level_on_row(img: np.ndarray, ty: int, tx_start: int, tx_end: int) -> Optional[int]:
-    y0 = ty * TILE_SIZE
-    if img.shape[0] < y0 + TILE_SIZE:
-        return None
-    max_tx = min(tx_end, img.shape[1] // TILE_SIZE)
-    for tx in range(tx_start, max_tx - 1):
-        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
-        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
-            continue
-        if _tile_row_signature(tile) not in HUD_LEVEL_PREFIX_SIGNATURES:
-            continue
-        digits: List[str] = []
-        for dtx in range(tx + 1, min(tx + 4, max_tx)):
-            dtile = img[y0:y0 + TILE_SIZE, dtx * TILE_SIZE:(dtx + 1) * TILE_SIZE]
-            if float((dtile >= LIGHT_BACKGROUND).mean()) < 0.45:
-                break
-            dsig = _tile_row_signature(dtile)
-            if dsig in HUD_DIGIT_TEMPLATES:
-                digits.append(str(HUD_DIGIT_TEMPLATES[dsig]))
-            else:
-                break
-        if digits:
-            val = int("".join(digits))
-            if 1 <= val <= 100:
-                return val
-    return None
-
-
-def read_battle_hud_level(frame: np.ndarray) -> Optional[int]:
-    """Return the active player Pokemon's level (1..100) from the battle HUD at tile row 8, or None."""
-    if frame is None:
-        return None
-    img = _grey_frame(frame)
-    if read_battle_hud_hp(img) is None:
-        return None
-    return _read_hud_level_on_row(img, ty=8, tx_start=12, tx_end=19)
-
-
-def read_battle_opponent_hud_level(frame: np.ndarray) -> Optional[int]:
-    """Return the opponent Pokemon's level (1..100) from the top-left battle HUD at tile row 1, or None."""
-    if frame is None:
-        return None
-    img = _grey_frame(frame)
-    if read_battle_opponent_hud_name(img) is None:
-        return None
-    return _read_hud_level_on_row(img, ty=1, tx_start=3, tx_end=12)
-
-
-def read_party_menu_level(frame: np.ndarray) -> Optional[int]:
-    """Return the selected (or lead) Pokemon's level (1..100) from the party menu screen, or None."""
-    if frame is None:
-        return None
-    img = _grey_frame(frame)
-    if not is_party_menu_screen(img):
-        return None
-    target_slot_ty = 1
-    for slot_ty in (1, 3, 5, 7, 9, 11):
-        found_cursor = False
-        for cursor_ty in (slot_ty - 1, slot_ty):
-            if 0 <= cursor_ty < 12 and is_cursor_tile(
-                img[cursor_ty * TILE_SIZE:(cursor_ty + 1) * TILE_SIZE, :TILE_SIZE]
-            ):
-                if _read_tile_hp_fraction(img, ty=slot_ty, slash_tx=16) is not None:
-                    target_slot_ty = slot_ty
-                    found_cursor = True
-                    break
-        if found_cursor:
-            break
-    for check_ty in (target_slot_ty - 1, target_slot_ty, target_slot_ty + 1):
-        if 0 <= check_ty < 13:
-            lvl = _read_hud_level_on_row(img, ty=check_ty, tx_start=6, tx_end=18)
-            if lvl is not None:
-                return lvl
-    return None
-
-
-def read_battle_hud_status(frame: np.ndarray) -> Optional[str]:
-    """Return the active Pokemon's status code ('PSN', 'BRN', 'PAR', 'SLP', 'FRZ'), '' if healthy, or None if HUD not visible."""
-    if frame is None:
-        return None
-    img = _grey_frame(frame)
-    if read_battle_hud_hp(img) is None:
-        return None
-    code = _read_status_code_on_row(img, ty=8, tx_start=12, tx_end=19)
-    return code if code is not None else ""
-
-
-def read_party_menu_status(frame: np.ndarray) -> Optional[str]:
-    """Return the selected (or lead) Pokemon's status code ('PSN', 'BRN', 'PAR', 'SLP', 'FRZ'), '' if healthy, or None."""
-    if frame is None:
-        return None
-    img = _grey_frame(frame)
-    if not is_party_menu_screen(img):
-        return None
-    target_slot_ty = 1
-    for slot_ty in (1, 3, 5, 7, 9, 11):
-        found_cursor = False
-        for cursor_ty in (slot_ty - 1, slot_ty):
-            if 0 <= cursor_ty < 12 and is_cursor_tile(
-                img[cursor_ty * TILE_SIZE:(cursor_ty + 1) * TILE_SIZE, :TILE_SIZE]
-            ):
-                if _read_tile_hp_fraction(img, ty=slot_ty, slash_tx=16) is not None:
-                    target_slot_ty = slot_ty
-                    found_cursor = True
-                    break
-        if found_cursor:
-            break
-    if _read_tile_hp_fraction(img, ty=target_slot_ty, slash_tx=16) is None:
-        return None
-    for check_ty in (target_slot_ty - 1, target_slot_ty, target_slot_ty + 1):
-        if 0 <= check_ty < 13:
-            code = _read_status_code_on_row(img, ty=check_ty, tx_start=9, tx_end=20)
-            if code is not None:
-                return code
-    return ""
-
-
-def is_gen1_item_list_screen(frame: np.ndarray) -> bool:
-    """Return True when the Generation 1 ITEM list box is open without an action/quantity sub-box."""
-    if frame is None:
-        return False
-    img = _grey_frame(frame)
-    if img.shape[0] < 13 * TILE_SIZE or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    if is_party_menu_screen(img) or is_pack_screen(img):
-        return False
-    if has_quantity_selector_box(img):
-        return False
-    if not all(is_horizontal_border_tile(img[2 * TILE_SIZE:3 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-               for tx in range(5, 19)):
-        return False
-    if not all(is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 4 * TILE_SIZE:5 * TILE_SIZE])
-               for ty in range(3, 12)):
-        return False
-    if not all(is_horizontal_border_tile(img[12 * TILE_SIZE:13 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-               for tx in range(5, 13)):
-        return False
-    inner = img[3 * TILE_SIZE:12 * TILE_SIZE, 5 * TILE_SIZE:13 * TILE_SIZE]
-    if float((inner >= LIGHT_BACKGROUND).mean()) < 0.70:
-        return False
-    if any(
-        all(is_horizontal_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-            for tx in range(14, 19))
-        for ty in (8, 9, 10)
-    ):
-        return False
-    if any(
-        _tile_row_signature(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-        == GEN1_POKEDOLLAR_SIGNATURE
-        for ty in (5, 7, 9, 11)
-        for tx in (13, 14, 15)
-    ):
-        return False
-    if has_bottom_dialogue_box(img):
-        has_top_right_ui_border = (
-            sum(
-                is_horizontal_border_tile(img[0:TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-                for tx in range(12, 19)
-            ) >= 3
-            and is_vertical_border_tile(img[TILE_SIZE:2 * TILE_SIZE, 10 * TILE_SIZE:11 * TILE_SIZE])
-        )
-        has_battle_backdrop = (
-            float((img[:BATTLE_TOP_STRIP_BOTTOM, :] >= DIALOGUE_BOX_WHITE).mean())
-            >= BATTLE_MIN_UPPER_WHITE_FRACTION
-            and float((img[:BATTLE_UPPER_BOTTOM, :4 * TILE_SIZE] >= DIALOGUE_BOX_WHITE).mean())
-            >= BATTLE_MIN_HALF_WHITE_FRACTION
-        )
-        if (
-            not has_top_right_ui_border
-            and not has_battle_backdrop
-            and not is_tm_hm_startup_dialogue_frame(img)
-        ):
-            return False
-    return True
-
-
-def read_dialogue_box_lines(frame: np.ndarray, tx_start: int = 1, tx_end: int = 18) -> Tuple[str, str]:
-    """Read the two mixed-case text lines (tile rows 14 and 16) inside the bottom dialogue box."""
-    if frame is None or not has_bottom_dialogue_box(frame):
-        return ("", "")
-    img = _grey_frame(frame)
-    lines: List[str] = []
-    max_tx = min(tx_end, img.shape[1] // TILE_SIZE)
-    for ty in (14, 16):
-        y0 = ty * TILE_SIZE
-        if img.shape[0] < y0 + TILE_SIZE:
-            lines.append("")
-            continue
-        chars: List[str] = []
-        for tx in range(tx_start, max_tx):
-            tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
-            if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
-                break
-            sig = _tile_row_signature(tile)
-            if not any(sig):
-                chars.append(" ")
-            elif sig in HUD_LETTER_TEMPLATES:
-                chars.append(HUD_LETTER_TEMPLATES[sig])
-            elif sig in DIALOGUE_LOWER_TEMPLATES:
-                chars.append(DIALOGUE_LOWER_TEMPLATES[sig])
-            elif sig in HUD_DIGIT_TEMPLATES:
-                chars.append(str(HUD_DIGIT_TEMPLATES[sig]))
-            else:
-                chars.append(" ")
-        lines.append(" ".join("".join(chars).split()))
-    return (lines[0], lines[1])
-
-
-def is_tm_hm_startup_dialogue_frame(frame: np.ndarray) -> bool:
-    """Return True when the bottom dialogue box shows a TM/HM boot or teaching confirmation prompt ('Booted up...', 'It contained...', 'Teach ... to a POKeMON?')."""
-    if frame is None or not has_bottom_dialogue_box(frame) or is_party_menu_screen(frame):
-        return False
-    line1, line2 = read_dialogue_box_lines(frame, tx_start=1, tx_end=15)
-    l1_low = line1.lower()
-    l2_low = line2.lower()
-    if "booted up" in l1_low or l1_low.startswith("booted") or "booted a" in l1_low:
-        return True
-    if l1_low.startswith("it contain") or l1_low.startswith("it ontain") or "contained" in l1_low or "ontained" in l1_low:
-        return True
-    if l1_low.startswith("teach ") or l1_low.startswith("tea h ") or l2_low.startswith("to a p") or l1_low.startswith("use tm on") or l1_low.startswith("use hm on"):
-        return True
-    return False
-
-
 def is_tm_hm_item_name(name: Optional[str]) -> bool:
     """Return True if a bag or Pack item name is a TM or HM (e.g. 'TM34', 'HM01', '31 MUD-SLAP', 'H1 CUT')."""
     up = re.sub(r"\s*\(X\d+\)\s*$", "", (name or "").strip().upper())
     if not up or up == "CANCEL":
         return False
     return bool(re.match(r"^(?:(?:TM|HM)\s*\d|\d{2}\s+[A-Z]|H\d\s+[A-Z])", up))
-
-
-PACK_ITEMS_POCKET_BANNER_SIGNATURE = (
-    (143, 221, 216, 221, 221, 140, 255, 255),
-    (255, 255, 204, 133, 189, 197, 255, 255),
-    (255, 255, 56, 83, 92, 81, 255, 255),
-)
-PACK_BALLS_POCKET_BANNER_SIGNATURE = (
-    (227, 237, 227, 237, 237, 225, 255, 255),
-    (250, 250, 26, 218, 26, 10, 255, 255),
-    (255, 255, 199, 159, 231, 143, 255, 255),
-)
-PACK_KEY_ITEMS_POCKET_BANNER_SIGNATURE = (
-    (255, 255, 53, 21, 245, 25, 253, 243),
-    (31, 183, 163, 182, 182, 19, 255, 255),
-    (255, 255, 48, 21, 245, 21, 255, 255),
-)
-PACK_TM_HM_POCKET_BANNER_SIGNATURE = (
-    (46, 238, 228, 234, 238, 238, 255, 255),
-    (246, 246, 238, 238, 222, 222, 255, 255),
-    (235, 235, 233, 10, 235, 235, 255, 255),
-)
 
 
 def read_pack_pocket_kind(frame: np.ndarray) -> Optional[str]:
@@ -2022,36 +1916,14 @@ def is_tm_hm_pack_pocket(frame: np.ndarray) -> bool:
     return False
 
 
-def read_tm_hm_pocket_rows(frame: np.ndarray) -> Optional[List[str]]:
-    """Return formatted visible rows (e.g. ['31 MUD-SLAP (x1)', 'H1 CUT', 'CANCEL']) when the Gen 2 TM/HM pocket list is open and settled, or None."""
-    if not is_tm_hm_pack_pocket(frame) or not is_pack_item_list_screen(frame):
-        return None
+def is_overworld_pack_menu(frame: np.ndarray) -> bool:
+    """Return True if a Generation 2 Pack screen has an overworld-only multi-row action box (3+ options), quantity selector, or TM/HM pocket open."""
+    if not is_pack_screen(frame):
+        return False
     img = _grey_frame(frame)
-    rows: List[str] = []
-    saw_empty = False
-    saw_cancel = False
-    for idx, ty in enumerate((2, 4, 6, 8, 10)):
-        code = read_tile_text(img, ty, 5, 7)
-        name = read_tile_text(img, ty, 8, 20)
-        if not name:
-            if idx == 0:
-                return None
-            saw_empty = True
-            continue
-        if saw_empty:
-            return None
-        if name == "CANCEL" or name.startswith("CANCEL "):
-            rows.append("CANCEL")
-            saw_cancel = True
-            break
-        qty = read_tile_quantity(img, ty + 1, 17, 20)
-        label = f"{code} {name}".strip() if code else name
-        if qty is not None:
-            label = f"{label} (x{qty})"
-        rows.append(label)
-    if not rows or (not saw_cancel and len(rows) < 5):
-        return None
-    return rows
+    if has_quantity_selector_box(img) or is_tm_hm_pack_pocket(img) or is_tm_hm_startup_dialogue_frame(img):
+        return True
+    return pack_action_box_height(img) >= 6
 
 
 def read_bag_item_list(frame: np.ndarray) -> Optional[Tuple[List[str], bool]]:
@@ -2103,52 +1975,6 @@ def read_bag_item_list(frame: np.ndarray) -> Optional[Tuple[List[str], bool]]:
     return None
 
 
-HEALING_ITEM_NAMES = (
-    "POTION",
-    "SUPER POTION",
-    "HYPER POTION",
-    "MAX POTION",
-    "FULL RESTORE",
-    "FRESH WATER",
-    "SODA POP",
-    "LEMONADE",
-    "MOOMOO MILK",
-    "GOLD BERRY",
-    "ENERGYPOWDER",
-    "ENERGY ROOT",
-    "BERRY",
-    "BERRY JUICE",
-)
-
-STATUS_HEAL_ITEM_NAMES = (
-    "ANTIDOTE",
-    "FULL HEAL",
-    "FULL RESTORE",
-    "PARLYZ HEAL",
-    "AWAKENING",
-    "BURN HEAL",
-    "ICE HEAL",
-    "PSNCUREBERRY",
-    "PRZCUREBERRY",
-    "MINT BERRY",
-    "BURNT BERRY",
-    "ICE BERRY",
-    "MIRACLEBERRY",
-    "HEAL POWDER",
-)
-
-HP_RESTORE_AMOUNT_ITEMS: Dict[int, Tuple[str, ...]] = {
-    10: ("BERRY",),
-    20: ("POTION", "BERRY JUICE"),
-    30: ("GOLD BERRY",),
-    50: ("SUPER POTION", "FRESH WATER", "ENERGYPOWDER"),
-    60: ("SODA POP",),
-    80: ("LEMONADE",),
-    100: ("MOOMOO MILK",),
-    200: ("HYPER POTION", "ENERGY ROOT"),
-}
-
-
 def is_healing_item_name(name: str) -> bool:
     """Return True if an uppercase bag item name is an HP-restoring item."""
     up = re.sub(r"\s*\(X\d+\)\s*$", "", (name or "").strip().upper())
@@ -2180,15 +2006,6 @@ def is_status_heal_item_name(name: str) -> bool:
     return any(up == target or target in up for target in STATUS_HEAL_ITEM_NAMES)
 
 
-STATUS_CURE_MAP: Dict[str, Tuple[str, ...]] = {
-    "PSN": ("ANTIDOTE", "PSNCUREBERRY", "FULL HEAL", "FULL RESTORE", "MIRACLEBERRY", "HEAL POWDER"),
-    "PAR": ("PARLYZ HEAL", "PRZCUREBERRY", "FULL HEAL", "FULL RESTORE", "MIRACLEBERRY", "HEAL POWDER"),
-    "SLP": ("AWAKENING", "MINT BERRY", "FULL HEAL", "FULL RESTORE", "MIRACLEBERRY", "HEAL POWDER"),
-    "BRN": ("BURN HEAL", "BURNT BERRY", "FULL HEAL", "FULL RESTORE", "MIRACLEBERRY", "HEAL POWDER"),
-    "FRZ": ("ICE HEAL", "ICE BERRY", "FULL HEAL", "FULL RESTORE", "MIRACLEBERRY", "HEAL POWDER"),
-}
-
-
 def is_status_heal_item_for_status(name: str, status: Optional[str] = None) -> bool:
     """Return True if name cures the given status code (or any status if status is None/unknown)."""
     up = re.sub(r"\s*\(X\d+\)\s*$", "", (name or "").strip().upper())
@@ -2198,17 +2015,6 @@ def is_status_heal_item_for_status(name: str, status: Optional[str] = None) -> b
     if st in STATUS_CURE_MAP:
         return any(up == target or target in up for target in STATUS_CURE_MAP[st])
     return is_status_heal_item_name(up)
-
-
-PARTY_BOOST_ITEM_NAMES = (
-    "RARE CANDY",
-    "HP UP",
-    "PROTEIN",
-    "IRON",
-    "CARBOS",
-    "CALCIUM",
-    "PP UP",
-)
 
 
 def is_party_boost_item_name(name: str) -> bool:
@@ -2250,6 +2056,38 @@ def read_tile_quantity(img: np.ndarray, ty: int, tx_start: int, tx_end: int) -> 
         return None
     val = int("".join(digits))
     return val if 1 <= val <= 999 else None
+
+
+def read_tm_hm_pocket_rows(frame: np.ndarray) -> Optional[List[str]]:
+    """Return formatted visible rows (e.g. ['31 MUD-SLAP (x1)', 'H1 CUT', 'CANCEL']) when the Gen 2 TM/HM pocket list is open and settled, or None."""
+    if not is_tm_hm_pack_pocket(frame) or not is_pack_item_list_screen(frame):
+        return None
+    img = _grey_frame(frame)
+    rows: List[str] = []
+    saw_empty = False
+    saw_cancel = False
+    for idx, ty in enumerate((2, 4, 6, 8, 10)):
+        code = read_tile_text(img, ty, 5, 7)
+        name = read_tile_text(img, ty, 8, 20)
+        if not name:
+            if idx == 0:
+                return None
+            saw_empty = True
+            continue
+        if saw_empty:
+            return None
+        if name == "CANCEL" or name.startswith("CANCEL "):
+            rows.append("CANCEL")
+            saw_cancel = True
+            break
+        qty = read_tile_quantity(img, ty + 1, 17, 20)
+        label = f"{code} {name}".strip() if code else name
+        if qty is not None:
+            label = f"{label} (x{qty})"
+        rows.append(label)
+    if not rows or (not saw_cancel and len(rows) < 5):
+        return None
+    return rows
 
 
 def read_bag_item_quantities(frame: np.ndarray) -> Optional[List[Tuple[str, Optional[int]]]]:
@@ -2324,48 +2162,6 @@ def _match_pack_row_from_description(rows: List[str], line1: str, line2: str) ->
     return None
 
 
-def read_bag_cursor_row_index(frame: np.ndarray, tracked_index: Optional[int] = None) -> Optional[int]:
-    """Return the 0-based visible window row index currently highlighted on a Gen 1 or Gen 2 bag item list, or None."""
-    if frame is None:
-        return None
-    img = _grey_frame(frame)
-    if is_gen1_item_list_screen(img):
-        rows: List[str] = []
-        for idx, ty in enumerate((4, 6, 8, 10)):
-            name = read_tile_text(img, ty, 6, 18)
-            if name:
-                rows.append(name)
-            if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE]):
-                return idx
-        if tracked_index is not None and 0 <= tracked_index < len(rows):
-            return tracked_index
-        return None
-    if is_pack_item_list_screen(img):
-        if read_bag_item_list(img) is None:
-            return None
-        tm_pocket = is_tm_hm_pack_pocket(img)
-        rows = []
-        for idx, ty in enumerate((2, 4, 6, 8, 10)):
-            name = read_tile_text(img, ty, 8, 20)
-            if not name:
-                continue
-            if name == "CANCEL" or name.startswith("CANCEL "):
-                row_name = "CANCEL"
-            elif tm_pocket:
-                code = read_tile_text(img, ty, 5, 7)
-                row_name = f"{code} {name}".strip() if code else name
-            else:
-                row_name = name
-            rows.append(row_name)
-            if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 7 * TILE_SIZE:8 * TILE_SIZE]):
-                return idx
-        cur = read_bag_cursor_row(img, tracked_index=tracked_index)
-        if cur in rows:
-            return rows.index(cur)
-        return None
-    return None
-
-
 def read_bag_cursor_row(frame: np.ndarray, tracked_index: Optional[int] = None) -> Optional[str]:
     """Return the item name (or 'CANCEL') currently highlighted on a Gen 1 or Gen 2 bag item list, or None."""
     if frame is None:
@@ -2432,7 +2228,46 @@ def read_bag_cursor_row(frame: np.ndarray, tracked_index: Optional[int] = None) 
     return None
 
 
-MULTIPLY_SIGN_SIGNATURE = (0, 0, 68, 40, 16, 40, 68, 0)
+def read_bag_cursor_row_index(frame: np.ndarray, tracked_index: Optional[int] = None) -> Optional[int]:
+    """Return the 0-based visible window row index currently highlighted on a Gen 1 or Gen 2 bag item list, or None."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    if is_gen1_item_list_screen(img):
+        rows: List[str] = []
+        for idx, ty in enumerate((4, 6, 8, 10)):
+            name = read_tile_text(img, ty, 6, 18)
+            if name:
+                rows.append(name)
+            if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE]):
+                return idx
+        if tracked_index is not None and 0 <= tracked_index < len(rows):
+            return tracked_index
+        return None
+    if is_pack_item_list_screen(img):
+        if read_bag_item_list(img) is None:
+            return None
+        tm_pocket = is_tm_hm_pack_pocket(img)
+        rows = []
+        for idx, ty in enumerate((2, 4, 6, 8, 10)):
+            name = read_tile_text(img, ty, 8, 20)
+            if not name:
+                continue
+            if name == "CANCEL" or name.startswith("CANCEL "):
+                row_name = "CANCEL"
+            elif tm_pocket:
+                code = read_tile_text(img, ty, 5, 7)
+                row_name = f"{code} {name}".strip() if code else name
+            else:
+                row_name = name
+            rows.append(row_name)
+            if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 7 * TILE_SIZE:8 * TILE_SIZE]):
+                return idx
+        cur = read_bag_cursor_row(img, tracked_index=tracked_index)
+        if cur in rows:
+            return rows.index(cur)
+        return None
+    return None
 
 
 def read_quantity_selector_value(frame: np.ndarray) -> Optional[int]:
@@ -2547,6 +2382,131 @@ def is_item_use_subbox_screen(frame: np.ndarray) -> bool:
         is_overworld_pack_use_subbox_screen(frame)
         or is_gen1_item_action_subbox_screen(frame)
     )
+
+
+def is_overworld_menu_or_ui_screen(frame: np.ndarray) -> bool:
+    """Return True if the screen displays an overworld or full-screen menu/UI layout (party, Pack, Start menu, Gen 1 item list, Pokemon stats summary, top box, or modal preview)."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    return (
+        has_top_dialogue_box(img)
+        or has_modal_preview_box(img)
+        or is_party_menu_screen(img)
+        or is_pack_screen(img)
+        or is_start_menu_screen(img)
+        or is_gen1_item_list_screen(img)
+        or is_item_use_subbox_screen(img)
+        or has_gen1_item_box_border(img)
+        or is_pokemon_stats_screen(img)
+    )
+
+
+def is_battle_screen(frame: np.ndarray) -> bool:
+    """Return True if the screen shows a battle backdrop and positive battle layout above a bottom battle box."""
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    if not has_bottom_dialogue_box(img):
+        return False
+    if is_overworld_menu_or_ui_screen(img):
+        return False
+    if (
+        is_battle_command_menu(img)
+        or is_move_selection_screen(img)
+        or _read_tile_hp_fraction(img, ty=10, slash_tx=14) is not None
+    ):
+        return True
+    upper = img[:BATTLE_UPPER_BOTTOM, :]
+    if float((upper >= DIALOGUE_BOX_WHITE).mean()) < BATTLE_MIN_UPPER_WHITE_FRACTION:
+        return False
+    if float((img[:BATTLE_TOP_STRIP_BOTTOM, :] >= DIALOGUE_BOX_WHITE).mean()) < BATTLE_MIN_UPPER_WHITE_FRACTION:
+        return False
+    if float((upper[:, :BATTLE_MID_X] >= DIALOGUE_BOX_WHITE).mean()) < BATTLE_MIN_HALF_WHITE_FRACTION:
+        return False
+    if float((upper[:, BATTLE_MID_X:] >= DIALOGUE_BOX_WHITE).mean()) < BATTLE_MIN_HALF_WHITE_FRACTION:
+        return False
+    return has_positive_battle_layout(img)
+
+
+def is_false_overworld_menu_state(frame: np.ndarray) -> bool:
+    """Return True when a screen reported as IN_MENU has no menu cursor, UI/menu layout, dialogue box, battle screen, or fade."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    return not (
+        has_menu_cursor(img)
+        or is_overworld_menu_or_ui_screen(img)
+        or has_bottom_dialogue_box(img)
+        or is_gen1_item_list_screen(img)
+        or has_quantity_selector_box(img)
+        or is_battle_screen(img)
+        or is_blank_or_fade_frame(img)
+    )
+
+
+def read_battle_opponent_hud_name(frame: np.ndarray) -> Optional[str]:
+    """Return the enemy Pokemon's name from the top-left battle HUD (tile row 0), or None."""
+    if frame is None or not is_battle_screen(frame):
+        return None
+    img = _grey_frame(frame)
+    for tx in (0, 1, 2, 3):
+        name = read_tile_text(img, 0, tx, 12)
+        if len(name) >= 2 and name not in ("LEVEL", "HP"):
+            return name
+    return None
+
+
+def is_battle_opponent_critical_hp(frame: np.ndarray) -> bool:
+    """Return True when the opponent's battle HUD HP bar is visible and in critical low HP (<= ~20% fill)."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < 24 or img.shape[1] < 84:
+        return False
+    if read_battle_opponent_hud_name(img) is None:
+        return False
+    gen1_frame = bool((img[18, 32:80] < DARK_INK).mean() >= 0.85 and (img[21, 32:80] < DARK_INK).mean() >= 0.85)
+    gen2_frame = bool((img[22, 32:80] < DARK_INK).mean() >= 0.85 and (img[19:21, 27:32] < DARK_INK).mean() >= 0.85)
+    if not (gen1_frame or gen2_frame):
+        return False
+    bar = img[19:21, 32:80]
+    filled_px = int(((bar < LIGHT_BACKGROUND).all(axis=0)).sum())
+    if gen1_frame:
+        return 1 <= filled_px <= 10
+    if not (is_battle_decision_screen(img) or filled_px > 0):
+        return False
+    return filled_px <= 10
+
+
+def is_unrevealed_battle_intro_frame(frame: Optional[np.ndarray]) -> bool:
+    """Return True during the initial IN_BATTLE sprite slide-in before the two-line intro text or HUD renders."""
+    if frame is None or not hasattr(frame, "shape") or frame.ndim < 2:
+        return False
+    if has_menu_cursor(frame) or read_battle_opponent_hud_name(frame) or read_battle_hud_hp(frame):
+        return False
+    if not has_bottom_dialogue_box(frame):
+        return True
+    grey = frame[:, :, 0] if frame.ndim == 3 else frame
+    if grey.shape[0] < 136 or grey.shape[1] < 104:
+        return False
+    line1_ink = int((grey[104:120, 8:104] < 128).sum())
+    line2_ink = int((grey[120:136, 8:104] < 128).sum())
+    return line1_ink <= 16 or line2_ink <= 16
+
+
+def read_battle_opponent_hud_level(frame: np.ndarray) -> Optional[int]:
+    """Return the opponent Pokemon's level (1..100) from the top-left battle HUD at tile row 1, or None."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    if read_battle_opponent_hud_name(img) is None:
+        return None
+    return _read_hud_level_on_row(img, ty=1, tx_start=3, tx_end=12)
 
 
 def has_party_subbox(frame: np.ndarray) -> bool:
@@ -2764,3 +2724,33 @@ def read_move_learning_dialogue_status(frame: np.ndarray) -> Optional[Tuple[str,
         if m_dn2:
             return ("did_not_learn", m_did_not.group(1).strip(), m_dn2.group(1).strip())
     return None
+
+
+def verify_battle_dag(module_source: Optional[str] = None) -> None:
+    """Verify that battle.py defines all screen-state and UI predicates in a strict bottom-up acyclic DAG."""
+    if module_source is None:
+        with open(__file__, encoding="utf-8") as f:
+            module_source = f.read()
+    mod_tree = ast.parse(module_source)
+    defined_funcs: List[str] = []
+    func_index: Dict[str, int] = {}
+    func_nodes: Dict[str, ast.FunctionDef] = {}
+    for node in mod_tree.body:
+        if isinstance(node, ast.FunctionDef):
+            func_index[node.name] = len(defined_funcs)
+            defined_funcs.append(node.name)
+            func_nodes[node.name] = node
+    for caller_idx, caller_name in enumerate(defined_funcs):
+        if caller_name == "verify_battle_dag":
+            continue
+        node = func_nodes[caller_name]
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                callee_name = child.func.id
+                if callee_name in func_index:
+                    callee_idx = func_index[callee_name]
+                    if callee_idx >= caller_idx:
+                        raise AssertionError(
+                            f"Non-bottom-up or cyclic call in battle.py: {caller_name} (#{caller_idx}) "
+                            f"calls {callee_name} (#{callee_idx})"
+                        )

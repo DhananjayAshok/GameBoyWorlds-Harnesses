@@ -412,7 +412,9 @@ def settle_overworld_free_roam(
             saw_activity = True
             if saw_fade and has_bottom_location_banner(after_frame):
                 post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
-            elif not saw_emote_or_dialogue and not screen_wide:
+            elif not saw_emote_or_dialogue and (
+                not screen_wide or (pure_move_settle and not is_blank_or_fade_frame(after_frame))
+            ):
                 if is_blank_or_fade_frame(after_frame):
                     post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 2))
                 else:
