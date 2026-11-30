@@ -472,7 +472,7 @@ class GlobalMap(StrategistArtifact):
         mark_squares: set = set()
         if npcs is not None and hasattr(npcs, "map_people"):
             try:
-                for mark in npcs.map_people(self, si):
+                for mark in npcs.map_people(self, si, filter_compact_props=False):
                     if not getattr(mark, "stale", False) and getattr(mark, "square", None) is not None:
                         mark_squares.add(mark.square)
             except Exception:  # noqa: BLE001
@@ -508,7 +508,7 @@ class GlobalMap(StrategistArtifact):
                 else None
             )
             out: set = set()
-            for mark in npcs.map_people(self, si):
+            for mark in npcs.map_people(self, si, filter_compact_props=False):
                 if getattr(mark, "stale", False):
                     continue
                 earlier = getattr(mark, "earlier", None)
@@ -3828,6 +3828,8 @@ class GlobalMap(StrategistArtifact):
                         warp_doors.add(d)
                         healed += 1
                         break
+        if healed > 0:
+            self._seg_index_cache = {}
         return healed
 
     def _heal_unwarped_segment_splits(self) -> int:
@@ -5371,6 +5373,19 @@ class GlobalMap(StrategistArtifact):
         return pos
 
     def door_labels(self) -> Dict[Tuple[int, Cell], int]:
+        cache_key = (
+            getattr(self, "step", 0),
+            len(getattr(self, "warps", ())),
+            len(getattr(self, "warp_moves", ())),
+            len(getattr(self, "trail", ())),
+            len(getattr(self, "merged_into", {})),
+            self.n_cells,
+            id(getattr(self, "warps", None)),
+            id(getattr(self, "trail", None)),
+            id(getattr(self, "_seg_index_cache", None)),
+        )
+        if getattr(self, "_door_labels_cache_key", None) == cache_key:
+            return dict(self._door_labels_cache_val)
         labels: Dict[Tuple[int, Cell], int] = {}
         for idx, (_, a, pa, b, pb) in enumerate(self.warps):
             m = self.warp_moves[idx] if idx < len(self.warp_moves) else None
@@ -5439,7 +5454,9 @@ class GlobalMap(StrategistArtifact):
                 if d1 != d2 and d1 in seg and d2 in seg and is_door(seg[d1]) and is_door(seg[d2]):
                     labels.setdefault((rs1, d1), rs1)
                     labels.setdefault((rs1, d2), rs1)
-        return labels
+        self._door_labels_cache_key = cache_key
+        self._door_labels_cache_val = labels
+        return dict(labels)
 
     def area_label(self, segment: int) -> str:
         name = self.info(segment).name
@@ -6337,6 +6354,15 @@ class GlobalMap(StrategistArtifact):
                 "unentered_doors": 0,
                 "untalked_people": 0,
             }
+        if self.info(root_target).kind == OUTDOORS:
+            return {
+                "exhausted": False,
+                "connector": False,
+                "segments": [root_target],
+                "frontiers": 0,
+                "unentered_doors": 0,
+                "untalked_people": 0,
+            }
         indoor_root = self.is_indoor_building_segment(root_target)
         seen = {start_seg, root_target}
         queue = deque([root_target])
@@ -6363,7 +6389,7 @@ class GlobalMap(StrategistArtifact):
                         if nxt == start_seg:
                             start_seg_door_count += 1
                         continue
-                    if indoor_root and not self.is_indoor_building_segment(nxt):
+                    if (indoor_root and not self.is_indoor_building_segment(nxt)) or self.info(nxt).kind == OUTDOORS:
                         connects_to_other_area = True
                         continue
                     if nxt not in seen:
@@ -6543,14 +6569,17 @@ class GlobalMap(StrategistArtifact):
             if has_open_unmapped:
                 out.append(g)
         if info.kind != OUTDOORS:
-            labels_si = {p for (s, p) in self.door_labels() if s == si}
-            for r_door in self.recessed_south_wall_doorways(si):
-                if (
-                    r_door not in out
-                    and visits.get(r_door, 0) == 0
-                    and r_door not in labels_si
-                    and r_door not in blocked_targets
-                    and (not reach or r_door in reach)
-                ):
-                    out.append(r_door)
+            r_doors = [
+                r_door
+                for r_door in self.recessed_south_wall_doorways(si)
+                if r_door not in out
+                and visits.get(r_door, 0) == 0
+                and r_door not in blocked_targets
+                and (not reach or r_door in reach)
+            ]
+            if r_doors:
+                labels_si = {p for (s, p) in self.door_labels() if s == si}
+                for r_door in r_doors:
+                    if r_door not in labels_si:
+                        out.append(r_door)
         return out

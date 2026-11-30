@@ -2952,7 +2952,13 @@ class NPCRegistry(StrategistArtifact):
                 out[cell] = f"sign:already inspected in episode {ep}{said}"[:320]
         return out
 
-    def map_people(self, gmap: GlobalMap, segment: int, upto_step: Optional[int] = None) -> List[PersonMark]:
+    def map_people(
+        self,
+        gmap: GlobalMap,
+        segment: int,
+        upto_step: Optional[int] = None,
+        filter_compact_props: bool = True,
+    ) -> List[PersonMark]:
         upto = float("inf") if upto_step is None else upto_step
         live = [n for n in self.live_npcs() if self.look_of(n).kind_hint != "object"]
         now = (
@@ -2990,26 +2996,41 @@ class NPCRegistry(StrategistArtifact):
                 talked="yes" if sure else "probably" if talks else "no", times_talked=len(talks),
                 same_words=len(talks) > 1 and len(words) == 1 and "" not in words, earlier=squares[1:4],
                 spread=(min(xs), min(ys), max(xs), max(ys)) if len(squares) >= 3 else None, stale=stale, when=when))
+        in_compact = getattr(self, "_in_compact_room_check", None)
+        if in_compact is None:
+            in_compact = set()
+            self._in_compact_room_check = in_compact
         if (
-            len(marks) > 1
-            and hasattr(gmap, "is_compact_enclosed_room")
-            and gmap.is_compact_enclosed_room(segment)
+            filter_compact_props
+            and segment not in in_compact
+            and len(marks) > 1
+            and 0 <= segment < len(gmap.segments)
         ):
             talked_sqs = [m.square for m in marks if m.talked != "no"]
-            if talked_sqs and 0 <= segment < len(gmap.segments):
-                seg_cells = gmap.segments[segment]
-                filtered_marks: List[PersonMark] = []
-                for m in marks:
-                    if m.talked == "no" and m.kind not in ("person", "trainer"):
-                        mc = seg_cells.get(m.square)
-                        has_non_npc_tag = mc is not None and bool(set(mc.tags or ()) & {"unknown", "obstacle"})
-                        near_talked_diag = any(
-                            max(abs(m.square[0] - ts[0]), abs(m.square[1] - ts[1])) <= 1 for ts in talked_sqs
-                        )
-                        if has_non_npc_tag or near_talked_diag:
-                            continue
-                    filtered_marks.append(m)
-                marks = filtered_marks
+            if (
+                talked_sqs
+                and any(m.talked == "no" and m.kind not in ("person", "trainer") for m in marks)
+                and hasattr(gmap, "is_compact_enclosed_room")
+            ):
+                in_compact.add(segment)
+                try:
+                    is_compact = gmap.is_compact_enclosed_room(segment)
+                finally:
+                    in_compact.discard(segment)
+                if is_compact:
+                    seg_cells = gmap.segments[segment]
+                    filtered_marks: List[PersonMark] = []
+                    for m in marks:
+                        if m.talked == "no" and m.kind not in ("person", "trainer"):
+                            mc = seg_cells.get(m.square)
+                            has_non_npc_tag = mc is not None and bool(set(mc.tags or ()) & {"unknown", "obstacle"})
+                            near_talked_diag = any(
+                                max(abs(m.square[0] - ts[0]), abs(m.square[1] - ts[1])) <= 1 for ts in talked_sqs
+                            )
+                            if has_non_npc_tag or near_talked_diag:
+                                continue
+                        filtered_marks.append(m)
+                    marks = filtered_marks
         return marks
 
     def unconfirmed(self, gmap: GlobalMap, segment: int) -> List[Cell]:

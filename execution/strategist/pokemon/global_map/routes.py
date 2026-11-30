@@ -208,13 +208,29 @@ def _exits(gmap: GlobalMap) -> Dict[int, List[Dict[str, Any]]]:
     return exits
 
 
+_ROUTE_CACHE: Dict[str, Any] = {}
+
+
 def plan_route(gmap: GlobalMap, targets: Iterable[int]) -> Optional[Dict[str, Any]]:
     import heapq
     import itertools
 
     targets = {gmap.resolve(t, (0, 0))[0] for t in targets}
+    cache_state = (
+        id(gmap),
+        getattr(gmap, "step", 0),
+        len(getattr(gmap, "warps", ())),
+        len(getattr(gmap, "merged_into", {})),
+        id(getattr(gmap, "_seg_index_cache", None)),
+    )
+    if _ROUTE_CACHE.get("state") != cache_state:
+        _ROUTE_CACHE.clear()
+        _ROUTE_CACHE["state"] = cache_state
+        _ROUTE_CACHE["walked"] = {}
+        _ROUTE_CACHE["paths"] = {}
+    walked: Dict[int, set] = _ROUTE_CACHE["walked"]
+    seg_cache: Dict[Tuple[int, Cell, Optional[Cell]], Optional[Tuple[int, List[Tuple[str, str]]]]] = _ROUTE_CACHE["paths"]
     exits, order = _exits(gmap), itertools.count()
-    walked = {si: walked_squares(gmap, si) for si in exits}
     heap = [(0, next(order), gmap.segment, gmap.pos, [])]
     settled = set()
     while heap:
@@ -224,9 +240,21 @@ def plan_route(gmap: GlobalMap, targets: Iterable[int]) -> Optional[Dict[str, An
         settled.add((segment, cell))
         if segment in targets:
             return {"hops": hops, "cost": cost}
+        if segment not in walked:
+            walked[segment] = walked_squares(gmap, segment)
         for e in exits.get(segment, []):
+            if (e["to"], e["arrive"]) in settled:
+                continue
+            if hops and e["to"] == hops[-1]["from"] and max(
+                abs(e["arrive"][0] - hops[-1]["depart"][0]),
+                abs(e["arrive"][1] - hops[-1]["depart"][1]),
+            ) <= 2:
+                continue
             goal = _snap(gmap, segment, e["depart"], walked[segment])
-            found = path_in_segment(gmap, segment, cell, goal, walked[segment]) if goal is not None else None
+            key = (segment, cell, goal)
+            if key not in seg_cache:
+                seg_cache[key] = path_in_segment(gmap, segment, cell, goal, walked[segment]) if goal is not None else None
+            found = seg_cache[key]
             if found is not None:
                 e = dict(e, depart=goal)
             if found is None:
