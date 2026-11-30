@@ -79,14 +79,29 @@ class StrategistArtifact(ABC):
         return cls._episode_path(strategist_dir, saved[-1]) if saved else None
 
     def save(self, strategist_dir: str, episode_number: int, parameters: Optional[dict] = None) -> Optional[str]:
+        path = self._episode_path(strategist_dir, episode_number)
         if not getattr(self, "_dirty", False) and self.last_written is not None and self.last_written != episode_number:
-            return None
+            if os.path.exists(path):
+                return path
+            if os.path.isdir(strategist_dir):
+                prev_path = self.latest_path(strategist_dir, episode_number)
+                if prev_path and os.path.exists(prev_path) and os.path.abspath(prev_path) != os.path.abspath(path):
+                    file_makedir(path)
+                    try:
+                        os.link(prev_path, path)
+                        return path
+                    except OSError:
+                        import shutil
+                        try:
+                            shutil.copy2(prev_path, path)
+                            return path
+                        except OSError:
+                            pass
         if not os.path.isdir(strategist_dir):
             log_error(f"Cannot save {self.__class__.__name__} under {strategist_dir!r}, which "
                       "does not exist.", parameters)
         self.last_written = episode_number
         self._dirty = False
-        path = self._episode_path(strategist_dir, episode_number)
         file_makedir(path)
         with open(path, "wb") as f:
             pickle.dump(self, f, protocol=pickle.HIGHEST_PROTOCOL)

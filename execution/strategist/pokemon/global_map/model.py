@@ -276,6 +276,49 @@ class GlobalMap(StrategistArtifact):
 
     def attach_npcs(self, npcs: Optional[Any]) -> None:
         self._npcs = npcs
+        self._sync_guarded_refusal_targets_from_npcs()
+
+    def _sync_guarded_refusal_targets_from_npcs(self) -> None:
+        npcs = getattr(self, "_npcs", None)
+        if npcs is None or not hasattr(npcs, "conversations"):
+            return
+        guarded = getattr(self, "guarded_refusal_targets", None)
+        if guarded is None:
+            guarded = {}
+            self.guarded_refusal_targets = guarded
+        try:
+            for conv in npcs.conversations.values():
+                c_target = getattr(conv, "target", None)
+                c_seg = getattr(conv, "segment", None)
+                if c_target is None or c_seg is None:
+                    continue
+                txt = f"{getattr(conv, 'text', '') or ''} {getattr(conv, 'summary', '') or ''}"
+                if not self.GUARD_REFUSAL_DIALOGUE_PATTERN.search(txt):
+                    continue
+                r_seg, r_target = self.resolve(c_seg, c_target)
+                gap = self._chokepoint_gap_cells(r_seg, r_target)
+                if len(gap) > 2:
+                    continue
+                if len(gap) == 1:
+                    seg = self.segments[r_seg] if 0 <= r_seg < len(self.segments) else {}
+                    tx, ty = r_target
+                    horiz_walled = (
+                        seg.get((tx - 1, ty)) is not None
+                        and seg[(tx - 1, ty)].kind == BLOCKED
+                        and seg.get((tx + 1, ty)) is not None
+                        and seg[(tx + 1, ty)].kind == BLOCKED
+                    )
+                    vert_walled = (
+                        seg.get((tx, ty - 1)) is not None
+                        and seg[(tx, ty - 1)].kind == BLOCKED
+                        and seg.get((tx, ty + 1)) is not None
+                        and seg[(tx, ty + 1)].kind == BLOCKED
+                    )
+                    if not (horiz_walled or vert_walled):
+                        continue
+                guarded.setdefault(r_seg, set()).add(r_target)
+        except Exception:  # noqa: BLE001
+            pass
 
     def cell_facility_sign_label(self, segment: Optional[int], cell: Cell) -> Optional[str]:
         lookup = getattr(self, "_tile_lookup", None)
@@ -4608,6 +4651,7 @@ class GlobalMap(StrategistArtifact):
 
     def refresh(self, tile_lookup: Dict[str, Any]) -> int:
         self._tile_lookup = tile_lookup
+        self._sync_guarded_refusal_targets_from_npcs()
         while len(self.blocked_cells) < len(self.segments):
             self.blocked_cells.append(set())
         while len(self.blocked_moves) < len(self.segments):
@@ -4830,6 +4874,23 @@ class GlobalMap(StrategistArtifact):
                     allow_player_overhang=False,
                     allow_player_cap=False,
                 )
+                if (
+                    new_kind == BLOCKED
+                    and self.info(si).kind != OUTDOORS
+                    and c.pixels is not None
+                    and getattr(c.pixels, "shape", None) == (16, 16)
+                    and int(c.pixels.min()) >= 160
+                    and any(
+                        (nb_c := seg.get((g[0] + dx, g[1]))) is not None
+                        and "entrance" in (quarter_tags.get((g[0] + dx, g[1]), {}).values())
+                        and nb_c.pixels is not None
+                        and getattr(nb_c.pixels, "shape", None) == (16, 16)
+                        and np.array_equal(c.pixels[15, :], nb_c.pixels[15, :])
+                        for dx in (-1, 1)
+                    )
+                ):
+                    new_kind = WALKABLE
+                    new_tags = ("entrance", "ground") if "ground" in new_tags else ("entrance",)
                 if (
                     new_kind in (BLOCKED, UNKNOWN)
                     and c.hashes
@@ -5476,6 +5537,41 @@ class GlobalMap(StrategistArtifact):
             if not any(rc in labels or wc in labels for rc in dw["road_cells"] for wc in dw["wall_cells"]):
                 side_door_cells.update(dw["road_cells"])
         cells = {g for g, c in seg.items() if is_door(c)} | set(labels) | side_door_cells
+        if self.info(si).kind != OUTDOORS:
+            visits_si = self.visits[si] if 0 <= si < len(self.visits) else {}
+            c0 = seg.get((0, 0))
+            if (
+                c0 is not None
+                and c0.kind != BLOCKED
+                and (visits_si.get((0, 0), 0) > 0 or "player" in (c0.tags or ()) or "entrance" in (c0.tags or ()))
+                and (0, -1) not in cells
+            ):
+                for adj_mat in ((1, 0), (-1, 0)):
+                    if adj_mat in cells:
+                        ca = seg.get(adj_mat)
+                        if ca is not None and ("entrance" in (ca.tags or ()) or adj_mat in labels):
+                            cells.add((0, 0))
+                            break
+            for (mx, my) in list(cells):
+                cm = seg.get((mx, my))
+                if cm is None or "entrance" not in (cm.tags or ()):
+                    continue
+                for nbx in (mx - 1, mx + 1):
+                    nb = (nbx, my)
+                    if nb in cells:
+                        continue
+                    cnb = seg.get(nb)
+                    if (
+                        cnb is not None
+                        and "entrance" in (cnb.tags or ())
+                        and getattr(cm, "pixels", None) is not None
+                        and getattr(cnb, "pixels", None) is not None
+                        and cm.pixels.shape == (16, 16)
+                        and cnb.pixels.shape == (16, 16)
+                        and np.array_equal(cm.pixels[15, :], cnb.pixels[15, :])
+                        and int(cnb.pixels.min()) >= 160
+                    ):
+                        cells.add(nb)
         out, seen = [], set()
         for g in sorted(cells):
             if g in seen:

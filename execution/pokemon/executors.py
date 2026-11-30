@@ -2139,10 +2139,17 @@ class GridMoveExecutor(PolicyExecutor):
     def _grass_cells_now(self) -> set:
         return tall_grass_cells(identified=self.identified, global_map=getattr(self._env, "_map", None))
 
-    def _walk(self, goals: Dict[Tuple[int, int], Optional[str]], prefer_lateral: bool = False) -> Optional[int]:
+    def _walk(
+        self,
+        goals: Dict[Tuple[int, int], Optional[str]],
+        prefer_lateral: bool = False,
+        extra_avoid_cells: Optional[set] = None,
+    ) -> Optional[int]:
         current_goals = dict(goals)
-        current_avoid = {c for c in parse_avoided_cells(self._task) if in_bounds(c)} | warp_cells(
-            self.identified, getattr(self._env, "_map", None)
+        current_avoid = (
+            {c for c in parse_avoided_cells(self._task) if in_bounds(c)}
+            | warp_cells(self.identified, getattr(self._env, "_map", None))
+            | set(extra_avoid_cells or ())
         )
         reroutes = 0
         while True:
@@ -2949,7 +2956,47 @@ Location: <(x, y) or Not Found>
         initial_frame = self._get_state()["core"]["current_frame"]
         before_walk_place = self._current_map_place()
         use_prefer_lateral = getattr(self._env, "facing", None) != direction
-        code = self._walk({target: None}, prefer_lateral=use_prefer_lateral)
+        gmap_for_walk = getattr(self._env, "_map", None)
+        extra_walk_avoid = set()
+        if (
+            direction in ("up", "left", "right")
+            and not self._task_targets_warp()
+            and gmap_for_walk is not None
+            and getattr(gmap_for_walk, "current", None)
+            and getattr(gmap_for_walk, "pos", None) is not None
+        ):
+            try:
+                si_w, (px_w, py_w) = gmap_for_walk.resolve(gmap_for_walk.segment, gmap_for_walk.pos)
+                if getattr(gmap_for_walk.info(si_w), "kind", None) != "outdoors" and py_w > 0:
+                    seg_w = gmap_for_walk.segments[si_w]
+                    has_south_mat = any(
+                        "entrance" in getattr(seg_w.get(mc), "tags", ())
+                        for mc in ((0, 0), (1, 0), (-1, 0), (0, -1), (1, -1))
+                    )
+                    if has_south_mat:
+                        row0_rel = {
+                            (rx, ry)
+                            for rx in range(-4, 6)
+                            for ry in range(-4, 5)
+                            if (rx, ry) != (0, 0) and (rx, ry) != target and (py_w + ry) <= 0
+                        }
+                        base_avoid_w = {c for c in parse_avoided_cells(self._task) if in_bounds(c)} | warp_cells(
+                            self.identified, gmap_for_walk
+                        )
+                        if shortest_path(
+                            self.cell_kinds,
+                            (0, 0),
+                            [target],
+                            prefer_lateral=use_prefer_lateral,
+                            avoid_cells=base_avoid_w | row0_rel,
+                            people=self._people_now(),
+                            initial_facing=getattr(self._env, "facing", None),
+                            grass_cells=self._grass_cells_now(),
+                        ) is not None:
+                            extra_walk_avoid = row0_rel
+            except Exception:  # noqa: BLE001
+                extra_walk_avoid = set()
+        code = self._walk({target: None}, prefer_lateral=use_prefer_lateral, extra_avoid_cells=extra_walk_avoid)
         if code == MOVE_BLOCKED:
             if is_on_edge(self._displacement, direction) and self._can_step_from_current(direction) is not False:
                 target = self._displacement
@@ -2985,14 +3032,20 @@ Location: <(x, y) or Not Found>
                     self.report.termination_reason = "left_screen"
                     self.report.notes = f"Walked to {self._displacement} adjacent to person at {target}"
                     return MOVE_OK
+                dir_dx, dir_dy = DIRECTIONS[direction]
                 fallback_map = {
                     (oc[0] - dx_d, oc[1] - dy_d): oc
                     for oc in initial_open
-                    if oc != target and in_bounds((oc[0] - dx_d, oc[1] - dy_d))
+                    if oc != target
+                    and in_bounds((oc[0] - dx_d, oc[1] - dy_d))
+                    and (oc[0] * dir_dx + oc[1] * dir_dy) > 0
+                    and ((oc[0] - dx_d) * dir_dx + (oc[1] - dy_d) * dir_dy) >= 0
                 }
                 if fallback_map:
                     self._refresh_local_perception()
-                    fb_avoid = set() if self._task_targets_warp() else warp_cells(self.identified, getattr(self._env, "_map", None))
+                    fb_avoid = (set() if self._task_targets_warp() else warp_cells(self.identified, getattr(self._env, "_map", None))) | {
+                        (ax - dx_d, ay - dy_d) for (ax, ay) in extra_walk_avoid if in_bounds((ax - dx_d, ay - dy_d))
+                    }
                     fb_path = shortest_path(
                         self.cell_kinds,
                         (0, 0),
