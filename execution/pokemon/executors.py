@@ -15,6 +15,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_battle_command_menu, is_battle_decision_screen,
                                                  is_battle_defeat_text, is_battle_menu_crop,
                                                  is_battle_opponent_critical_hp,
+                                                 read_battle_opponent_hp_bar_pixels,
                                                  is_battle_screen, is_blank_or_fade_frame,
                                                  is_camera_scroll_change,
                                                  is_centered_stage_cutscene_screen,
@@ -3373,7 +3374,7 @@ Choose what to do next:
 - fight: attack, and say which of the four moves to use (1 is the top one; use your strongest non-resisted damaging move with PP left rather than non-damaging accuracy/stat moves against lower-level opponents you can defeat directly, and prefer STAB damaging moves over low-power non-STAB utility HMs like CUT when neither is resisted; if your battle instructions or a note below specifically recommend using BIDE against the current opponent while your HP is at or above 50% of max HP and the opponent is not at critical red HP, use BIDE once while your HP is high enough to absorb hits and return 2x fixed damage—never use BIDE against a lower-level opponent, never use BIDE when the opponent uses non-damaging status or Defense-boosting moves like Withdraw or Harden without dealing attack damage, and never repeat BIDE after it has already been used or failed against the current opponent; if the opponent is using an escalating multi-turn attack like ROLLOUT or FURY CUTTER that doubles in power each consecutive hit and you cannot knock it out in one hit, use an accuracy-lowering move like SMOKESCREEN, SAND-ATTACK, or FLASH immediately if available and not yet applied; if a move was already shown to be "not very effective" or had no effect against the current opponent and another damaging move with PP left is available that is not resisted, switch to that non-resisted damaging move rather than repeating the resisted move, even if a general battle tip prefers the resisted move)
 - progress: press through battle text, or continue when there is no choice to make
 - run: try to escape. This never works against another trainer
-- bag: open the bag to use an item; choose this in a trainer battle whenever your active Pokemon's HP is at or below 50% of max HP (do not gamble on knocking out a healthy opponent first when your HP is at or below 50%), unless the opponent's HP bar is already at critical red (nearly empty) and you can finish it off immediately on this turn with a damaging move, or the opponent's attack deals as much or more damage per turn than your healing item restores (or leaves you in 1-hit KO range, making bag healing futile/net-negative), or a note below says the bag has no usable item or says not to heal from the bag
+- bag: open the bag to use an item; choose this in a trainer battle when your active Pokemon's HP is at or below 50% of max HP and within 1-to-2 hits of fainting, unless the opponent's HP bar is already at critical red or within 1-hit KO range of your damaging move so you can finish it off immediately on this turn, or your active Pokemon can comfortably survive 2 or more of the opponent's attacks against a lower-level opponent or after already healing against this opponent, or the opponent's attack deals as much or more damage per turn than your healing item restores (or leaves you in 1-hit KO range or yields only a small net HP gain after already healing, making bag healing futile), or a note below says the bag has no usable item or says not to heal from the bag
 - pokemon: open your team to switch; only choose it if switching is needed
 
 Respond in exactly this format:
@@ -3514,9 +3515,13 @@ Press: <one of up, down, left, right, confirm, back>
         )
         self._last_opponent_damage: Optional[int] = kwargs.pop("initial_last_opponent_damage", None)
         self._max_opponent_damage: int = int(kwargs.pop("initial_max_opponent_damage", 0) or 0)
+        self._max_player_attack_bar_damage: int = 0
+        self._heal_turns_against_opponent: int = 0
+        self._consecutive_heal_turns: int = 0
         self._last_heal_amount: Optional[int] = None
         self._last_turn_was_net_negative_heal: bool = False
         self._turn_start_hp: Optional[Tuple[int, int]] = None
+        self._turn_start_opp_bar_px: Optional[int] = None
         self._seen_bag_items: List[str] = list(party_state.items) if party_state is not None else []
         self._bag_item_quantities: Dict[str, Optional[int]] = (
             dict(party_state.quantities) if party_state is not None else {}
@@ -3883,6 +3888,9 @@ Press: <one of up, down, left, right, confirm, back>
         self._current_opponent_level = None
         self._last_opponent_damage = None
         self._max_opponent_damage = 0
+        self._max_player_attack_bar_damage = 0
+        self._heal_turns_against_opponent = 0
+        self._consecutive_heal_turns = 0
         self._last_turn_was_net_negative_heal = False
 
     def _bide_slot(self) -> Optional[int]:
@@ -4145,13 +4153,73 @@ Press: <one of up, down, left, right, confirm, back>
             return max(task_amounts)
         return None
 
-    def _get_bag_healing_futility(self, cur_hp: int, max_hp: int) -> Optional[Tuple[int, int, int]]:
+    def _is_opponent_in_ko_range(self, cur_frame: Optional[np.ndarray] = None) -> bool:
+        if cur_frame is None:
+            return False
+        if is_battle_opponent_critical_hp(cur_frame):
+            return True
+        opp_px = read_battle_opponent_hp_bar_pixels(cur_frame)
+        if opp_px is None or opp_px <= 0:
+            return False
+        if self._max_player_attack_bar_damage > 0 and opp_px <= self._max_player_attack_bar_damage:
+            return True
+        if opp_px <= 20 and self._player_significantly_outlevels_opponent(cur_frame):
+            return True
+        return False
+
+    def _should_skip_low_hp_bag_heal(
+        self,
+        cur_hp: int,
+        max_hp: int,
+        cur_frame: Optional[np.ndarray] = None,
+    ) -> Optional[str]:
+        if max_hp <= 0 or cur_hp <= 0:
+            return None
+        obs_dmg = max(self._last_opponent_damage or 0, self._max_opponent_damage)
+        if self._is_opponent_in_ko_range(cur_frame) and (
+            obs_dmg <= 0 or cur_hp > obs_dmg or self._player_significantly_outlevels_opponent(cur_frame)
+        ):
+            return (
+                " — Opponent HP is in 1-hit KO range (can be finished off on this turn): "
+                "choose fight to knock out the opponent immediately before healing"
+            )
+        if (
+            obs_dmg > 0
+            and cur_hp > 2 * obs_dmg
+            and (
+                self._player_significantly_outlevels_opponent(cur_frame)
+                or self._heal_turns_against_opponent >= 1
+            )
+        ):
+            return (
+                f" — SAFE TO ATTACK: opponent's attack deals ~{obs_dmg} HP/turn so your active Pokemon "
+                f"({cur_hp}/{max_hp} HP) can survive 2+ hits; do NOT waste turns healing from the bag — "
+                f"choose fight to defeat the opponent directly"
+            )
+        return None
+
+    def _get_bag_healing_futility(
+        self,
+        cur_hp: int,
+        max_hp: int,
+        *,
+        heal_amount: Optional[int] = None,
+    ) -> Optional[Tuple[int, int, int]]:
         if max_hp <= 0 or cur_hp >= max_hp:
             return None
         obs_dmg = self._last_opponent_damage if self._last_opponent_damage is not None else self._max_opponent_damage
         if not obs_dmg or obs_dmg <= 0:
             return None
-        best_heal = self._best_available_heal_amount(max_hp)
+        if heal_amount is not None:
+            best_heal: Optional[int] = heal_amount
+        elif (
+            self._consecutive_heal_turns >= 1
+            and self._last_heal_amount is not None
+            and (self._saw_bag_bottom or self._best_available_heal_amount(max_hp) == self._last_heal_amount)
+        ):
+            best_heal = self._last_heal_amount
+        else:
+            best_heal = self._best_available_heal_amount(max_hp)
         if best_heal is None:
             if self._last_turn_was_net_negative_heal:
                 best_heal = self._last_heal_amount or 20
@@ -4165,6 +4233,16 @@ Press: <one of up, down, left, right, confirm, back>
             or healed_hp <= obs_dmg
         ):
             return (obs_dmg, best_heal, healed_hp)
+        if (
+            cur_hp > obs_dmg
+            and actual_gain <= 2 * obs_dmg
+            and (
+                self._heal_turns_against_opponent >= 1
+                or cur_hp >= 2 * obs_dmg
+                or self._player_significantly_outlevels_opponent()
+            )
+        ):
+            return (obs_dmg, best_heal, healed_hp)
         return None
 
     def _record_turn_hp_transition(
@@ -4174,10 +4252,17 @@ Press: <one of up, down, left, right, confirm, back>
         texts: List[str],
         *,
         used_heal_item: Optional[str] = None,
+        pre_turn_opp_bar_px: Optional[int] = None,
     ) -> None:
         joined = "\n".join(texts or ())
         if re.search(r"\b(?:sent\s+out|fainted!|about\s+to\s+use)\b", joined, re.IGNORECASE):
             return
+        cur_frame_after = self._current_frame()
+        if pre_turn_opp_bar_px is not None and pre_turn_opp_bar_px > 0:
+            post_opp_px = read_battle_opponent_hp_bar_pixels(cur_frame_after)
+            if post_opp_px is not None and 0 < post_opp_px < pre_turn_opp_bar_px:
+                bar_dmg = pre_turn_opp_bar_px - post_opp_px
+                self._max_player_attack_bar_damage = max(self._max_player_attack_bar_damage, bar_dmg)
         raw_pairs: List[Tuple[int, int]] = []
         if pre_turn_hp is not None:
             raw_pairs.append(pre_turn_hp)
@@ -4186,7 +4271,7 @@ Press: <one of up, down, left, right, confirm, back>
                 hp = read_battle_hud_hp(fr) or read_party_menu_hp(fr)
                 if hp is not None:
                     raw_pairs.append(hp)
-        cur_after = read_battle_hud_hp(self._current_frame()) or read_party_menu_hp(self._current_frame())
+        cur_after = read_battle_hud_hp(cur_frame_after) or read_party_menu_hp(cur_frame_after)
         if cur_after is not None:
             raw_pairs.append(cur_after)
         if len(raw_pairs) < 2:
@@ -4209,6 +4294,8 @@ Press: <one of up, down, left, right, confirm, back>
         )
         healed_on_turn = (peak_hp > start_hp) or (text_amt is not None) or (item_amt is not None)
         if healed_on_turn:
+            self._heal_turns_against_opponent += 1
+            self._consecutive_heal_turns += 1
             eff_peak = max(peak_hp, min(target_max, start_hp + (text_amt or item_amt or 0)))
             obs_heal = max(eff_peak - start_hp, text_amt or 0, item_amt or 0)
             if obs_heal > 0:
@@ -4219,6 +4306,7 @@ Press: <one of up, down, left, right, confirm, back>
                 self._max_opponent_damage = max(self._max_opponent_damage, dmg)
             self._last_turn_was_net_negative_heal = end_hp <= start_hp
         else:
+            self._consecutive_heal_turns = 0
             self._last_turn_was_net_negative_heal = False
             if end_hp < start_hp:
                 dmg = start_hp - end_hp
@@ -4439,6 +4527,8 @@ Press: <one of up, down, left, right, confirm, back>
         low_hp: bool,
         deficit: int,
         live_status: Optional[str],
+        max_hp: int = 999,
+        obs_dmg: int = 0,
     ) -> Optional[str]:
         if wants_ball and not low_hp:
             for it in candidates:
@@ -4447,15 +4537,25 @@ Press: <one of up, down, left, right, confirm, back>
         if needs_heal:
             heal_items = [it for it in candidates if is_healing_item_name(it)]
             if heal_items:
-                if deficit > 20:
-                    stronger = [
-                        it for it in heal_items
-                        if not any(w in it.upper() for w in ("POTION", "BERRY"))
-                        or any(w in it.upper() for w in ("SUPER", "HYPER", "MAX", "GOLD"))
-                    ]
-                    if stronger:
-                        return stronger[0]
-                return heal_items[0]
+                min_needed = max(
+                    1,
+                    deficit,
+                    (obs_dmg * 2 + 1) if obs_dmg > 0 else 0,
+                    21 if deficit > 20 else 0,
+                )
+                sufficient = [
+                    it for it in heal_items
+                    if (healing_item_restore_amount(it, max_hp) or 20) >= min_needed
+                ]
+                if sufficient:
+                    return min(
+                        sufficient,
+                        key=lambda it: healing_item_restore_amount(it, max_hp) or 20,
+                    )
+                return max(
+                    heal_items,
+                    key=lambda it: healing_item_restore_amount(it, max_hp) or 20,
+                )
         if live_status:
             for it in candidates:
                 if is_status_heal_item_for_status(it, live_status):
@@ -4482,7 +4582,10 @@ Press: <one of up, down, left, right, confirm, back>
         live_status = self._last_seen_player_status(cur_frame)
         needs_heal = live_hp is None or (live_hp[1] > 0 and live_hp[0] < live_hp[1])
         low_hp = live_hp is not None and live_hp[1] > 0 and live_hp[0] * 2 <= live_hp[1]
-        deficit = max(0, live_hp[1] - live_hp[0]) if live_hp is not None else 20
+        max_hp = live_hp[1] if (live_hp is not None and live_hp[1] > 0) else 999
+        cur_hp = live_hp[0] if live_hp is not None else 0
+        deficit = max(0, max_hp - cur_hp) if live_hp is not None else 20
+        obs_dmg = int(self._last_opponent_damage if self._last_opponent_damage is not None else self._max_opponent_damage)
         wants_ball = bool(
             re.search(
                 r"\b(?:catch|capture|poke\s*ball|poké\s*ball|great\s*ball|ultra\s*ball)\b",
@@ -4506,7 +4609,46 @@ Press: <one of up, down, left, right, confirm, back>
                 low_hp=low_hp,
                 deficit=deficit,
                 live_status=live_status,
+                max_hp=max_hp,
+                obs_dmg=obs_dmg,
             )
+            seen_target = self._select_best_in_battle_bag_target(
+                self._seen_bag_items,
+                wants_ball=wants_ball,
+                needs_heal=needs_heal,
+                low_hp=low_hp,
+                deficit=deficit,
+                live_status=live_status,
+                max_hp=max_hp,
+                obs_dmg=obs_dmg,
+            )
+            if (
+                vis_target is not None
+                and needs_heal
+                and is_healing_item_name(vis_target)
+            ):
+                vis_amt = healing_item_restore_amount(vis_target, max_hp) or 20
+                seen_amt = (
+                    (healing_item_restore_amount(seen_target, max_hp) or 20)
+                    if (seen_target is not None and is_healing_item_name(seen_target))
+                    else 0
+                )
+                if seen_amt > vis_amt and seen_target not in vis_items:
+                    vis_target = None
+                elif (
+                    not self._saw_bag_bottom
+                    and has_more
+                    and vis_amt < max(deficit, obs_dmg * 2 + 1 if obs_dmg > 0 else 0)
+                    and (
+                        (live_hp is not None and self._get_bag_healing_futility(cur_hp, max_hp, heal_amount=vis_amt) is not None)
+                        or any(
+                            k in (self._task or "").upper()
+                            for k in ("MAX POTION", "HYPER POTION", "SUPER POTION", "FULL RESTORE")
+                        )
+                    )
+                ):
+                    vis_target = None
+
             if vis_target is not None:
                 if cursor_row == vis_target:
                     break
@@ -4517,14 +4659,6 @@ Press: <one of up, down, left, right, confirm, back>
                 else:
                     step_dir = "down" if has_more else "up"
             else:
-                seen_target = self._select_best_in_battle_bag_target(
-                    self._seen_bag_items,
-                    wants_ball=wants_ball,
-                    needs_heal=needs_heal,
-                    low_hp=low_hp,
-                    deficit=deficit,
-                    live_status=live_status,
-                )
                 if seen_target is not None and vis_items and seen_target in self._seen_bag_items:
                     first_vis = vis_items[0]
                     if first_vis in self._seen_bag_items and self._seen_bag_items.index(seen_target) < self._seen_bag_items.index(first_vis):
@@ -4585,7 +4719,31 @@ Press: <one of up, down, left, right, confirm, back>
             low_hp=low_hp,
             deficit=deficit,
             live_status=live_status,
+            max_hp=max_hp,
+            obs_dmg=obs_dmg,
         )
+        if (
+            target_now is not None
+            and needs_heal
+            and is_healing_item_name(target_now)
+            and live_hp is not None
+            and not wants_ball
+        ):
+            t_amt = healing_item_restore_amount(target_now, max_hp) or 20
+            if self._get_bag_healing_futility(cur_hp, max_hp, heal_amount=t_amt) is not None:
+                self._ensure_scripted("close battle bag when only weak/futile healing item is available")
+                back_rec = self._take_battle_menu_press("back")
+                turn_records.append(back_rec)
+                if self._last_terminated or self._last_truncated:
+                    return "", 0, 0
+                self._last_heal_amount = t_amt
+                self._in_bag_menu = False
+                return (
+                    f" (only {target_now} restoring +{t_amt} HP is available against ~{obs_dmg} HP incoming damage, "
+                    f"so closed bag without wasting a turn; choose fight instead)",
+                    0,
+                    0,
+                )
         if target_now is not None and cursor_row == target_now:
             if not wants_ball and (
                 (needs_heal and is_healing_item_name(cursor_row))
@@ -4703,6 +4861,7 @@ Press: <one of up, down, left, right, confirm, back>
             pct = int(round(100.0 * cur_hp / max_hp)) if max_hp > 0 else 100
             status_suffix = f", status: {live_status}" if live_status else ""
             opp_critical = is_battle_opponent_critical_hp(cur_frame)
+            skip_heal_note = self._should_skip_low_hp_bag_heal(cur_hp, max_hp, cur_frame)
             futility_info = self._get_bag_healing_futility(cur_hp, max_hp)
             low_hp_note = ""
             if opp_critical:
@@ -4710,11 +4869,13 @@ Press: <one of up, down, left, right, confirm, back>
                     " — Opponent HP is CRITICAL (nearly empty HP bar): if you have a damaging move with PP left "
                     "that can knock out the opponent this turn, choose fight to finish off the opponent immediately before healing"
                 )
+            elif skip_heal_note is not None:
+                low_hp_note = skip_heal_note
             elif futility_info is not None:
                 obs_dmg, best_heal, healed_hp = futility_info
                 low_hp_note = (
-                    f" — DO NOT HEAL FROM BAG: opponent's attack deals ~{obs_dmg} HP per hit while your best bag healing item "
-                    f"restores at most {best_heal} HP (to {healed_hp}/{max_hp} HP, net-negative and within 1-hit KO range); "
+                    f" — DO NOT HEAL FROM BAG: opponent's attack deals ~{obs_dmg} HP per hit while bag healing "
+                    f"restores at most {best_heal} HP (to {healed_hp}/{max_hp} HP, futile/stalling); "
                     f"choose fight to attack with your strongest non-resisted damaging move"
                 )
             elif max_hp > 0 and cur_hp * 2 <= max_hp and not self._bag_unavailable:
@@ -5107,6 +5268,8 @@ Press: <one of up, down, left, right, confirm, back>
         bide_slot = self._bide_slot()
         forbid_bide = self._should_forbid_bide_now(cur_frame)
         move = self._reconcile_move_with_reasoning(parse_int(output, "Move", lo=1, hi=4), output)
+        if prompt_if_missing and move is None:
+            move = bide_pref if bide_pref is not None else self._best_non_bide_attack_slot()
         for attempt_idx in range(self.MOVE_ATTEMPTS):
             if move is not None and move not in self._zero_pp_slots:
                 if (
@@ -5599,8 +5762,10 @@ Press: <one of up, down, left, right, confirm, back>
                         turn_records,
                         texts,
                         used_heal_item=used_menu_bag_item,
+                        pre_turn_opp_bar_px=self._turn_start_opp_bar_px,
                     )
                     self._turn_start_hp = None
+                    self._turn_start_opp_bar_px = None
                 self.history.append(entry)
                 if self._exited_to_free_roam:
                     return self._record_outcome(self._exit_state)
@@ -5632,6 +5797,7 @@ Press: <one of up, down, left, right, confirm, back>
                 or read_party_menu_hp(frame)
                 or self._last_seen_player_hp()
             )
+            pre_turn_opp_bar_px = read_battle_opponent_hp_bar_pixels(frame)
             move_menu_open = is_move_selection_screen(frame)
             prompt = (self.STEP_PROMPT.replace("[INSTRUCTIONS]", self._instructions_block())
                       .replace("[HISTORY]", self._history_block()))
@@ -5649,7 +5815,8 @@ Press: <one of up, down, left, right, confirm, back>
             overrode_futile_bag = False
             if option == "bag" and pre_turn_hp is not None:
                 futility = self._get_bag_healing_futility(pre_turn_hp[0], pre_turn_hp[1])
-                if futility is not None:
+                skip_heal = self._should_skip_low_hp_bag_heal(pre_turn_hp[0], pre_turn_hp[1], frame)
+                if futility is not None or skip_heal is not None:
                     live_status = self._last_seen_player_status(frame)
                     wants_ball = bool(
                         re.search(
@@ -5886,8 +6053,10 @@ Press: <one of up, down, left, right, confirm, back>
                     turn_records,
                     texts,
                     used_heal_item=used_heal_item,
+                    pre_turn_opp_bar_px=pre_turn_opp_bar_px,
                 )
                 self._turn_start_hp = None
+                self._turn_start_opp_bar_px = None
             self.history.append(entry)
             if self._exited_to_free_roam:
                 return self._record_outcome(self._exit_state)

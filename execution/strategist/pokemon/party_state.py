@@ -182,7 +182,24 @@ class PartyInventoryState(StrategistArtifact):
             self.forgotten_moves = []
         if not hasattr(self, "tm_pocket_checked"):
             self.tm_pocket_checked = False
+        cleaned_items: List[str] = []
+        cleaned_qtys: Dict[str, Optional[int]] = {}
+        raw_qtys = getattr(self, "quantities", None) or {}
         for it in getattr(self, "items", ()) or ():
+            norm = self.normalize_item_name(it)
+            if norm and norm not in cleaned_items:
+                cleaned_items.append(norm)
+                if it in raw_qtys and raw_qtys[it] is not None:
+                    cleaned_qtys[norm] = raw_qtys[it]
+                elif norm in raw_qtys and raw_qtys[norm] is not None:
+                    cleaned_qtys[norm] = raw_qtys[norm]
+        for rk, rv in raw_qtys.items():
+            norm = self.normalize_item_name(rk)
+            if norm and norm in cleaned_items and rv is not None and norm not in cleaned_qtys:
+                cleaned_qtys[norm] = rv
+        self.items = cleaned_items
+        self.quantities = cleaned_qtys
+        for it in self.items:
             self._register_tm_move_from_label(it)
         self._reconcile_active_move_slots()
 
@@ -441,7 +458,7 @@ class PartyInventoryState(StrategistArtifact):
             return ""
         clean = re.sub(r"\s*\(x\d+\)\s*$", "", str(name).strip(), flags=re.IGNORECASE)
         clean = clean.strip().upper().replace("É", "E")
-        if clean in ("", "NONE", "CANCEL"):
+        if clean in ("", "NONE", "CANCEL") or len(clean) < 2 or clean.endswith("BADGE"):
             return ""
         if clean == "POK":
             return "POKE BALL"
@@ -706,9 +723,11 @@ class PartyInventoryState(StrategistArtifact):
                 if clean_vis[0] in self.items and clean_vis[-1] in self.items:
                     idx0 = self.items.index(clean_vis[0])
                     idx1 = self.items.index(clean_vis[-1])
-                    if idx0 < idx1 and (idx1 - idx0) <= len(clean_vis) + 1:
+                    if idx0 < idx1:
                         for mid in list(self.items[idx0 + 1:idx1]):
-                            if mid not in clean_vis and not is_tm_hm_item_name(mid):
+                            if mid not in clean_vis and not (
+                                pocket_kind == "items" and (is_tm_hm_item_name(mid) or "BALL" in mid)
+                            ):
                                 self.items.remove(mid)
                                 self.quantities.pop(mid, None)
                 if at_top and clean_vis[0] in self.items:
@@ -720,6 +739,14 @@ class PartyInventoryState(StrategistArtifact):
                             ):
                                 self.items.remove(top_it)
                                 self.quantities.pop(top_it, None)
+                if at_bottom and clean_vis[-1] in self.items:
+                    idx_last = self.items.index(clean_vis[-1])
+                    for tail_it in list(self.items[idx_last + 1:]):
+                        if tail_it not in clean_vis and not (
+                            pocket_kind == "items" and (is_tm_hm_item_name(tail_it) or "BALL" in tail_it)
+                        ):
+                            self.items.remove(tail_it)
+                            self.quantities.pop(tail_it, None)
             self.items = self.merge_visible_items(self.items, clean_vis)
             if at_top:
                 self.saw_top = True

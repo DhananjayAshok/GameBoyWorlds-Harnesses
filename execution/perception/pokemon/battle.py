@@ -123,6 +123,8 @@ HUD_LETTER_TEMPLATES: Dict[Tuple[int, ...], str] = {
     (48, 192, 60, 66, 126, 64, 62, 0): "E",
     (0, 0, 0, 126, 0, 0, 0, 0): "-",
     (0, 0, 0, 0, 126, 0, 0, 0): "-",
+    (0, 0, 0, 0, 0, 96, 96, 0): ".",
+    (0, 0, 0, 0, 0, 24, 24, 0): ".",
 }
 DIALOGUE_LOWER_TEMPLATES: Dict[Tuple[int, ...], str] = {
     (0, 0, 56, 4, 60, 68, 62, 0): "a",
@@ -2461,26 +2463,32 @@ def read_battle_opponent_hud_name(frame: np.ndarray) -> Optional[str]:
     return None
 
 
-def is_battle_opponent_critical_hp(frame: np.ndarray) -> bool:
-    """Return True when the opponent's battle HUD HP bar is visible and in critical low HP (<= ~20% fill)."""
+def read_battle_opponent_hp_bar_pixels(frame: np.ndarray) -> Optional[int]:
+    """Return the opponent's battle HUD HP bar fill in pixels (0..48), or None if not visible."""
     if frame is None:
-        return False
+        return None
     img = _grey_frame(frame)
     if img.shape[0] < 24 or img.shape[1] < 84:
-        return False
+        return None
     if read_battle_opponent_hud_name(img) is None:
-        return False
+        return None
     gen1_frame = bool((img[18, 32:80] < DARK_INK).mean() >= 0.85 and (img[21, 32:80] < DARK_INK).mean() >= 0.85)
     gen2_frame = bool((img[22, 32:80] < DARK_INK).mean() >= 0.85 and (img[19:21, 27:32] < DARK_INK).mean() >= 0.85)
     if not (gen1_frame or gen2_frame):
-        return False
+        return None
     bar = img[19:21, 32:80]
     filled_px = int(((bar < LIGHT_BACKGROUND).all(axis=0)).sum())
     if gen1_frame:
-        return 1 <= filled_px <= 10
+        return filled_px if filled_px >= 1 else None
     if not (is_battle_decision_screen(img) or filled_px > 0):
-        return False
-    return filled_px <= 10
+        return None
+    return filled_px
+
+
+def is_battle_opponent_critical_hp(frame: np.ndarray) -> bool:
+    """Return True when the opponent's battle HUD HP bar is visible and in critical low HP (<= ~20% fill)."""
+    filled_px = read_battle_opponent_hp_bar_pixels(frame)
+    return filled_px is not None and filled_px <= 10
 
 
 def is_unrevealed_battle_intro_frame(frame: Optional[np.ndarray]) -> bool:
