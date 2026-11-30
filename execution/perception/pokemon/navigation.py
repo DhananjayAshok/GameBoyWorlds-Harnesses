@@ -304,7 +304,35 @@ def _is_player_cap_overhang_bottom_pair(
     br = _quarter_array(cell_imgs.get("bottom_right"))
     if tl is None or tr is None or bl is None or br is None:
         return False
-    return bool(np.array_equal(tl[:4, :], bl[:4, :]) and np.array_equal(tr[:4, :], br[:4, :]))
+    bl_ok = np.array_equal(tl[:4, :], bl[:4, :]) or np.array_equal(tr[:4, :], bl[:4, :])
+    br_ok = np.array_equal(tr[:4, :], br[:4, :]) or np.array_equal(tl[:4, :], br[:4, :])
+    return bool(bl_ok and br_ok)
+
+
+BUILDING_WALL_INTERIOR_DESC_PATTERN = re.compile(
+    r"\b(?:wall|building|house|gatehouse|roof|facade|window)\b",
+    re.IGNORECASE,
+)
+
+
+def is_ridge_stair_step_cell(
+    cell: Cell,
+    quarter_tags: Dict[Cell, Dict[str, str]],
+    quarter_descriptions: Optional[Dict[Cell, Dict[str, Optional[str]]]] = None,
+) -> bool:
+    cell_q = quarter_tags.get(cell, {})
+    if len(cell_q) < 4:
+        return False
+    tag_set = set(cell_q.values())
+    if "obstacle" not in tag_set or not (tag_set <= {"ground", "obstacle"}):
+        return False
+    if cell_q.get("top_left") != cell_q.get("bottom_left") or cell_q.get("top_right") != cell_q.get("bottom_right"):
+        return False
+    cell_d = (quarter_descriptions or {}).get(cell, {})
+    ground_qs = [q for q in QUARTERS if cell_q.get(q) == "ground"]
+    if len(ground_qs) != 2:
+        return False
+    return all(bool(STAIR_STEP_DESCRIPTION_PATTERN.search(cell_d.get(q) or "")) for q in ground_qs)
 
 
 def is_player_overhang_floor_cell(
@@ -844,6 +872,8 @@ def classify_cell_from_quarters(
     if is_walkable_seating_cell(cell, quarter_tags, quarter_descriptions):
         tags = tuple(sorted({t for t in cell_q.values() if t in WALKABLE_TAGS})) or ("ground",)
         return WALKABLE, tags
+    if is_ridge_stair_step_cell(cell, quarter_tags, quarter_descriptions):
+        return WALKABLE, ("ground",)
     if (
         allow_player_overhang
         and is_player_overhang_floor_cell(
@@ -883,6 +913,22 @@ def classify_cell_from_quarters(
         return "occupied", raw_tags
     if cell_tag_set <= WALKABLE_TAGS:
         return WALKABLE, raw_tags
+    if (
+        len(cell_q) == 4
+        and cell_q.get("top_left") == "entrance"
+        and cell_q.get("top_right") == "entrance"
+        and cell_q.get("bottom_left") == cell_q.get("bottom_right")
+        and cell_q.get("bottom_left") in (WALKABLE_TAGS | {"obstacle"})
+        and (hashes is None or len(hashes) < 4 or hashes[2] == hashes[3])
+    ):
+        return WALKABLE, ("entrance",)
+    if (
+        len(cell_q) == 4
+        and list(cell_q.values()).count("staircase") >= 3
+        and "obstacle" not in cell_tag_set
+        and "npc" not in cell_tag_set
+    ):
+        return WALKABLE, ("staircase",)
     if cell_tag_set <= WALKABLE_TAGS | LEDGE_TAGS:
         return LEDGE, raw_tags
     if "unknown" in cell_tag_set and (cell_tag_set - {"unknown"}) <= WALKABLE_TAGS | LEDGE_TAGS:
@@ -981,8 +1027,14 @@ def cell_kinds(
             and len(set(s2_tuple)) > 1
             and bool(set(quarter_tags.get((cx, cy - 2), {}).values()) & {"obstacle", "sign", "entrance"})
         )
+        cell_descs = quarter_descriptions.get(cell, {})
+        is_wall_tile = (
+            "obstacle" in cell_q.values()
+            or any(BUILDING_WALL_INTERIOR_DESC_PATTERN.search(d or "") for d in cell_descs.values())
+        )
         if (
-            north_multi_obs
+            is_wall_tile
+            and north_multi_obs
             and south_multi_obs
             and any(
                 len((w_tuple := tuple(hashes.get((cx + dx, cy), {}).get(q) for q in QUARTERS))) == 4
@@ -990,6 +1042,7 @@ def cell_kinds(
                 and len(set(w_tuple)) > 1
                 and w_tuple[0] == w_tuple[2]
                 and w_tuple[1] == w_tuple[3]
+                and h_tuple[0] in (w_tuple[0], w_tuple[1])
                 and "obstacle" in quarter_tags.get((cx + dx, cy), {}).values()
                 for dx in range(-4, 5)
                 if dx != 0
@@ -998,7 +1051,6 @@ def cell_kinds(
             quarter_tags[cell] = {q: "obstacle" for q in QUARTERS}
             tags[cell] = {"obstacle"}
             patterned_floor_cells.discard(cell)
-            empirical_blocked.add(cell)
     confirmed_occupied: set = set()
     for cell, label in (people or {}).items():
         if cell == (0, 0):
@@ -1019,11 +1071,6 @@ def cell_kinds(
             continue
         if cell != (0, 0) and cell in empirical_blocked and not (cell_tags & WARP_TAGS):
             kinds[cell] = BLOCKED
-            continue
-        if cell_tags & WARP_TAGS and not is_east_cliff_barrier_cell(
-            cell, quarter_tags, quarter_descriptions, quarter_images, allow_player_cap=True
-        ):
-            kinds[cell] = WALKABLE
             continue
         kind, _ = classify_cell_from_quarters(
             cell,
@@ -1063,7 +1110,16 @@ def cell_kinds(
                     continue
                 if cell in confirmed_occupied or cell in empirical_blocked:
                     continue
-                if cell_tags & {"npc", "unknown", "water", "sign", "interactable object", "item", "ledge", "right_ledge", "left_ledge"}:
+                cell_q_now = quarter_tags.get(cell, {})
+                cap_unknown_at_01 = (
+                    cell == (0, 1)
+                    and cell_q_now.get("top_left") in WALKABLE_TAGS
+                    and cell_q_now.get("top_right") in WALKABLE_TAGS
+                    and (cell_tags - {"unknown"}) <= WALKABLE_TAGS
+                )
+                if (cell_tags - ({"unknown"} if cap_unknown_at_01 else set())) & {
+                    "npc", "unknown", "water", "sign", "interactable object", "item", "ledge", "right_ledge", "left_ledge"
+                }:
                     continue
                 abs_cell = (px + cell[0], py + cell[1])
                 if abs_cell in seg_blocked:
@@ -1073,14 +1129,15 @@ def cell_kinds(
                     pattern = tuple(hashes.get(cell, {}).get(q) for q in QUARTERS)
                     mc_hashes = getattr(mc, "hashes", None)
                     if (
-                        mc_hashes
+                        not cap_unknown_at_01
+                        and mc_hashes
                         and len(pattern) == 4
                         and None not in pattern
                         and pattern != mc_hashes
                         and pattern not in (walk_patterns or ())
                     ):
                         continue
-                    if visits.get(abs_cell, 0) > 0 or abs_cell in gatehouse_road_cells:
+                    if visits.get(abs_cell, 0) > 0 or abs_cell in gatehouse_road_cells or cap_unknown_at_01:
                         kinds[cell] = WALKABLE
         except Exception:  # noqa: BLE001
             pass
@@ -1137,7 +1194,7 @@ def parse_trainer_los_from_label(label: Optional[str]) -> Tuple[Optional[str], b
     if not label or not isinstance(label, str) or label.startswith("sign:"):
         return None, False
     lower = label.lower()
-    if "remembered here" in lower:
+    if "remembered here" in lower or "non-trainer" in lower:
         return None, False
     match = FACING_LABEL_PATTERN.search(lower)
     facing = match.group(1).lower() if match else None

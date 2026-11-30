@@ -2857,6 +2857,23 @@ class NPCRegistry(StrategistArtifact):
                             ):
                                 people[cell] = mark.npc_id
                                 break
+        seg_info = gmap.info(segment) if hasattr(gmap, "info") else None
+        seg_kind = getattr(seg_info, "kind", None)
+        seg_name = (getattr(seg_info, "name", None) or "").lower()
+        seg_cue = ((gmap.parent_entrance_cue(segment) if hasattr(gmap, "parent_entrance_cue") else None) or "").lower()
+        is_peaceful_building = bool(
+            seg_kind not in ("outdoors", "cave")
+            and (
+                "pokémon center" in seg_cue
+                or "pokemon center" in seg_cue
+                or "poké mart" in seg_cue
+                or "poke mart" in seg_cue
+                or re.search(
+                    r"\b(?:pok[eé]mon\s+center|pokecenter|pok[eé]\s*mart|department\s+store|gatehouse|house|lab|bedroom|cabin|shop|club)\b",
+                    seg_name,
+                )
+            )
+        )
         for cell, npc_id in people.items():
             npc = self.get(npc_id)
             if self.look_of(npc).kind_hint == "object":
@@ -2867,6 +2884,8 @@ class NPCRegistry(StrategistArtifact):
                 status = f'talked to here in episode {talks[-1].episode}' + (f': "{heard}"' if heard else "")
             else:
                 status = "not talked to here"
+                if npc.kind == "person" or (is_peaceful_building and npc.kind != "trainer"):
+                    status = "non-trainer; " + status
                 elsewhere = [seg for seg in self.talked_in(gmap, npc) if seg != segment]
                 if elsewhere:
                     status += "; met before in another area"

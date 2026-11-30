@@ -19,7 +19,8 @@ from execution.perception.pokemon.battle import (
     is_wavy_scanline_wipe_against,
 )
 from execution.perception.pokemon.grid import GRID_SKIP
-from execution.perception.pokemon.navigation import (LEDGE_LEFT, LEDGE_TAGS, OVERHANG_TOP_TAGS, WALKABLE_TAGS,
+from execution.perception.pokemon.navigation import (BUILDING_WALL_INTERIOR_DESC_PATTERN, LEDGE_LEFT, LEDGE_TAGS,
+                                                     OVERHANG_TOP_TAGS, WALKABLE_TAGS,
                                                      classify_cell_from_quarters,
                                                      infer_spatial_patterned_floor_cells,
                                                      is_east_cliff_barrier_cell, is_npc_head_overhang_floor_cell,
@@ -298,6 +299,153 @@ class GlobalMap(StrategistArtifact):
         if any("gym" in d for d in descs):
             return "Gym sign"
         return None
+
+    GUARD_REFUSAL_DIALOGUE_PATTERN = re.compile(
+        r"\b(?:"
+        r"off[-\s]+limits"
+        r"|cannot\s+(?:pass|enter|go\s+through|let\s+you)"
+        r"|can['’]?t\s+(?:pass|enter|go\s+through|let\s+you)"
+        r"|not\s+allowed\s+(?:in|inside|beyond|past|through|to\s+enter|to\s+pass)"
+        r"|no\s+entry"
+        r"|you['’]?ll\s+have\s+to\s+leave"
+        r"|turn\s+back"
+        r"|may\s+not\s+(?:pass|enter)"
+        r"|without\b[^.?!]{0,40}\bbadge"
+        r")\b",
+        re.IGNORECASE,
+    )
+
+    def _chokepoint_gap_cells(self, segment: int, target: Cell) -> set:
+        seg = self.segments[segment] if 0 <= segment < len(self.segments) else {}
+        if not seg:
+            return {target}
+        tx, ty = target
+        x0, x1 = tx, tx
+        while (x0 - tx) > -2 and (x0 - 1, ty) in seg and seg[(x0 - 1, ty)].kind != BLOCKED and not is_door(seg[(x0 - 1, ty)]):
+            x0 -= 1
+        while (x1 - tx) < 2 and (x1 + 1, ty) in seg and seg[(x1 + 1, ty)].kind != BLOCKED and not is_door(seg[(x1 + 1, ty)]):
+            x1 += 1
+        if 1 <= (x1 - x0 + 1) <= 2:
+            left_c = seg.get((x0 - 1, ty))
+            right_c = seg.get((x1 + 1, ty))
+            if left_c is not None and left_c.kind == BLOCKED and right_c is not None and right_c.kind == BLOCKED:
+                return {(x, ty) for x in range(x0, x1 + 1)}
+        y0, y1 = ty, ty
+        while (y0 - ty) > -2 and (tx, y0 - 1) in seg and seg[(tx, y0 - 1)].kind != BLOCKED and not is_door(seg[(tx, y0 - 1)]):
+            y0 -= 1
+        while (y1 - ty) < 2 and (tx, y1 + 1) in seg and seg[(tx, y1 + 1)].kind != BLOCKED and not is_door(seg[(tx, y1 + 1)]):
+            y1 += 1
+        if 1 <= (y1 - y0 + 1) <= 2:
+            bot_c = seg.get((tx, y0 - 1))
+            top_c = seg.get((tx, y1 + 1))
+            if bot_c is not None and bot_c.kind == BLOCKED and top_c is not None and top_c.kind == BLOCKED:
+                return {(tx, y) for y in range(y0, y1 + 1)}
+        return {target}
+
+    def record_guarded_chokepoint(self, target: Optional[Cell] = None, direction: Optional[str] = None) -> bool:
+        if not self.current or self.pos is None:
+            return False
+        si, cur_pos = self.resolve(self.segment, self.pos)
+        if target is None:
+            if direction not in DIRECTIONS:
+                return False
+            dx, dy = DIRECTIONS[direction]
+            target = (cur_pos[0] + dx, cur_pos[1] + dy)
+        else:
+            _, target = self.resolve(self.segment, target)
+        gap = self._chokepoint_gap_cells(si, target)
+        if len(gap) > 2:
+            return False
+        seg = self.segments[si] if 0 <= si < len(self.segments) else {}
+        if len(gap) == 1:
+            tx, ty = target
+            horiz_walled = (
+                seg.get((tx - 1, ty)) is not None
+                and seg[(tx - 1, ty)].kind == BLOCKED
+                and seg.get((tx + 1, ty)) is not None
+                and seg[(tx + 1, ty)].kind == BLOCKED
+            )
+            vert_walled = (
+                seg.get((tx, ty - 1)) is not None
+                and seg[(tx, ty - 1)].kind == BLOCKED
+                and seg.get((tx, ty + 1)) is not None
+                and seg[(tx, ty + 1)].kind == BLOCKED
+            )
+            if not (horiz_walled or vert_walled):
+                return False
+        guarded = getattr(self, "guarded_refusal_targets", None)
+        if guarded is None:
+            guarded = {}
+            self.guarded_refusal_targets = guarded
+        guarded.setdefault(si, set()).add(target)
+        return True
+
+    def guarded_passage_cells(self, segment: Optional[int] = None) -> set:
+        si = self.segment if segment is None else segment
+        try:
+            si = self.resolve(si, (0, 0))[0]
+        except Exception:  # noqa: BLE001
+            return set()
+        seg = self.segments[si] if 0 <= si < len(self.segments) else {}
+        if not seg:
+            return set()
+        visits = self.visits[si] if 0 <= si < len(self.visits) else {}
+        targets: set = set()
+        guarded = getattr(self, "guarded_refusal_targets", None) or {}
+        for r_seg, t_set in guarded.items():
+            try:
+                resolved_seg, _ = self.resolve(r_seg, (0, 0))
+            except Exception:  # noqa: BLE001
+                continue
+            if resolved_seg == si:
+                for t in t_set:
+                    targets.add(self.resolve(r_seg, t)[1])
+        npcs = getattr(self, "_npcs", None)
+        if npcs is not None and hasattr(npcs, "conversations"):
+            try:
+                for conv in npcs.conversations.values():
+                    c_target = getattr(conv, "target", None)
+                    c_seg = getattr(conv, "segment", None)
+                    if c_target is None or c_seg is None:
+                        continue
+                    r_seg, r_target = self.resolve(c_seg, c_target)
+                    if r_seg != si:
+                        continue
+                    txt = f"{getattr(conv, 'text', '') or ''} {getattr(conv, 'summary', '') or ''}"
+                    if self.GUARD_REFUSAL_DIALOGUE_PATTERN.search(txt):
+                        targets.add(r_target)
+            except Exception:  # noqa: BLE001
+                pass
+        if not targets:
+            return set()
+        cur_pos = (
+            self.resolve(self.segment, self.pos)[1]
+            if getattr(self, "pos", None) is not None and self.resolve(self.segment, self.pos)[0] == si
+            else None
+        )
+        mark_squares: set = set()
+        if npcs is not None and hasattr(npcs, "map_people"):
+            try:
+                for mark in npcs.map_people(self, si):
+                    if not getattr(mark, "stale", False) and getattr(mark, "square", None) is not None:
+                        mark_squares.add(mark.square)
+            except Exception:  # noqa: BLE001
+                pass
+        out: set = set()
+        for t in targets:
+            gap = self._chokepoint_gap_cells(si, t)
+            if any(visits.get(g, 0) > 0 or (cur_pos is not None and g == cur_pos) for g in gap):
+                continue
+            if any(g in seg and is_door(seg[g]) for g in gap):
+                continue
+            if cur_pos is not None and all(-4 <= g[0] - cur_pos[0] <= 5 and -4 <= g[1] - cur_pos[1] <= 4 for g in gap):
+                if not any(
+                    (g in seg and seg[g].kind == OCCUPIED) or g in mark_squares
+                    for g in gap
+                ):
+                    continue
+            out.update(gap)
+        return out
 
     def stationary_npc_squares(self, segment: Optional[int] = None) -> set:
         npcs = getattr(self, "_npcs", None)
@@ -1000,6 +1148,8 @@ class GlobalMap(StrategistArtifact):
             else getattr(self, "_tile_lookup", None)
         )
         text = (dialogue_text or "").strip()
+        if text and self.GUARD_REFUSAL_DIALOGUE_PATTERN.search(text):
+            self.record_guarded_chokepoint(target=target)
         if text and re.search(r"\bfruit[-\s]*bearing\s+tree\b", text, re.IGNORECASE):
             c.kind = BLOCKED
             c.tags = ("obstacle",)
@@ -1138,11 +1288,10 @@ class GlobalMap(StrategistArtifact):
                 if -4 <= lx <= 5 and -4 <= ly <= 4 and (lx, ly) != (0, 0):
                     out.add((lx, ly))
         seg_moves = self.segment_blocked_moves(self.segment)
-        if seg_moves:
-            for gx, gy in blocked_target_cells(self, self.segment, seg_moves):
-                lx, ly = gx - px, gy - py
-                if -4 <= lx <= 5 and -4 <= ly <= 4 and (lx, ly) != (0, 0):
-                    out.add((lx, ly))
+        for gx, gy in blocked_target_cells(self, self.segment, seg_moves):
+            lx, ly = gx - px, gy - py
+            if -4 <= lx <= 5 and -4 <= ly <= 4 and (lx, ly) != (0, 0):
+                out.add((lx, ly))
         return out
 
     def names_differ(self, a: int, b: int) -> bool:
@@ -4694,12 +4843,28 @@ class GlobalMap(StrategistArtifact):
                     new_tags = (top_t,) if top_t in ("ground", "ground decoration", "special ground tile") else ("ground",)
                 learnable = _pattern_learnable(c.hashes, c.pixels)
                 if g in seg_blocked:
-                    if (
-                        c.hashes
+                    is_composite_known_ground = (
+                        new_kind == WALKABLE
+                        and learnable
+                        and c.hashes
                         and len(c.hashes) == 4
                         and None not in c.hashes
-                        and c.hashes in self.walk_patterns
-                        and learnable
+                        and set(quarter_tags[g].values()) <= {"ground", "ground decoration"}
+                        and any((h,) * 4 in self.walk_patterns for h in c.hashes)
+                        and all(
+                            (h,) * 4 in self.walk_patterns or quarter_tags[g].get(q) == "ground decoration"
+                            for q, h in zip(QUARTERS, c.hashes)
+                        )
+                    )
+                    if (
+                        (
+                            c.hashes
+                            and len(c.hashes) == 4
+                            and None not in c.hashes
+                            and c.hashes in self.walk_patterns
+                            and learnable
+                        )
+                        or is_composite_known_ground
                     ):
                         seg_blocked.discard(g)
                         self._clear_blocked_moves_to(si, g)
@@ -4712,6 +4877,12 @@ class GlobalMap(StrategistArtifact):
                     and len(c.hashes) == 4
                     and len(set(c.hashes)) == 1
                     and c.hashes[0] is not None
+                    and (
+                        getattr(tile_lookup.get(c.hashes[0]), "tag", None) == "obstacle"
+                        or BUILDING_WALL_INTERIOR_DESC_PATTERN.search(
+                            getattr(tile_lookup.get(c.hashes[0]), "description", None) or ""
+                        )
+                    )
                 ):
                     gx, gy = g
                     n_c = seg.get((gx, gy + 1))
@@ -4760,6 +4931,7 @@ class GlobalMap(StrategistArtifact):
                             and len(set(w_c.hashes)) > 1
                             and w_c.hashes[0] == w_c.hashes[2]
                             and w_c.hashes[1] == w_c.hashes[3]
+                            and c.hashes[0] in (w_c.hashes[0], w_c.hashes[1])
                             and "obstacle" in quarter_tags.get((gx + dx, gy), {}).values()
                             for dx in range(-4, 5)
                             if dx != 0
@@ -5409,9 +5581,7 @@ class GlobalMap(StrategistArtifact):
         if not seg:
             return set()
         seg_moves = self.segment_blocked_moves(si)
-        blocked_targets = set(self.blocked_cells[si]) if si < len(self.blocked_cells) else set()
-        if seg_moves:
-            blocked_targets |= blocked_target_cells(self, si, seg_moves)
+        blocked_targets = blocked_target_cells(self, si, seg_moves)
         if self.segment == si and self.pos is not None:
             blocked_targets.discard(self.pos)
         seeds = set(walked_squares(self, si)) - blocked_targets
@@ -5478,9 +5648,7 @@ class GlobalMap(StrategistArtifact):
         if not frontier_cells:
             return False
         seg_moves = self.segment_blocked_moves(segment)
-        blocked_targets = set(self.blocked_cells[segment]) if segment < len(self.blocked_cells) else set()
-        if seg_moves:
-            blocked_targets |= blocked_target_cells(self, segment, seg_moves)
+        blocked_targets = blocked_target_cells(self, segment, seg_moves)
         door_comp = set(door["cells"])
         comp_queue = deque(door["cells"])
         while comp_queue:
@@ -5687,9 +5855,7 @@ class GlobalMap(StrategistArtifact):
         from .routes import blocked_target_cells
 
         seg_moves = self.segment_blocked_moves(si)
-        blocked_targets = set(self.blocked_cells[si]) if si < len(self.blocked_cells) else set()
-        if seg_moves:
-            blocked_targets |= blocked_target_cells(self, si, seg_moves)
+        blocked_targets = blocked_target_cells(self, si, seg_moves)
         out = []
         for g, c in seg.items():
             if c.kind != WALKABLE or g in void_cells or g in blocked_targets or (reach and g not in reach):

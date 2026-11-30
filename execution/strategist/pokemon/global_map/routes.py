@@ -24,13 +24,11 @@ OPPOSITE = {"up": "down", "down": "up", "left": "right", "right": "left"}
 
 def walked_squares(gmap: GlobalMap, segment: int) -> set:
     seg = gmap.segments[segment]
-    emp_blocked = set(gmap.blocked_cells[segment]) if segment < len(getattr(gmap, "blocked_cells", ())) else set()
     if hasattr(gmap, "segment_blocked_moves"):
         seg_moves = gmap.segment_blocked_moves(segment)
     else:
         seg_moves = {}
-    if seg_moves:
-        emp_blocked |= blocked_target_cells(gmap, segment, seg_moves)
+    emp_blocked = blocked_target_cells(gmap, segment, seg_moves)
     points = [p for _, s, p in gmap.trail if s == segment]
     walked = set(points) | set(gmap.visits[segment])
     for a, b in zip(points, points[1:]):
@@ -71,6 +69,8 @@ def blocked_target_cells(
     seg = gmap.segments[segment] if 0 <= segment < len(gmap.segments) else {}
     cur_pos = gmap.pos if gmap.segment == segment else None
     out = set(gmap.blocked_cells[segment]) if segment < len(getattr(gmap, "blocked_cells", ())) else set()
+    if hasattr(gmap, "guarded_passage_cells"):
+        out |= gmap.guarded_passage_cells(segment)
     if cur_pos is not None:
         out.discard(cur_pos)
     eff_moves = (

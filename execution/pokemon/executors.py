@@ -1677,7 +1677,7 @@ class GridMoveExecutor(PolicyExecutor):
             return True
         return False
 
-    def _record_empirical_block(self, direction: str) -> None:
+    def _record_empirical_block(self, direction: str, *, physical_block: bool = True) -> None:
         place = self._current_map_place()
         if place is not None and direction in DIRECTIONS:
             blocked_list = self._blocked_at_place.setdefault(place, [])
@@ -1687,7 +1687,19 @@ class GridMoveExecutor(PolicyExecutor):
             step_cell = DIRECTIONS[direction]
             self._refresh_local_perception()
             if _is_npc_target_cell(step_cell, self.identified, self._people_now()):
+                gmap = getattr(self._env, "_map", None)
+                if gmap is not None and place is not None and hasattr(gmap, "_chokepoint_gap_cells"):
+                    try:
+                        si, (px, py) = place
+                        target = (px + step_cell[0], py + step_cell[1])
+                        gap = gmap._chokepoint_gap_cells(si, target)
+                        if len(gap) == 2:
+                            gmap.record_guarded_chokepoint(target=target)
+                    except Exception:  # noqa: BLE001
+                        pass
                 return
+        if not physical_block:
+            return
         recorder = getattr(self._env, "record_blocked_step", None)
         if callable(recorder):
             try:
@@ -1981,7 +1993,7 @@ class GridMoveExecutor(PolicyExecutor):
                         _is_npc_target_cell(step_cell, self.identified, self._people_now())
                         or (move_kind == "walk" and self.cell_kinds.get(step_cell) != WALKABLE)
                     ):
-                        self._record_empirical_block(direction)
+                        self._record_empirical_block(direction, physical_block=False)
                         return self._fail(
                             MOVE_BLOCKED,
                             "move_blocked",
@@ -2122,7 +2134,7 @@ class GridMoveExecutor(PolicyExecutor):
                         else:
                             can_advance = self.cell_kinds.get(step_cell) == WALKABLE
                         if not can_advance:
-                            self._record_empirical_block(direction)
+                            self._record_empirical_block(direction, physical_block=False)
                             failed_code = self._fail(
                                 MOVE_BLOCKED,
                                 "move_blocked",
