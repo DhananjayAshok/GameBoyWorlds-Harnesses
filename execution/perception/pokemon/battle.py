@@ -1883,9 +1883,15 @@ def is_gen1_item_list_screen(frame: np.ndarray) -> bool:
             ) >= 3
             and is_vertical_border_tile(img[TILE_SIZE:2 * TILE_SIZE, 10 * TILE_SIZE:11 * TILE_SIZE])
         )
+        has_battle_backdrop = (
+            float((img[:BATTLE_TOP_STRIP_BOTTOM, :] >= DIALOGUE_BOX_WHITE).mean())
+            >= BATTLE_MIN_UPPER_WHITE_FRACTION
+            and float((img[:BATTLE_UPPER_BOTTOM, :4 * TILE_SIZE] >= DIALOGUE_BOX_WHITE).mean())
+            >= BATTLE_MIN_HALF_WHITE_FRACTION
+        )
         if (
             not has_top_right_ui_border
-            and not is_battle_screen(img)
+            and not has_battle_backdrop
             and not is_tm_hm_startup_dialogue_frame(img)
         ):
             return False
