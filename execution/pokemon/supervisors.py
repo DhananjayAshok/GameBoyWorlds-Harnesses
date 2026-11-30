@@ -4000,7 +4000,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         subgoal_and_task = self._normalize_ascii_text(
             f"{subgoal or ''} {rem_plan_text}" if self.plan else f"{self._task or ''} {subgoal or ''}"
         )
-        mentioned_coords = set(parse_all_cells(raw_context))
+        coord_context = f"{subgoal or ''} {rem_plan_text}" if self.plan else raw_context
+        mentioned_coords = {c for c in parse_all_cells(coord_context) if c != (0, 0)}
         avoided_coords = set(parse_avoided_cells(f"{self._task or ''} {self._guidance or ''} {subgoal or ''} {rem_plan_text}"))
         task_coords = set(parse_all_cells(f"{self._task or ''} {self._guidance or ''}"))
         start_seg = gmap.resolve(self._start_place[0], self._start_place[1])[0] if self._start_place is not None else None
@@ -4041,7 +4042,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             coord_matched = (
                 (dx, dy) in mentioned_coords
                 or (rel_start is not None and rel_start in mentioned_coords)
-                or goal_cell in mentioned_coords
+                or (goal_cell != (0, 0) and goal_cell in mentioned_coords)
             )
             if (
                 start_seg == a_seg
