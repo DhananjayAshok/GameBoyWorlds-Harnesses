@@ -228,6 +228,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             pass
         self._screen_tiles: Optional[str] = None
         self._identified = None
+        self._ongoing_combat_state: Optional[Dict[str, Any]] = None
         self._last_perceived_frame: Optional[np.ndarray] = None
         self._last_perceived_step: Optional[int] = None
         self._last_perceived_kinds: Optional[Dict[Tuple[int, int], str]] = None
@@ -1571,6 +1572,30 @@ class PokemonPlayThroughSupervisor(Supervisor):
             executor=self.last_executor,
             episode_number=self._episode_number,
         )
+        ex = self.last_executor
+        term_reason = getattr(report, "termination_reason", None)
+        if ex is not None and term_reason not in ("battle_ended", "left_battle_to_dialogue", "battle_lost"):
+            self._ongoing_combat_state = {
+                "initial_opponent_name": getattr(ex, "_current_opponent_name", None),
+                "initial_opponent_level": getattr(ex, "_current_opponent_level", None),
+                "initial_resisted_moves_for_opponent": dict(getattr(ex, "_resisted_moves_for_opponent", None) or {}),
+                "initial_immune_moves_for_opponent": dict(getattr(ex, "_immune_moves_for_opponent", None) or {}),
+                "initial_opponent_defense_boosted": int(getattr(ex, "_opponent_defense_boosted", 0) or 0),
+                "initial_opponent_non_damaging_defense_moves": int(
+                    getattr(ex, "_opponent_non_damaging_defense_moves", 0) or 0
+                ),
+                "initial_opponent_used_super_effective": bool(
+                    getattr(ex, "_opponent_used_super_effective", False)
+                ),
+                "initial_used_bide_against_opponent": int(getattr(ex, "_used_bide_against_opponent", 0) or 0),
+                "initial_bide_failed_against_opponent": bool(
+                    getattr(ex, "_bide_failed_against_opponent", False)
+                ),
+                "initial_last_opponent_damage": getattr(ex, "_last_opponent_damage", None),
+                "initial_max_opponent_damage": int(getattr(ex, "_max_opponent_damage", 0) or 0),
+            }
+        else:
+            self._ongoing_combat_state = None
 
     def _update_party_hp_from_menu(self, report: ExecutorReport) -> None:
         self.party_state.update_from_menu_report(
@@ -2765,8 +2790,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
             objective = instruction
         return objective.strip().strip("\"'"), bool(parse_yes_no(output, "Start menu"))
 
-    def _tips_text(self) -> str:
-        return "\n".join(f"- {tip}" for tip in self._battle_tips)
+    def _tips_text(self, *, for_combat_instructions: Optional[str] = None) -> str:
+        tips = list(self._battle_tips)
+        if for_combat_instructions is not None and not re.search(r"\bbide\b", for_combat_instructions, re.IGNORECASE):
+            tips = [t for t in tips if not re.search(r"\bbide\b", t, re.IGNORECASE)]
+        return "\n".join(f"- {tip}" for tip in tips)
 
     MAX_BATTLE_INTRO_SETTLE_TICKS = 16
 
@@ -3037,7 +3065,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         return cur_hp > 0 and max_hp > 0 and (cur_hp * 2 > max_hp)
 
     def _combat(self, instructions: str, *, counted: bool = True, **executor_kwargs: Any) -> Any:
-        task = instructions + (f"\nYour battle tips:\n{self._tips_text()}" if self._battle_tips else "")
+        tips_str = self._tips_text(for_combat_instructions=instructions) if self._battle_tips else ""
+        task = instructions + (f"\nYour battle tips:\n{tips_str}" if tips_str else "")
         if self._zero_pp_moves and "initial_zero_pp_moves" not in executor_kwargs:
             executor_kwargs["initial_zero_pp_moves"] = list(self._zero_pp_moves)
         if (
@@ -3046,6 +3075,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
             and "initial_bag_unavailable" not in executor_kwargs
         ):
             executor_kwargs["initial_bag_unavailable"] = True
+        if self._ongoing_combat_state:
+            for k, v in self._ongoing_combat_state.items():
+                executor_kwargs.setdefault(k, v)
         return self.call_executor("combat", task, counted=counted, **executor_kwargs)
 
     def _record_leg_blocked_moves(self, request: str) -> Dict[Any, Any]:
