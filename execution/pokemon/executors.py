@@ -2370,14 +2370,34 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
             return True
         return False
 
+    def _cell_has_raw_warp_quarter(self, cell: Tuple[int, int]) -> bool:
+        if self.identified is None:
+            return False
+        for q in ("top_left", "top_right", "bottom_left", "bottom_right"):
+            t = self.identified.get((cell[0], cell[1], q))
+            if t is not None and getattr(t, "tag", None) in ("entrance", "staircase"):
+                return True
+        return False
+
+    def _adjacent_blocked_warp_direction(self, cell: Tuple[int, int]) -> Optional[str]:
+        if not self._task_targets_warp() or self.cell_kinds is None:
+            return None
+        matches: List[str] = []
+        for d_name, (dx, dy) in DIRECTIONS.items():
+            nb = (cell[0] + dx, cell[1] + dy)
+            if (
+                self.cell_kinds.get(nb) != WALKABLE
+                and not _is_npc_target_cell(nb, self.identified, self._people_now())
+                and self._cell_has_raw_warp_quarter(nb)
+            ):
+                matches.append(d_name)
+        return matches[0] if len(matches) == 1 else None
+
     def _target_is_blocked_warp_or_doorway(self, target: Tuple[int, int]) -> bool:
         if _is_npc_target_cell(target, self.identified, self._people_now()):
             return False
-        if self.identified is not None:
-            for q in ("top_left", "top_right", "bottom_left", "bottom_right"):
-                t = self.identified.get((target[0], target[1], q))
-                if t is not None and getattr(t, "tag", None) in ("entrance", "staircase"):
-                    return True
+        if self._cell_has_raw_warp_quarter(target):
+            return True
         return self._task_targets_warp()
 
     def _execute(self) -> int:
@@ -2416,6 +2436,8 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
             )
             if exit_dir is None and side_door_dir is not None:
                 exit_dir = side_door_dir
+            if exit_dir is None:
+                exit_dir = self._adjacent_blocked_warp_direction(target)
             goals = {target: None}
         else:
             goals = approach_cells(self.cell_kinds, target, identified=self.identified, people=self._people_now())
