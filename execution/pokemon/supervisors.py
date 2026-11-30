@@ -3675,15 +3675,26 @@ class PokemonPlayThroughSupervisor(Supervisor):
     def _is_returning_exit_subgoal(subgoal: Optional[str]) -> bool:
         if not subgoal:
             return False
-        if not re.search(
-            r"\b(?:exit\s+mat|south\s+exit|front\s+exit|leave\s+the\s+(?:house|room|building|shop)"
-            r"|return\s+outside|back\s+outside|exited\s+(?:through\s+the\s+exit\s+mat|the\s+(?:house|room|building|shop)))\b",
+        has_front_exit = bool(
+            re.search(
+                r"\b(?:exit\s+mat|entrance\s+mat|south\s+exit|front\s+(?:exit|entrance)"
+                r"|leave\s+the\s+(?:house|room|building|shop)"
+                r"|return\s+outside|back\s+outside"
+                r"|exited\s+(?:through\s+the\s+(?:front\s+|south\s+)?(?:exit|entrance)\s+mat|the\s+(?:house|room|building|shop)))\b",
+                subgoal,
+                re.IGNORECASE,
+            )
+        )
+        if not has_front_exit:
+            return False
+        if re.search(
+            r"\b(?:north\s+wall|back\s+door|unentered|upstairs|downstairs)\b",
             subgoal,
             re.IGNORECASE,
         ):
             return False
-        if re.search(
-            r"\b(?:north\s+wall|back\s+door|unentered|stair(?:s|case)?|upstairs|downstairs)\b",
+        if re.search(r"\bstair(?:s|case)?\b", subgoal, re.IGNORECASE) and not re.search(
+            r"\b(?:or\b[^.]*\b(?:back\s+outside|front\s+(?:entrance|exit)|south\s+(?:entrance|exit)|(?:entrance|exit)\s+mat)|if\s+it\s+is\s+a\s+(?:small\s+)?single[-\s]+room)\b",
             subgoal,
             re.IGNORECASE,
         ):
