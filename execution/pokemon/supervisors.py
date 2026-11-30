@@ -3451,24 +3451,89 @@ class PokemonPlayThroughSupervisor(Supervisor):
             attempts.append(note)
         return handled
 
+    def _record_opening_script_forced_warp(
+        self,
+        before_place: Optional[Tuple[int, Tuple[int, int]]],
+        after_place: Optional[Tuple[int, Tuple[int, int]]],
+    ) -> None:
+        gmap = self._global_map()
+        if gmap is None or before_place is None or after_place is None:
+            return
+        try:
+            b_seg, b_pos = gmap.resolve(before_place[0], before_place[1])
+            a_seg, a_pos = gmap.resolve(after_place[0], after_place[1])
+        except Exception:  # noqa: BLE001
+            return
+        if b_seg == a_seg:
+            return
+        door_note = ""
+        try:
+            for d in gmap.reachable_door_list(a_seg):
+                if d.get("leads_to") == b_seg:
+                    cells = d.get("cells") or ()
+                    for gx, gy in cells:
+                        rel = (gx - a_pos[0], gy - a_pos[1])
+                        if abs(rel[0]) + abs(rel[1]) <= 2:
+                            door_note = f" from the doorway at relative {rel} (area coordinate {(gx, gy)})"
+                            break
+                    if door_note:
+                        break
+        except Exception:  # noqa: BLE001
+            door_note = ""
+        move_tag = f"[Area coordinate: {b_pos} -> {a_pos} (entered new area)]"
+        eject_note = (
+            f"{move_tag} Automatic on-entry script in the starting room forced the player back out to "
+            f"area coordinate {a_pos}{door_note} before any action could be taken — that room cannot be "
+            f"explored while this automatic script is active; do NOT re-enter that doorway."
+        )
+        if self.report.narrative:
+            self.report.narrative[-1] = f"{self.report.narrative[-1]} — {eject_note}"
+        else:
+            self._note(eject_note)
+        self._opening_forced_warp_note = eject_note
+
+    def _is_inaccessible_opening_forced_warp_task(self) -> bool:
+        if not getattr(self, "_opening_forced_warp_note", None):
+            return False
+        t = self._task or ""
+        if re.search(
+            r"\b(?:foyer|statue|inside\s+the\s+(?:building|house|gym|room)|before\s+talking\s+to\s+the\s+old\s+man|do\s+not\s+walk\s+onto\s+the\s+south\s+exit\s+mat)\b",
+            f"{t} {self._guidance or ''}",
+            re.IGNORECASE,
+        ) and not re.search(
+            r"\b(?:outside|street|around\s+the|next\s+building)\b",
+            t,
+            re.IGNORECASE,
+        ):
+            return True
+        return False
+
     def _clear_pending_interruption(self, attempts: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
         self._sync_dialogue_failure_state()
         if self._out_of_calls() or self._env_done():
             return None
         if not (self._is_in_dialogue() or self._effective_state() != AgentState.FREE_ROAM):
             return None
+        before_place = self._current_map_place()
         frame = self._current_frame()
         if self._is_in_dialogue(frame) and self._dialogue_clear_failed:
             return None
         self._perceive(frame)
         if self._is_in_dialogue(frame):
-            return self._clear_pending_dialogue(attempts)
+            handled = self._clear_pending_dialogue(attempts)
+            after_place = self._record_map_stop()
+            if self._total_calls <= 2 and not self.plan:
+                self._record_opening_script_forced_warp(before_place, after_place)
+            return handled
         state_chain, handled = self._handle_interruption()
         prefix = "Cleared" if handled.get("succeeded") else "Could not clear"
         note = f"{prefix} pending {state_chain} ({handled['reason']}){self._dialogue_snippet(handled)}"
         self._note(note)
         if attempts is not None:
             attempts.append(note)
+        after_place = self._record_map_stop()
+        if self._total_calls <= 2 and not self.plan:
+            self._record_opening_script_forced_warp(before_place, after_place)
         return handled
 
     def _made_new_subgoal_progress(
@@ -4873,12 +4938,19 @@ class PokemonPlayThroughSupervisor(Supervisor):
         }
 
     def _evaluate(self) -> Optional[dict]:
+        self._opening_forced_warp_note: Optional[str] = None
+        before_eval_place = self._current_map_place()
         self._settle_free_roam()
+        after_settle_place = self._record_map_stop()
+        if before_eval_place is not None and after_settle_place is not None and before_eval_place[0] != after_settle_place[0]:
+            self._record_opening_script_forced_warp(before_eval_place, after_settle_place)
         self._clear_pending_interruption()
         if self._battles_lost():
             return self._finish("lost_battle", "The player lost a battle and blacked out.")
         frame = self._current_frame()
         self._perceive(frame)
+        if self._is_inaccessible_opening_forced_warp_task():
+            return self._finish("quit", self._opening_forced_warp_note)
         self.plan = self._plan_subgoals(frame)
         if not self.plan:
             return self._finish("no_plan", "The planner did not produce any subgoals.")

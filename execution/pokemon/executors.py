@@ -17,6 +17,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_battle_opponent_critical_hp,
                                                  is_battle_screen, is_blank_or_fade_frame,
                                                  is_camera_scroll_change,
+                                                 is_centered_stage_cutscene_screen,
                                                  is_cutscene_frame_changing,
                                                  is_screen_wide_cutscene_change,
                                                  is_bottom_dialogue_text_changing,
@@ -323,8 +324,10 @@ def settle_overworld_free_roam(
         fade_open = is_blank_or_fade_frame(frame)
         if fade_open:
             saw_fade = True
+        stage_cutscene_open = is_centered_stage_cutscene_screen(frame) and not has_bottom_dialogue_box(frame)
         emote_or_box_open = (
             has_emote_bubble(frame)
+            or stage_cutscene_open
             or (
                 not stop_on_overlay
                 and (
@@ -363,9 +366,14 @@ def settle_overworld_free_roam(
         fade_now = is_blank_or_fade_frame(before_frame) or is_blank_or_fade_frame(after_frame)
         if fade_now:
             saw_fade = True
+        stage_now = (
+            (is_centered_stage_cutscene_screen(before_frame) and not has_bottom_dialogue_box(before_frame))
+            or (is_centered_stage_cutscene_screen(after_frame) and not has_bottom_dialogue_box(after_frame))
+        )
         emote_or_dialogue_now = (
             has_emote_bubble(before_frame)
             or has_emote_bubble(after_frame)
+            or stage_now
             or (not stop_on_overlay and has_bottom_dialogue_box(after_frame))
             or (not stop_on_overlay and include_top_box and has_top_dialogue_box(after_frame) and not has_menu_cursor(after_frame))
         )
@@ -495,10 +503,10 @@ class InteractionExecutor(PolicyExecutor):
         return state
 
     def _task_may_trigger_battle(self) -> bool:
-        raw = " ".join(part for part in (self._task, self._subgoal, self._episode_task) if part)
+        raw = " ".join(part for part in (self._task, self._subgoal, self._episode_task, self._guidance) if part)
         return bool(
             re.search(
-                r"\b(?:battle|challenge|defeat|fight|beat|confront|trainer|leader|gym|rocket|grunt|executive|boss|rival|champion)\b",
+                r"\b(?:battle|challenge|defeat|fight|beat|confront|trainer|leader|gym|grunt|executive|boss|rival|champion|tree|obstacle|use\s+(?:the\s+)?[a-z0-9_-]+\s+on|block(?:ing|s)?\s+the\s+(?:path|road|way|passage))\b",
                 raw,
                 re.IGNORECASE,
             )
@@ -1541,8 +1549,22 @@ class InteractionExecutor(PolicyExecutor):
                     pass
             return self._fail("interaction_did_nothing")
 
-        if state == AgentState.IN_DIALOGUE and not (self._last_terminated or self._last_truncated):
-            self._clear_interaction_dialogue(records)
+        for _ in range(3):
+            if self._last_terminated or self._last_truncated:
+                break
+            state = self._agent_state()
+            if state == AgentState.IN_DIALOGUE:
+                self._clear_interaction_dialogue(records)
+                if self._last_terminated or self._last_truncated:
+                    break
+                if self._agent_state() == AgentState.FREE_ROAM and not self._has_interaction_overlay():
+                    self._settle_after_interaction_dialogue_step(records)
+            elif state == AgentState.FREE_ROAM and self._has_interaction_overlay():
+                self._advance_interaction_overlay(records)
+            elif state == AgentState.IN_MENU and is_overworld_confirmation_subbox(self._current_frame()):
+                self._settle_interaction_menu_state(records)
+            else:
+                break
         return self._finish(records)
 
     def _finish(self, records: List[EnvironmentStepRecord]) -> int:
@@ -3089,7 +3111,7 @@ def effective_agent_state(raw_state: AgentState, frame: np.ndarray) -> AgentStat
         if not has_menu_cursor(frame):
             if is_battle_screen(frame):
                 return AgentState.IN_BATTLE
-            if has_top_dialogue_box(frame):
+            if has_top_dialogue_box(frame) or is_evolution_screen(frame):
                 return AgentState.IN_DIALOGUE
             if is_false_overworld_menu_state(frame):
                 return AgentState.FREE_ROAM

@@ -258,15 +258,11 @@ def has_bottom_dialogue_box(frame: np.ndarray) -> bool:
     n_side_tiles = (BOTTOM_BOX_INNER_BOTTOM - BOTTOM_BOX_INNER_TOP) // TILE_SIZE
     for i in range(n_top_tiles):
         sl = slice(i * TILE_SIZE, (i + 1) * TILE_SIZE)
-        top_tile = top_border[:, sl]
-        bot_tile = bottom_border[:, sl]
-        if not ((top_tile < DARK_INK).any() and (top_tile >= LIGHT_BACKGROUND).any()):
-            return False
-        if not ((bot_tile < DARK_INK).any() and (bot_tile >= LIGHT_BACKGROUND).any()):
+        if not (is_horizontal_border_tile(top_border[:, sl])
+                and is_horizontal_border_tile(bottom_border[:, sl])):
             return False
     for i in range(n_side_tiles):
-        side_tile = left_border[i * TILE_SIZE:(i + 1) * TILE_SIZE, :]
-        if not ((side_tile < DARK_INK).any() and (side_tile >= LIGHT_BACKGROUND).any()):
+        if not is_vertical_border_tile(left_border[i * TILE_SIZE:(i + 1) * TILE_SIZE, :]):
             return False
     return True
 
@@ -440,15 +436,23 @@ def _evaluate_cutscene_frame_change(
     n_sig_tiles = int(sig_tiles.sum())
     sig_sum = int(t_min[sig_tiles].sum())
     changing = sig_sum >= CUTSCENE_DIFF_MIN_PIXELS
+    adj_sprite_wiggle = False
     if not changing and not ignore_player_box:
         player_tiles = t_raw[7:10, 8:10]
         if int(player_tiles[player_tiles >= CUTSCENE_TILE_MIN_PIXELS].sum()) >= CUTSCENE_PLAYER_SPIN_MIN_PIXELS:
             changing = True
+        else:
+            for r0, r1, c0, c1 in ((5, 8, 8, 10), (9, 12, 8, 10), (7, 10, 6, 8), (7, 10, 10, 12)):
+                box = t_raw[r0:r1, c0:c1]
+                if int(box[box >= CUTSCENE_TILE_MIN_PIXELS].sum()) >= CUTSCENE_DIFF_MIN_PIXELS:
+                    changing = True
+                    adj_sprite_wiggle = True
+                    break
     screen_wide = changing and (
         n_sig_tiles >= CUTSCENE_SCREEN_WIDE_MIN_TILES
         or sig_sum >= CUTSCENE_SCREEN_WIDE_MIN_PIXELS
     )
-    if changing and not screen_wide and seen_frames:
+    if changing and not screen_wide and not adj_sprite_wiggle and seen_frames:
         prior_frames = [
             _grey_frame(fr).astype(int) if fr.ndim == 3 or fr.dtype != int else fr
             for fr in seen_frames[:-1]
@@ -541,6 +545,7 @@ BANNER_MIN_LIGHT_FRACTION = 0.65
 MODAL_MIN_SPAN_TILES = 5
 MODAL_MIN_LIGHT_FRACTION = 0.50
 MODAL_MIN_MARGIN_LIGHT_FRACTION = 0.75
+MODAL_MIN_INNER_DARK_PIXELS = 25
 
 
 def is_horizontal_border_tile(raw_tile: np.ndarray) -> bool:
@@ -565,6 +570,24 @@ def is_vertical_border_tile(raw_tile: np.ndarray) -> bool:
     col_dark = (tile < DARK_INK).mean(axis=0)
     col_light = (tile >= LIGHT_BACKGROUND).mean(axis=0)
     return bool((col_dark >= 0.5).any() and (col_light >= 0.5).any())
+
+
+def is_ui_horizontal_border_tile(raw_tile: np.ndarray) -> bool:
+    """Return True if an 8x8 tile is a UI box horizontal border (not a single-row roof eave at row 0 or 7)."""
+    if not is_horizontal_border_tile(raw_tile):
+        return False
+    tile = _grey_frame(raw_tile)
+    row_dark = (tile < DARK_INK).mean(axis=1) >= 0.5
+    return bool(int(row_dark.sum()) >= 2 and row_dark[1:7].any())
+
+
+def is_ui_vertical_border_tile(raw_tile: np.ndarray) -> bool:
+    """Return True if an 8x8 tile is a UI box vertical border (with interior dark border column(s) in cols 2..5)."""
+    if not is_vertical_border_tile(raw_tile):
+        return False
+    tile = _grey_frame(raw_tile)
+    col_dark = (tile < DARK_INK).mean(axis=0) >= 0.5
+    return bool(col_dark[2:6].any())
 
 
 def has_bottom_location_banner(frame: np.ndarray) -> bool:
@@ -603,8 +626,8 @@ def find_modal_preview_boxes(frame: np.ndarray):
         return []
     tiles = [[img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
               for tx in range(max_tx)] for ty in range(max_ty)]
-    h_border = [[is_horizontal_border_tile(tiles[ty][tx]) for tx in range(max_tx)] for ty in range(max_ty)]
-    v_border = [[is_vertical_border_tile(tiles[ty][tx]) for tx in range(max_tx)] for ty in range(max_ty)]
+    h_border = [[is_ui_horizontal_border_tile(tiles[ty][tx]) for tx in range(max_tx)] for ty in range(max_ty)]
+    v_border = [[is_ui_vertical_border_tile(tiles[ty][tx]) for tx in range(max_tx)] for ty in range(max_ty)]
     boxes = []
     for top_ty in range(1, 11):
         for bot_ty in range(top_ty + MODAL_MIN_SPAN_TILES, 16):
@@ -629,10 +652,14 @@ def find_modal_preview_boxes(frame: np.ndarray):
                         for ty in range(top_ty + 1, r_end)
                     ):
                         continue
+                    if bot_ty + 1 < max_ty and v_border[bot_ty + 1][left_tx] and not h_border[bot_ty + 1][left_tx]:
+                        continue
                     y0, y1 = (top_ty + 1) * TILE_SIZE, bot_ty * TILE_SIZE
                     x0, x1 = (left_tx + 1) * TILE_SIZE, right_tx * TILE_SIZE
                     inner = img[y0:y1, x0:x1]
                     if float((inner >= DIALOGUE_BOX_WHITE).mean()) < MODAL_MIN_LIGHT_FRACTION:
+                        continue
+                    if int((inner < DARK_INK).sum()) < MODAL_MIN_INNER_DARK_PIXELS:
                         continue
                     margin_mask = np.zeros(inner.shape, dtype=bool)
                     margin_mask[:TILE_SIZE, :] = True
@@ -1087,6 +1114,52 @@ def is_false_overworld_menu_state(frame: np.ndarray) -> bool:
     )
 
 
+def is_centered_stage_cutscene_screen(frame: np.ndarray) -> bool:
+    """Return True if the upper screen shows a full-screen white/dark stage with a centered sprite (such as an egg-hatching or evolution stage) and no battle HUD or side sprites."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    if (
+        has_battle_menu_box(img)
+        or has_top_dialogue_box(img)
+        or has_modal_preview_box(img)
+        or is_party_menu_screen(img)
+        or is_pack_screen(img)
+        or is_start_menu_screen(img)
+        or is_gen1_item_list_screen(img)
+    ):
+        return False
+    if _read_tile_hp_fraction(img, ty=10, slash_tx=14) is not None:
+        return False
+    left_margin = img[:94, 8:44]
+    right_margin = img[:56, 116:152] if has_right_aligned_ui_box(img) else img[:94, 116:152]
+    lower_strip = img[80:94, 8:112] if has_right_aligned_ui_box(img) else img[80:94, 8:152]
+    top_strip = img[:16, 8:152]
+    center_box = img[16:80, 48:112]
+    if (
+        int((left_margin < LIGHT_BACKGROUND).sum()) <= 4
+        and int((right_margin < LIGHT_BACKGROUND).sum()) <= 4
+        and int((lower_strip < LIGHT_BACKGROUND).sum()) <= 4
+        and int((top_strip < LIGHT_BACKGROUND).sum()) <= 4
+        and int((center_box < LIGHT_BACKGROUND).sum()) >= 30
+    ):
+        if not has_bottom_dialogue_box(img):
+            bot_area = img[96:144, 8:112]
+            if int((bot_area < LIGHT_BACKGROUND).sum()) > 30:
+                return False
+        return True
+    if (
+        float((left_margin < 40).mean()) >= 0.90
+        and float((right_margin < 40).mean()) >= 0.90
+        and float((lower_strip < 40).mean()) >= 0.90
+        and int((center_box >= 80).sum()) >= 50
+    ):
+        return True
+    return False
+
+
 def has_positive_battle_layout(frame: np.ndarray) -> bool:
     """Return True if the upper screen and bottom box exhibit positive visual battle layout features."""
     if frame is None:
@@ -1128,6 +1201,8 @@ def has_positive_battle_layout(frame: np.ndarray) -> bool:
     )
     if opp_frame_line or plr_frame_line or opp_hud_header or plr_level:
         return True
+    if is_centered_stage_cutscene_screen(img):
+        return False
     if any(is_party_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 0:TILE_SIZE]) for ty in range(12)):
         return False
     if any(len(read_tile_text(img, ty, 0, 12)) >= 2 for ty in range(5)):
@@ -1165,7 +1240,7 @@ def is_battle_screen(frame: np.ndarray) -> bool:
 
 
 def is_evolution_screen(frame: np.ndarray) -> bool:
-    """Return True if the screen shows a full-screen evolution stage above a non-empty bottom dialogue box."""
+    """Return True if the screen shows a full-screen evolution or egg-hatching stage above a non-empty bottom dialogue box."""
     if frame is None:
         return False
     img = _grey_frame(frame)
@@ -1181,19 +1256,7 @@ def is_evolution_screen(frame: np.ndarray) -> bool:
     box_inner = img[BOTTOM_BOX_INNER_TOP:BOTTOM_BOX_INNER_BOTTOM, BOTTOM_BOX_INNER_LEFT:112]
     if int((box_inner < DARK_INK).sum()) < 20:
         return False
-    left_margin = img[:94, 8:44]
-    right_margin = img[:94, 116:152]
-    lower_strip = img[76:94, 8:152]
-    if (int((left_margin < LIGHT_BACKGROUND).sum()) == 0
-            and int((right_margin < LIGHT_BACKGROUND).sum()) == 0
-            and int((lower_strip < LIGHT_BACKGROUND).sum()) == 0):
-        return True
-    if (float((left_margin < 40).mean()) >= 0.90
-            and float((right_margin < 40).mean()) >= 0.90
-            and float((lower_strip < 40).mean()) >= 0.90
-            and int((img[16:76, 48:112] >= 80).sum()) >= 50):
-        return True
-    return False
+    return is_centered_stage_cutscene_screen(img)
 
 
 def is_move_selection_screen(frame: np.ndarray) -> bool:
