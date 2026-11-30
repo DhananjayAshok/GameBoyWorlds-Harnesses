@@ -3404,14 +3404,42 @@ class PokemonStrategist:
             log_info(f"Global map: merged segment {m['source']} into {m['target']} at {m['offset']} "
                      f"({m['matches']} of {m['shared']} squares match).", self._parameters)
 
-    def _name_segments(self, report: SupervisorReport, n: int) -> bool:
+    def _name_segments(self, report: SupervisorReport, n: int, step_from: Optional[int] = None) -> bool:
         gmap = self.global_map
         self._consolidate()
-        gmap.queue_grown()
+        visited_segs = None
+        if step_from is not None:
+            visited_segs = {
+                gmap.resolve(s, (0, 0))[0]
+                for t, s, _ in getattr(gmap, "trail", ())
+                if t >= step_from
+            }
+            if gmap.current:
+                visited_segs.add(gmap.resolve(gmap.segment, (0, 0))[0])
+        gmap.queue_grown(visited_segments=visited_segs)
         queue = gmap.take_naming_queue()
+        if not queue:
+            return False
+        cur_seg = gmap.resolve(gmap.segment, (0, 0))[0] if gmap.current else None
+
+        def _entry_priority(entry: Dict[str, Any]) -> Tuple[int, int]:
+            seg_i = gmap.resolve(entry["segment"], (0, 0))[0]
+            unnamed = gmap.info(seg_i).name is None
+            is_cur = seg_i == cur_seg
+            if is_cur and unnamed:
+                return (0, -int(entry.get("step", 0) or 0))
+            if unnamed:
+                return (1, int(entry.get("step", 0) or 0))
+            if is_cur:
+                return (2, -int(entry.get("step", 0) or 0))
+            return (3, int(entry.get("step", 0) or 0))
+
+        queue = sorted(queue, key=_entry_priority)
         tasks = self._episode_lines()
         done = set()
         named_changed = False
+        calls_made = 0
+        deferred: List[Dict[str, Any]] = []
         for entry in queue:
             left = entry.get("reason", "door") == "door"
             if left:
@@ -3421,7 +3449,14 @@ class PokemonStrategist:
                 mark = gmap.pos if gmap.segment == segment else None
             if segment in done or not gmap.segments[segment] or (left and gmap.info(segment).name is not None):
                 continue
+            if not left and gmap.info(segment).name is not None and visited_segs is not None and segment not in visited_segs:
+                continue
+            if calls_made >= 1:
+                done.add(segment)
+                deferred.append(entry)
+                continue
             done.add(segment)
+            calls_made += 1
             marker = entry["marker"] if left else (len(report.narrative), len(report.event_log))
             before = gmap.info(segment).name
             answer = name_segment(gmap, segment, mark, left, tasks, self._supervisor_steps(report, marker, left),
@@ -3441,6 +3476,13 @@ class PokemonStrategist:
                          self._parameters)
             else:
                 log_info(f"Global map: kept the name of segment {segment} '{name}'.", self._parameters)
+        if deferred:
+            existing_segs = {gmap.resolve(e["segment"], (0, 0))[0] for e in gmap.naming_queue}
+            for entry in deferred:
+                seg_i = gmap.resolve(entry["segment"], (0, 0))[0]
+                if seg_i not in existing_segs:
+                    gmap.naming_queue.append(entry)
+                    existing_segs.add(seg_i)
         return named_changed
 
     def _global_map_block(self) -> str:
@@ -3541,6 +3583,8 @@ class PokemonStrategist:
                                   closed: List[Tuple[Tuple[str, ...], str]], town_event: Any,
                                   episode_status: Optional[str] = None,
                                   episode_number: Optional[int] = None) -> bool:
+        from execution.strategist.pokemon import npc_model
+
         if episode_status == "lost_battle":
             return False
         if not (report.narrative or any(r.notes and r.notes.strip() for r in report.executor_reports)):
@@ -3548,6 +3592,14 @@ class PokemonStrategist:
         if conversation_digest.strip():
             if self.npcs is None or episode_number is None or self.npcs.has_noteworthy_conversation(episode_number):
                 return True
+        for r in (getattr(report, "executor_reports", None) or ()):
+            notes = (getattr(r, "notes", None) or "").strip()
+            if notes and not npc_model.is_routine_service_text(notes) and npc_model.GIFT_OR_QUEST_PATTERN.search(notes):
+                return True
+        if report.digest and npc_model.GIFT_OR_QUEST_PATTERN.search(report.digest):
+            for line in report.digest.splitlines():
+                if not npc_model.is_routine_service_text(line) and npc_model.GIFT_OR_QUEST_PATTERN.search(line):
+                    return True
         if town_event is not None:
             return True
         return False
@@ -3976,7 +4028,7 @@ class PokemonStrategist:
             )
         # Let a mid-door-warp black screen clear, so the next task starts from the new place.
         settle_screen(self._env)
-        named_new_segment = self._name_segments(report, n)
+        named_new_segment = self._name_segments(report, n, step_from=step_from)
         self._read_conversations()
         new_warps = [w for w in self.global_map.warps if w[0] > step_from]
         events = record_events(
@@ -4040,7 +4092,6 @@ class PokemonStrategist:
         if (
             record.status == "completed"
             and not extracted
-            and not new_blocked_moves
             and not closed
             and self.notepad.text.strip()
         ):
