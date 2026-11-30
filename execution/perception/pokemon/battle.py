@@ -573,21 +573,23 @@ def is_vertical_border_tile(raw_tile: np.ndarray) -> bool:
 
 
 def is_ui_horizontal_border_tile(raw_tile: np.ndarray) -> bool:
-    """Return True if an 8x8 tile is a UI box horizontal border (not a single-row roof eave at row 0 or 7)."""
+    """Return True if an 8x8 tile is a UI box horizontal border (not a single-row roof eave or medium-grey fence)."""
     if not is_horizontal_border_tile(raw_tile):
         return False
     tile = _grey_frame(raw_tile)
     row_dark = (tile < DARK_INK).mean(axis=1) >= 0.5
-    return bool(int(row_dark.sum()) >= 2 and row_dark[1:7].any())
+    row_light = (tile >= LIGHT_BACKGROUND).mean(axis=1) >= 0.5
+    return bool(int(row_dark.sum()) >= 2 and int(row_light.sum()) >= 2 and row_dark[1:7].any())
 
 
 def is_ui_vertical_border_tile(raw_tile: np.ndarray) -> bool:
-    """Return True if an 8x8 tile is a UI box vertical border (with interior dark border column(s) in cols 2..5)."""
+    """Return True if an 8x8 tile is a UI box vertical border (with interior dark border column(s) and >=2 light cols)."""
     if not is_vertical_border_tile(raw_tile):
         return False
     tile = _grey_frame(raw_tile)
     col_dark = (tile < DARK_INK).mean(axis=0) >= 0.5
-    return bool(col_dark[2:6].any())
+    col_light = (tile >= LIGHT_BACKGROUND).mean(axis=0) >= 0.5
+    return bool(int(col_dark.sum()) >= 2 and int(col_light.sum()) >= 2 and col_dark[2:6].any())
 
 
 def has_bottom_location_banner(frame: np.ndarray) -> bool:

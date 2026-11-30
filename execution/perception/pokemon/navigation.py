@@ -25,7 +25,7 @@ LEDGE_TAGS = {"ledge"}
 FURNITURE_OVERHANG_TOP_TAGS = {"interactable object", "obstacle"}
 OVERHANG_TOP_TAGS = {"interactable object", "obstacle", "npc", "item", "sign"}
 QUARTERS = ("top_left", "top_right", "bottom_left", "bottom_right")
-FURNITURE_OVERHANG_DESC_PATTERN = re.compile(r"\b(?:table|desk|counter|shelf|bookshelf|machine|computer|pc|tv|television|sink|stove|bed)\b", re.IGNORECASE)
+FURNITURE_OVERHANG_DESC_PATTERN = re.compile(r"\b(?:table|desk|counter|shelf|bookshelf|machine|computer|pc|tv|television|sink|stove|bed|couch|sofa)\b", re.IGNORECASE)
 SEATING_QUARTER_DESC_PATTERN = re.compile(
     r"\b(?:stool|stools|chair|chairs|cushion|cushions|seat|seats)\b",
     re.IGNORECASE,
