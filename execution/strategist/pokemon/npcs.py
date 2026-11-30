@@ -640,7 +640,7 @@ class NPCRegistry(StrategistArtifact):
                 if not raw_qtags:
                     continue
                 filt_q = filter_cell_warp_quarter_tags(raw_qtags, raw_qdescs)
-                if "npc" in filt_q.values():
+                if sum(1 for v in filt_q.values() if v == "npc") >= 3:
                     continue
                 if len(filt_q) == 4 and "unknown" not in filt_q.values():
                     new_kind, new_tags = classify_cell_from_quarters(
@@ -2990,6 +2990,26 @@ class NPCRegistry(StrategistArtifact):
                 talked="yes" if sure else "probably" if talks else "no", times_talked=len(talks),
                 same_words=len(talks) > 1 and len(words) == 1 and "" not in words, earlier=squares[1:4],
                 spread=(min(xs), min(ys), max(xs), max(ys)) if len(squares) >= 3 else None, stale=stale, when=when))
+        if (
+            len(marks) > 1
+            and hasattr(gmap, "is_compact_enclosed_room")
+            and gmap.is_compact_enclosed_room(segment)
+        ):
+            talked_sqs = [m.square for m in marks if m.talked != "no"]
+            if talked_sqs and 0 <= segment < len(gmap.segments):
+                seg_cells = gmap.segments[segment]
+                filtered_marks: List[PersonMark] = []
+                for m in marks:
+                    if m.talked == "no" and m.kind not in ("person", "trainer"):
+                        mc = seg_cells.get(m.square)
+                        has_non_npc_tag = mc is not None and bool(set(mc.tags or ()) & {"unknown", "obstacle"})
+                        near_talked_diag = any(
+                            max(abs(m.square[0] - ts[0]), abs(m.square[1] - ts[1])) <= 1 for ts in talked_sqs
+                        )
+                        if has_non_npc_tag or near_talked_diag:
+                            continue
+                    filtered_marks.append(m)
+                marks = filtered_marks
         return marks
 
     def unconfirmed(self, gmap: GlobalMap, segment: int) -> List[Cell]:

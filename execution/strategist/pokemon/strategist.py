@@ -409,9 +409,19 @@ def sanitize_stale_notepad_routes(
                             continue
 
                 m_coords = list(re.finditer(r"(`?)\((-?\d+),\s*(-?\d+)\)(`?)", line))
-                if m_coords and line.startswith("  - "):
+                if m_coords and (line.startswith("  - ") or stripped.startswith("- ")):
                     m0 = m_coords[0]
                     rx, ry = int(m0.group(2)), int(m0.group(3))
+                    if (
+                        "not entered yet" in line.lower()
+                        and len(m_coords) >= 2
+                        and any(
+                            (int(mc.group(2)), int(mc.group(3))) not in rel_door_set
+                            and (int(mc.group(2)) - ox, int(mc.group(3)) - oy) not in rel_door_set
+                            for mc in m_coords
+                        )
+                    ):
+                        continue
                     if (
                         (rx, ry) in rel_door_set
                         and (rx + ox, ry + oy) not in rel_door_set
@@ -422,7 +432,7 @@ def sanitize_stale_notepad_routes(
                         )
                         and not any(
                             w in line.lower()
-                            for w in ("center", "gym", "house", "well", "mart", "lab", "cave", "tower", "gate")
+                            for w in ("center", "gym", "house", "well", "mart", "lab", "cave", "tower", "gate", "cabin")
                         )
                     ):
                         continue
@@ -437,6 +447,9 @@ def sanitize_stale_notepad_routes(
                         if len(m_coords) > 1:
                             for m_sec in m_coords[1:]:
                                 sx, sy = int(m_sec.group(2)), int(m_sec.group(3))
+                                pre_sec = line[max(0, m_sec.start() - 12):m_sec.start()].lower()
+                                if "area" in pre_sec:
+                                    continue
                                 line = re.sub(
                                     rf"(`?)\({sx},\s*{sy}\)(`?)",
                                     lambda m, x=sx - ox, y=sy - oy: f"{m.group(1)}({x}, {y}){m.group(2)}",
@@ -448,7 +461,7 @@ def sanitize_stale_notepad_routes(
                         )
                         if found is not None and found[1]:
                             n_steps = len(found[1])
-                            line = re.sub(r"\b\d+\s+steps\b", f"{n_steps} steps", line, count=1)
+                            line = re.sub(r"\d+\s+steps", f"{n_steps} steps", line, count=1)
                             line = re.sub(
                                 r"\((`?)(?:(?:up|down|left|right)\s+\d+(?:,\s*)?)+(`?)\)",
                                 lambda m, mv=compress_moves(found[1]): f"({m.group(1)}{mv}{m.group(2)})",
@@ -456,8 +469,7 @@ def sanitize_stale_notepad_routes(
                                 count=1,
                             )
                         else:
-                            line = re.sub(r"\b\d+\s+steps\b", f"{abs(nx) + abs(ny)} steps", line, count=1)
-                new_lines.append(line)
+                            line = re.sub(r"\d+\s+steps", f"{abs(nx) + abs(ny)} steps", line, count=1)
             text = "\n".join(new_lines)
 
     blocked_targets = blocked_target_cells(gmap, gmap.segment, blocked_moves)
