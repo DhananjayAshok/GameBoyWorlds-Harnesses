@@ -11,6 +11,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  has_emote_bubble,
                                                  has_menu_cursor, has_modal_preview_box,
                                                  has_top_dialogue_box, is_battle_screen,
+                                                 healing_item_restore_amount,
                                                  is_blank_or_fade_frame,
                                                  is_cutscene_frame_changing, is_healing_item_name,
                                                  is_overworld_menu_or_ui_screen,
@@ -1580,6 +1581,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 "initial_opponent_level": getattr(ex, "_current_opponent_level", None),
                 "initial_resisted_moves_for_opponent": dict(getattr(ex, "_resisted_moves_for_opponent", None) or {}),
                 "initial_immune_moves_for_opponent": dict(getattr(ex, "_immune_moves_for_opponent", None) or {}),
+                "initial_opponent_escalating_move": getattr(ex, "_opponent_escalating_move", None),
+                "initial_opponent_accuracy_lowered": int(getattr(ex, "_opponent_accuracy_lowered", 0) or 0),
                 "initial_opponent_defense_boosted": int(getattr(ex, "_opponent_defense_boosted", 0) or 0),
                 "initial_opponent_non_damaging_defense_moves": int(
                     getattr(ex, "_opponent_non_damaging_defense_moves", 0) or 0
@@ -1593,6 +1596,17 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 ),
                 "initial_last_opponent_damage": getattr(ex, "_last_opponent_damage", None),
                 "initial_max_opponent_damage": int(getattr(ex, "_max_opponent_damage", 0) or 0),
+                "initial_max_player_attack_bar_damage": int(getattr(ex, "_max_player_attack_bar_damage", 0) or 0),
+                "initial_heal_turns_against_opponent": int(getattr(ex, "_heal_turns_against_opponent", 0) or 0),
+                "initial_consecutive_heal_turns": int(getattr(ex, "_consecutive_heal_turns", 0) or 0),
+                "initial_last_heal_amount": getattr(ex, "_last_heal_amount", None),
+                "initial_last_turn_was_net_negative_heal": bool(
+                    getattr(ex, "_last_turn_was_net_negative_heal", False)
+                ),
+                "initial_cannot_escape_battle": bool(getattr(ex, "_cannot_escape_battle", False)),
+                "initial_move_names": dict(getattr(ex, "_move_names", None) or {}),
+                "initial_move_types": dict(getattr(ex, "_move_types", None) or {}),
+                "initial_move_pp": dict(getattr(ex, "_move_pp", None) or {}),
             }
         else:
             self._ongoing_combat_state = None
@@ -2792,8 +2806,49 @@ class PokemonPlayThroughSupervisor(Supervisor):
 
     def _tips_text(self, *, for_combat_instructions: Optional[str] = None) -> str:
         tips = list(self._battle_tips)
-        if for_combat_instructions is not None and not re.search(r"\bbide\b", for_combat_instructions, re.IGNORECASE):
-            tips = [t for t in tips if not re.search(r"\bbide\b", t, re.IGNORECASE)]
+        if for_combat_instructions is not None:
+            if not re.search(r"\bbide\b", for_combat_instructions, re.IGNORECASE):
+                tips = [t for t in tips if not re.search(r"\bbide\b", t, re.IGNORECASE)]
+            bad_moves: set = set()
+            if self._ongoing_combat_state:
+                for d_key in ("initial_resisted_moves_for_opponent", "initial_immune_moves_for_opponent"):
+                    for m_val in (self._ongoing_combat_state.get(d_key) or {}).values():
+                        if m_val:
+                            bad_moves.add(str(m_val).strip().upper())
+            has_strong_heal = any(
+                is_healing_item_name(it) and (healing_item_restore_amount(it, 999) or 20) > 20
+                for it in (self._known_bag_items or ())
+            )
+            filtered_tips: List[str] = []
+            for tip in tips:
+                m_pref = re.search(
+                    r"\bprefer\s+([A-Z][A-Za-z0-9 -]{2,14}?)\s+over\s+([A-Z][A-Za-z0-9 -]{2,14}?)\b",
+                    tip,
+                    re.IGNORECASE,
+                )
+                if m_pref:
+                    pref_move = m_pref.group(1).strip().upper()
+                    over_move = m_pref.group(2).strip().upper()
+                    if pref_move in bad_moves:
+                        continue
+                    pos_pref = for_combat_instructions.upper().find(pref_move)
+                    pos_over = for_combat_instructions.upper().find(over_move)
+                    if pos_over != -1 and (pos_pref == -1 or pos_over < pos_pref):
+                        continue
+                    if re.search(
+                        rf"\bswitch(?:ing)?\s+(?:away\s+)?from\s+{re.escape(pref_move)}\b",
+                        for_combat_instructions,
+                        re.IGNORECASE,
+                    ):
+                        continue
+                if (has_strong_heal or self._healing_bag_empty) and re.search(
+                    r"\b20[-\s]*hp\s+potion\b",
+                    tip,
+                    re.IGNORECASE,
+                ):
+                    continue
+                filtered_tips.append(tip)
+            tips = filtered_tips
         return "\n".join(f"- {tip}" for tip in tips)
 
     MAX_BATTLE_INTRO_SETTLE_TICKS = 16
@@ -2827,10 +2882,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
         pre_battle_dialogue: Optional[str] = None,
         from_move_interruption: bool = False,
     ) -> Optional[str]:
-        if not from_move_interruption:
-            return None
-        if not self._active_pokemon_hp_healthy(frame) or self._active_pokemon_status:
-            return None
         active_moves = getattr(self.party_state, "active_move_names", None) or {}
         if not active_moves:
             return None
@@ -2945,13 +2996,24 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return None
         best_move = ordered_names[0]
         alt_moves = ordered_names[1:]
+        heal_items = [it for it in (self._known_bag_items or ()) if is_healing_item_name(it)]
+        heal_clause = ""
+        if not self._healing_bag_empty and heal_items:
+            best_heal_item = max(
+                heal_items,
+                key=lambda it: healing_item_restore_amount(it, 999) or 20,
+            )
+            heal_clause = (
+                f", and use {best_heal_item} from the bag only if your active Pokemon's HP drops "
+                f"within 1-to-2 hits of fainting"
+            )
         if alt_moves:
             alt_str = " or ".join(alt_moves[:2])
             return (
                 f"Defeat the trainer's Pokemon using {best_move} "
-                f"(or {alt_str} if {best_move} is resisted or runs out of PP)."
+                f"(or {alt_str} if {best_move} is resisted or runs out of PP){heal_clause}."
             )
-        return f"Defeat the trainer's Pokemon using {best_move}."
+        return f"Defeat the trainer's Pokemon using {best_move}{heal_clause}."
 
     def _battle_instructions(
         self,
@@ -3398,13 +3460,17 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     and self._active_pokemon_hp_healthy(frame)
                 )
                 instructions = (
-                    self.WILD_FLEE_INSTRUCTION
-                    if is_wild_flee
-                    else self._battle_instructions(
-                        frame,
-                        direct_from_free_roam=direct_wild_interrupt,
-                        pre_battle_dialogue=pre_battle_dialogue,
-                        from_move_interruption=from_move_interruption,
+                    active_battle_instructions
+                    if (active_battle_instructions and self._ongoing_combat_state is not None)
+                    else (
+                        self.WILD_FLEE_INSTRUCTION
+                        if is_wild_flee
+                        else self._battle_instructions(
+                            frame,
+                            direct_from_free_roam=direct_wild_interrupt,
+                            pre_battle_dialogue=pre_battle_dialogue,
+                            from_move_interruption=from_move_interruption,
+                        )
                     )
                 )
                 active_battle_instructions = instructions
@@ -3465,6 +3531,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 not handled.get("succeeded")
                 and next_state == state
                 and handled.get("reason") not in ("left_battle_to_menu", "left_battle_to_dialogue")
+                and not (state == AgentState.IN_BATTLE and handled.get("reason") == "out_of_steps")
             ):
                 break
         if combined is None:

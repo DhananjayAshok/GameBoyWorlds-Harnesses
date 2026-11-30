@@ -3480,13 +3480,27 @@ Press: <one of up, down, left, right, confirm, back>
         self._saw_battle_state: bool = False
         self._battle_place: Optional[Tuple[int, Tuple[int, int]]] = None
         self.battle_lost: bool = False
+        seed_move_names = kwargs.pop("initial_move_names", None)
         self._move_names: Dict[int, str] = (
-            dict(party_state.active_move_names) if (party_state is not None and getattr(party_state, "active_move_names", None)) else {}
+            dict(seed_move_names)
+            if seed_move_names
+            else (
+                dict(party_state.active_move_names)
+                if (party_state is not None and getattr(party_state, "active_move_names", None))
+                else {}
+            )
         )
+        seed_move_types = kwargs.pop("initial_move_types", None)
         self._move_types: Dict[int, str] = (
-            dict(party_state.active_move_types) if (party_state is not None and getattr(party_state, "active_move_types", None)) else {}
+            dict(seed_move_types)
+            if seed_move_types
+            else (
+                dict(party_state.active_move_types)
+                if (party_state is not None and getattr(party_state, "active_move_types", None))
+                else {}
+            )
         )
-        self._move_pp: Dict[int, Tuple[int, int]] = {}
+        self._move_pp: Dict[int, Tuple[int, int]] = dict(kwargs.pop("initial_move_pp", None) or {})
         self._zero_pp_slots: Dict[int, str] = {}
         self._known_zero_pp_names: set = set()
         self._current_opponent_name: Optional[str] = kwargs.pop("initial_opponent_name", None)
@@ -3500,8 +3514,8 @@ Press: <one of up, down, left, right, confirm, back>
         self._immune_moves_for_opponent: Dict[int, str] = dict(
             kwargs.pop("initial_immune_moves_for_opponent", None) or {}
         )
-        self._opponent_escalating_move: Optional[str] = None
-        self._opponent_accuracy_lowered: int = 0
+        self._opponent_escalating_move: Optional[str] = kwargs.pop("initial_opponent_escalating_move", None)
+        self._opponent_accuracy_lowered: int = int(kwargs.pop("initial_opponent_accuracy_lowered", 0) or 0)
         self._opponent_defense_boosted: int = int(kwargs.pop("initial_opponent_defense_boosted", 0) or 0)
         self._opponent_non_damaging_defense_moves: int = int(
             kwargs.pop("initial_opponent_non_damaging_defense_moves", 0) or 0
@@ -3515,11 +3529,14 @@ Press: <one of up, down, left, right, confirm, back>
         )
         self._last_opponent_damage: Optional[int] = kwargs.pop("initial_last_opponent_damage", None)
         self._max_opponent_damage: int = int(kwargs.pop("initial_max_opponent_damage", 0) or 0)
-        self._max_player_attack_bar_damage: int = 0
-        self._heal_turns_against_opponent: int = 0
-        self._consecutive_heal_turns: int = 0
-        self._last_heal_amount: Optional[int] = None
-        self._last_turn_was_net_negative_heal: bool = False
+        self._max_player_attack_bar_damage: int = int(kwargs.pop("initial_max_player_attack_bar_damage", 0) or 0)
+        self._heal_turns_against_opponent: int = int(kwargs.pop("initial_heal_turns_against_opponent", 0) or 0)
+        self._consecutive_heal_turns: int = int(kwargs.pop("initial_consecutive_heal_turns", 0) or 0)
+        self._last_heal_amount: Optional[int] = kwargs.pop("initial_last_heal_amount", None)
+        self._last_turn_was_net_negative_heal: bool = bool(
+            kwargs.pop("initial_last_turn_was_net_negative_heal", False)
+        )
+        self._cannot_escape_battle: bool = bool(kwargs.pop("initial_cannot_escape_battle", False))
         self._turn_start_hp: Optional[Tuple[int, int]] = None
         self._turn_start_opp_bar_px: Optional[int] = None
         self._seen_bag_items: List[str] = list(party_state.items) if party_state is not None else []
@@ -4000,7 +4017,7 @@ Press: <one of up, down, left, right, confirm, back>
         non_direct = set(self.NON_DIRECT_DAMAGE_MOVE_NAMES)
         low_hm = set(self.LOW_POWER_UTILITY_HM_MOVES)
         primary_text = ((self._task or "").split("\nYour battle tips:", 1)[0]).upper()
-        candidates: List[Tuple[int, int, int]] = []
+        candidates: List[Tuple[int, int, int, int, int]] = []
         for s in sorted(self._move_names):
             if s == bide_slot or s in self._zero_pp_slots or s in self._immune_moves_for_opponent:
                 continue
@@ -4021,12 +4038,14 @@ Press: <one of up, down, left, right, confirm, back>
                 eff_rank = 0
             else:
                 eff_rank = is_resisted
-            in_task = 0 if (m_name in primary_text and not is_resisted) else 1
+            pos = primary_text.find(m_name)
+            task_rank = pos if (pos != -1 and not is_resisted) else 9999
             is_hm = 1 if m_name in low_hm else 0
-            candidates.append((eff_rank, in_task, is_hm, s))
+            is_basic = 1 if m_name in ("SCRATCH", "TACKLE", "POUND") else 0
+            candidates.append((eff_rank, task_rank, is_hm, is_basic, s))
         if candidates:
             candidates.sort()
-            return candidates[0][3]
+            return candidates[0][4]
         for s in sorted(self._move_names):
             if s != bide_slot and s not in self._zero_pp_slots and s not in self._immune_moves_for_opponent:
                 return s
@@ -4080,6 +4099,13 @@ Press: <one of up, down, left, right, confirm, back>
                 re.IGNORECASE,
             ):
                 self._opponent_defense_boosted += 1
+            if re.search(
+                r"\b(?:no\s+running\s+from\s+a\s+trainer|can['’]t\s+escape|couldn['’]t\s+get\s+away)\b",
+                joined,
+                re.IGNORECASE,
+            ):
+                if re.search(r"\btrainer\b", joined, re.IGNORECASE):
+                    self._cannot_escape_battle = True
             if re.search(r"\bsuper\s+effective\b", joined, re.IGNORECASE):
                 self._opponent_used_super_effective = True
             if re.search(
@@ -4243,6 +4269,98 @@ Press: <one of up, down, left, right, confirm, back>
             )
         ):
             return (obs_dmg, best_heal, healed_hp)
+        return None
+
+    def _should_heal_from_bag_now(
+        self,
+        cur_hp: Optional[int],
+        max_hp: Optional[int],
+        cur_frame: Optional[np.ndarray] = None,
+    ) -> bool:
+        if self._bag_unavailable or self._healing_items_exhausted:
+            return False
+        if cur_hp is None or max_hp is None or max_hp <= 0 or cur_hp <= 0 or cur_hp >= max_hp:
+            return False
+        if self._seen_bag_items or self._saw_bag_end or (self._party_state is not None and self._party_state.bag_complete):
+            if not any(is_healing_item_name(it) for it in self._seen_bag_items):
+                return False
+        if self._get_bag_healing_futility(cur_hp, max_hp) is not None:
+            return False
+        if self._should_skip_low_hp_bag_heal(cur_hp, max_hp, cur_frame) is not None:
+            return False
+        obs_dmg = max(self._last_opponent_damage or 0, self._max_opponent_damage)
+        outlevels = self._player_significantly_outlevels_opponent(cur_frame)
+        if obs_dmg > 0:
+            danger_hp = max(obs_dmg, int(1.5 * obs_dmg))
+            if cur_hp <= danger_hp:
+                return True
+            if (
+                cur_hp <= 2 * obs_dmg
+                and cur_hp * 2 <= max_hp
+                and not outlevels
+                and self._heal_turns_against_opponent == 0
+            ):
+                return True
+            return False
+        if cur_hp * 2 <= max_hp:
+            if outlevels and cur_hp * 3 > max_hp:
+                return False
+            return True
+        return False
+
+    def _deterministic_turn_decision(
+        self,
+        cur_frame: Optional[np.ndarray],
+        pre_turn_hp: Optional[Tuple[int, int]],
+    ) -> Optional[Tuple[str, Optional[int], str]]:
+        if cur_frame is None:
+            return None
+        if not (is_battle_command_menu(cur_frame) or is_move_selection_screen(cur_frame)):
+            return None
+        primary_task = ((self._task or "").split("\nYour battle tips:", 1)[0]).strip()
+        if (
+            not self._cannot_escape_battle
+            and re.search(
+                r"^run\s+away\s+from\s+the\s+wild\b|\bflee\s+from\s+(?:this\s+|the\s+)?wild\b",
+                primary_task,
+                re.IGNORECASE,
+            )
+            and not re.search(
+                r"\b(?:catch|capture|defeat|fight|attack|train|grind)\b",
+                primary_task,
+                re.IGNORECASE,
+            )
+        ):
+            return ("run", None, "deterministic wild flee")
+        if re.search(r"\bswitch\s+(?:to|in|out)\b", primary_task, re.IGNORECASE) and not re.search(
+            r"\bswitch(?:ing)?\s+(?:away\s+)?from\b|\bswitch(?:ing)?\s+to\s+(?:scratch|ember|tackle|pound|water\s+gun|thundershock|vine\s+whip|cut|bide|another\s+move|a\s+different\s+move|a\s+non-resisted)\b",
+            primary_task,
+            re.IGNORECASE,
+        ):
+            return None
+        if re.search(r"\b(?:catch|capture|poke\s*ball|poké\s*ball|great\s*ball|ultra\s*ball)\b", primary_task, re.IGNORECASE):
+            return None
+        cur_hp = pre_turn_hp[0] if pre_turn_hp is not None else None
+        max_hp = pre_turn_hp[1] if pre_turn_hp is not None else None
+        best_atk = self._best_non_bide_attack_slot()
+        if self._is_opponent_in_ko_range(cur_frame) and best_atk is not None:
+            return ("fight", best_atk, "deterministic 1-hit KO finisher")
+        if self._should_heal_from_bag_now(cur_hp, max_hp, cur_frame):
+            return ("bag", None, "deterministic survival bag heal")
+        if self._opponent_escalating_move and not is_battle_opponent_critical_hp(cur_frame) and self._opponent_accuracy_lowered < 2:
+            for s in sorted(self._move_names):
+                if s not in self._zero_pp_slots and any(
+                    self._move_names[s] == a or self._move_names[s].startswith(a[:7])
+                    for a in self.ACCURACY_REDUCTION_MOVE_NAMES
+                ):
+                    return ("fight", s, f"deterministic accuracy counter against {self._opponent_escalating_move}")
+        bide_pref = self._should_prefer_bide_now(cur_hp, max_hp, cur_frame)
+        if bide_pref is not None and not self._should_forbid_bide_now(cur_frame):
+            return ("fight", bide_pref, "deterministic Bide selection")
+        if best_atk is not None:
+            return ("fight", best_atk, "deterministic best attack")
+        if not self._move_names and is_battle_command_menu(cur_frame):
+            return ("fight", None, "open fight menu to scan moves")
         return None
 
     def _record_turn_hp_transition(
@@ -5799,39 +5917,53 @@ Press: <one of up, down, left, right, confirm, back>
             )
             pre_turn_opp_bar_px = read_battle_opponent_hp_bar_pixels(frame)
             move_menu_open = is_move_selection_screen(frame)
-            prompt = (self.STEP_PROMPT.replace("[INSTRUCTIONS]", self._instructions_block())
-                      .replace("[HISTORY]", self._history_block()))
-            output = self._vlm_call(self.STEP_TAG, texts=prompt, images=[frame],
-                                    max_new_tokens=self.MAX_NEW_TOKENS)
-            option = (parse_key_value(output, "Action") or "").strip().lower()
-            option = next((name for name in BATTLE_OPTIONS if name in option), None)
-            if option is None:
-                self._record_invalid(output)
-                consecutive_invalid += 1
-                if consecutive_invalid >= self.MAX_INVALID:
-                    return self._fail(BATTLE_UNREADABLE, "action_unreadable", output)
-                continue
-            consecutive_invalid = 0
+            det_decision = (
+                self._deterministic_turn_decision(frame, pre_turn_hp)
+                if consecutive_failures == 0
+                else None
+            )
+            det_move: Optional[int] = None
             overrode_futile_bag = False
-            if option == "bag" and pre_turn_hp is not None:
-                futility = self._get_bag_healing_futility(pre_turn_hp[0], pre_turn_hp[1])
-                skip_heal = self._should_skip_low_hp_bag_heal(pre_turn_hp[0], pre_turn_hp[1], frame)
-                if futility is not None or skip_heal is not None:
-                    live_status = self._last_seen_player_status(frame)
-                    wants_ball = bool(
-                        re.search(
-                            r"\b(?:catch|capture|poke\s*ball|poké\s*ball|great\s*ball|ultra\s*ball)\b",
-                            self._task or "",
-                            re.IGNORECASE,
+            if det_decision is not None:
+                option, det_move, det_reason = det_decision
+                self._begin_scripted(det_reason)
+                output = f"Action: {option}\nMove: {det_move if det_move is not None else 'None'}"
+                if option == "fight" and det_move is None:
+                    overrode_futile_bag = True
+                consecutive_invalid = 0
+            else:
+                prompt = (self.STEP_PROMPT.replace("[INSTRUCTIONS]", self._instructions_block())
+                          .replace("[HISTORY]", self._history_block()))
+                output = self._vlm_call(self.STEP_TAG, texts=prompt, images=[frame],
+                                        max_new_tokens=self.MAX_NEW_TOKENS)
+                option = (parse_key_value(output, "Action") or "").strip().lower()
+                option = next((name for name in BATTLE_OPTIONS if name in option), None)
+                if option is None:
+                    self._record_invalid(output)
+                    consecutive_invalid += 1
+                    if consecutive_invalid >= self.MAX_INVALID:
+                        return self._fail(BATTLE_UNREADABLE, "action_unreadable", output)
+                    continue
+                consecutive_invalid = 0
+                if option == "bag" and pre_turn_hp is not None:
+                    futility = self._get_bag_healing_futility(pre_turn_hp[0], pre_turn_hp[1])
+                    skip_heal = self._should_skip_low_hp_bag_heal(pre_turn_hp[0], pre_turn_hp[1], frame)
+                    if futility is not None or skip_heal is not None:
+                        live_status = self._last_seen_player_status(frame)
+                        wants_ball = bool(
+                            re.search(
+                                r"\b(?:catch|capture|poke\s*ball|poké\s*ball|great\s*ball|ultra\s*ball)\b",
+                                self._task or "",
+                                re.IGNORECASE,
+                            )
                         )
-                    )
-                    has_status_cure = bool(
-                        live_status
-                        and any(is_status_heal_item_for_status(it, live_status) for it in self._seen_bag_items)
-                    )
-                    if not wants_ball and not has_status_cure:
-                        option = "fight"
-                        overrode_futile_bag = True
+                        has_status_cure = bool(
+                            live_status
+                            and any(is_status_heal_item_for_status(it, live_status) for it in self._seen_bag_items)
+                        )
+                        if not wants_ball and not has_status_cure:
+                            option = "fight"
+                            overrode_futile_bag = True
 
             turn_records = []
             presses, dismisses = 0, 0
@@ -5839,7 +5971,11 @@ Press: <one of up, down, left, right, confirm, back>
             used_heal_item: Optional[str] = None
             if move_menu_open and option == "fight":
                 entry = f"- step {step + 1}: chose fight"
-                move = self._choose_move(output, prompt_if_missing=overrode_futile_bag)
+                move = (
+                    det_move
+                    if (det_move is not None and det_move not in self._zero_pp_slots)
+                    else self._choose_move(output, prompt_if_missing=overrode_futile_bag)
+                )
                 if move is None:
                     entry += ", but no move number was given"
                 else:
@@ -5914,6 +6050,8 @@ Press: <one of up, down, left, right, confirm, back>
                 entry = f"- step {step + 1}: chose {option}"
                 if record.action_success in (1, 2):
                     entry += " (could not escape)"
+                    if option == "run":
+                        self._cannot_escape_battle = True
                     consecutive_failures = 0
                 elif record.action_success == -1:
                     if option == "progress" and not is_battle_decision_screen(self._current_frame()):
@@ -5964,7 +6102,12 @@ Press: <one of up, down, left, right, confirm, back>
                     attack = None
                     move = None
                     if record.action_success == 0:
-                        move = self._choose_move(output, prompt_if_missing=overrode_futile_bag)
+                        self._scan_move_menu_frame(self._current_frame())
+                        move = (
+                            det_move
+                            if (det_move is not None and det_move not in self._zero_pp_slots)
+                            else self._choose_move(output, prompt_if_missing=overrode_futile_bag)
+                        )
                         if move is None:
                             entry += ", but no move number was given"
                         else:
