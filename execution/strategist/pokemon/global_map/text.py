@@ -742,6 +742,12 @@ def _leads_to_description(
     door_cells: Optional[List[Cell]] = None,
 ) -> str:
     label = gmap.area_label(leads_to)
+    target_seg = gmap.resolve(leads_to, (0, 0))[0]
+    if hasattr(gmap, "is_entrance_ejected_segment") and gmap.is_entrance_ejected_segment(target_seg):
+        return (
+            f"leads to {label} (blocked at entrance by guard/refusal until prerequisite is met — "
+            f"no reachable interior edges or people)"
+        )
     branch = gmap.branch_exploration(gmap.segment, leads_to)
     if branch["exhausted"]:
         chain = [gmap.area_label(si) for si in branch["segments"]]

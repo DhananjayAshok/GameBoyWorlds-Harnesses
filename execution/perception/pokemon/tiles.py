@@ -379,6 +379,31 @@ def is_overworld_item_ball_quarter(
     )
 
 
+CAVE_BOULDER_QUARTER_SIGNATURES: set = {
+    ((0, 2, 3, 3, 1, 1, 0, 1), (0, 1, 3, 2, 1, 0, 1, 0), (0, 1, 1, 1, 1, 1, 0, 2), (1, 0, 1, 1, 1, 0, 2, 2), (0, 1, 0, 1, 0, 1, 0, 0), (1, 0, 1, 0, 0, 0, 0, 0), (2, 1, 0, 0, 0, 0, 0, 0), (2, 2, 0, 0, 0, 0, 0, 0)),
+    ((0, 2, 3, 3, 1, 1, 0, 1), (0, 1, 3, 2, 1, 0, 1, 0), (0, 1, 1, 1, 1, 1, 0, 2), (1, 0, 1, 1, 1, 0, 2, 2), (0, 1, 0, 1, 0, 1, 2, 2), (1, 0, 1, 0, 0, 0, 1, 0), (2, 1, 0, 1, 0, 1, 0, 2), (2, 2, 1, 0, 1, 0, 1, 0)),
+    ((1, 1, 0, 1, 0, 1, 0, 0), (2, 1, 1, 0, 1, 0, 1, 0), (2, 2, 0, 1, 0, 1, 0, 1), (2, 0, 1, 0, 1, 0, 0, 1), (0, 0, 0, 0, 0, 2, 1, 0), (0, 0, 0, 0, 0, 1, 1, 0), (0, 0, 0, 0, 0, 0, 0, 1), (0, 0, 0, 0, 0, 0, 2, 2)),
+    ((1, 1, 0, 1, 0, 1, 0, 0), (2, 1, 1, 0, 1, 0, 1, 0), (2, 2, 0, 1, 0, 1, 0, 1), (2, 0, 1, 0, 1, 0, 0, 1), (0, 1, 0, 0, 0, 2, 1, 0), (2, 2, 1, 0, 0, 1, 1, 0), (2, 1, 1, 0, 1, 0, 0, 1), (0, 0, 0, 1, 1, 2, 2, 2)),
+    ((1, 1, 1, 2, 2, 2, 2, 2), (2, 2, 1, 0, 1, 1, 1, 1), (2, 2, 2, 1, 0, 3, 3, 3), (2, 2, 1, 1, 1, 0, 2, 2), (2, 2, 2, 1, 0, 1, 0, 2), (2, 1, 1, 1, 1, 0, 0, 2), (1, 1, 0, 1, 0, 1, 0, 1), (1, 0, 1, 0, 1, 0, 1, 0)),
+    ((1, 1, 1, 2, 2, 2, 2, 2), (2, 2, 1, 0, 2, 2, 2, 1), (2, 2, 2, 1, 0, 2, 2, 2), (2, 2, 1, 1, 1, 0, 2, 2), (2, 2, 2, 1, 0, 1, 0, 2), (2, 1, 1, 1, 1, 0, 0, 2), (1, 1, 0, 1, 0, 1, 0, 1), (1, 0, 1, 0, 1, 0, 1, 0)),
+    ((2, 2, 2, 2, 2, 2, 1, 1), (1, 1, 1, 1, 1, 0, 2, 3), (3, 3, 3, 0, 2, 3, 3, 3), (2, 2, 0, 2, 3, 3, 3, 3), (2, 1, 2, 3, 3, 3, 3, 3), (2, 0, 3, 3, 3, 3, 3, 2), (2, 1, 3, 3, 3, 2, 2, 1), (0, 2, 2, 3, 3, 1, 1, 0)),
+    ((2, 2, 2, 2, 2, 2, 1, 1), (2, 2, 2, 2, 1, 0, 3, 3), (2, 2, 2, 0, 3, 3, 3, 3), (2, 2, 0, 3, 3, 3, 3, 3), (2, 1, 3, 3, 3, 3, 3, 3), (2, 0, 3, 3, 3, 3, 3, 2), (2, 1, 3, 3, 3, 2, 2, 1), (0, 2, 2, 2, 3, 1, 1, 0)),
+}
+
+
+def is_cave_boulder_quarter(image: Optional[np.ndarray]) -> bool:
+    if image is None or getattr(image, "size", 0) == 0:
+        return False
+    arr = np.squeeze(np.asarray(image))
+    if arr.shape != (8, 8):
+        return False
+    vals, inv = np.unique(arr, return_inverse=True)
+    if len(vals) not in (3, 4) or int(vals[0]) != 0:
+        return False
+    sig = tuple(tuple(int(v) for v in row) for row in inv.reshape(8, 8))
+    return sig in CAVE_BOULDER_QUARTER_SIGNATURES
+
+
 def is_round_stool_quarter(image: Optional[np.ndarray]) -> bool:
     if image is None or getattr(image, "size", 0) == 0:
         return False
@@ -442,7 +467,7 @@ def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional
         return "ground"
     if is_wall_breach_quarter(image):
         return "entrance"
-    if is_fruit_tree_quarter(image):
+    if is_fruit_tree_quarter(image) or is_cave_boulder_quarter(image):
         return "obstacle"
     if is_round_stool_quarter(image):
         return "ground decoration"

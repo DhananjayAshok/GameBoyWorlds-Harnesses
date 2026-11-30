@@ -6271,6 +6271,11 @@ class GlobalMap(StrategistArtifact):
         cached = cache.get(si)
         if cached is not None and cached[0] == cache_key:
             return set(cached[1])
+        if self.is_entrance_ejected_segment(si):
+            visits_si = self.visits[si] if 0 <= si < len(self.visits) else {}
+            res = {g for g, v in visits_si.items() if v > 0 and g in seg} or ({(0, 0)} if (0, 0) in seg else set())
+            cache[si] = (cache_key, res)
+            return set(res)
         seg_moves = self.segment_blocked_moves(si)
         blocked_targets = blocked_target_cells(self, si, seg_moves)
         if self.segment == si and self.pos is not None:
@@ -6477,12 +6482,53 @@ class GlobalMap(StrategistArtifact):
             return True
         return False
 
+    def is_entrance_ejected_segment(self, segment: Optional[int] = None) -> bool:
+        si = self.segment if segment is None else segment
+        try:
+            si = self.resolve(si, (0, 0))[0]
+        except self.FATAL_PROGRAMMING_ERRORS:
+            raise
+        except Exception:  # noqa: BLE001
+            return False
+        info = self.info(si)
+        if info.kind in (OUTDOORS, CAVE) or not self.is_indoor_building_segment(si):
+            return False
+        visits_si = self.visits[si] if 0 <= si < len(self.visits) else {}
+        visited_pts = [g for g, v in visits_si.items() if v > 0]
+        if not visited_pts or not all(abs(x) <= 1 and abs(y) <= 1 for x, y in visited_pts):
+            return False
+        if self.segment == si and self.pos is not None and (abs(self.pos[0]) > 1 or abs(self.pos[1]) > 1):
+            return False
+        npcs = getattr(self, "_npcs", None)
+        if npcs is None or not hasattr(npcs, "conversations"):
+            return False
+        for conv in npcs.conversations.values():
+            c_seg = getattr(conv, "segment", None)
+            if c_seg is None:
+                continue
+            try:
+                r_seg, r_sq = self.resolve(c_seg, getattr(conv, "square", None) or (0, 0))
+            except self.FATAL_PROGRAMMING_ERRORS:
+                raise
+            except Exception:  # noqa: BLE001
+                continue
+            if r_seg != si or abs(r_sq[0]) > 1 or abs(r_sq[1]) > 1:
+                continue
+            txt = f"{getattr(conv, 'text', '') or ''} {getattr(conv, 'summary', '') or ''}"
+            if self.GUARD_REFUSAL_DIALOGUE_PATTERN.search(txt) or re.search(
+                r"\b(?:is\s+absent|have\s+to\s+leave|must\s+leave|cannot\s+enter|can't\s+enter)\b",
+                txt,
+                re.IGNORECASE,
+            ):
+                return True
+        return False
+
     def _unexplored_indoor_people_count(self, segment: int) -> int:
         npcs = getattr(self, "_npcs", None)
         if npcs is None or not hasattr(npcs, "map_people"):
             return 0
         info = self.info(segment)
-        if info.kind in (OUTDOORS, CAVE):
+        if info.kind in (OUTDOORS, CAVE) or self.is_entrance_ejected_segment(segment):
             return 0
         try:
             marks = list(npcs.map_people(self, segment))
@@ -6508,16 +6554,26 @@ class GlobalMap(StrategistArtifact):
                 unconf_n = 0
         if not marks and unconf_n == 0:
             return 0
-        talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"}
-        talked_n = len(talked_squares)
+        talked_marks = [m for m in marks if getattr(m, "talked", "no") != "no"]
+        talked_ids = {getattr(m, "npc_id", None) for m in talked_marks if getattr(m, "npc_id", None)}
+        talked_squares = {m.square for m in talked_marks}
+        for tm in talked_marks:
+            for esq in (getattr(tm, "earlier", None) or ()):
+                talked_squares.add(esq)
+        talked_n = len(talked_marks)
         seg = self.segments[segment] if 0 <= segment < len(self.segments) else {}
         compact_cleared = talked_n > 0 and self.is_compact_enclosed_room(segment)
         tile_lookup = getattr(self, "_tile_lookup", None) or {}
+        npc_dict = getattr(npcs, "npcs", None) or {}
         untalked_marks = []
         for m in marks:
             if getattr(m, "talked", "no") != "no":
                 continue
-            if any(abs(m.square[0] - ts[0]) + abs(m.square[1] - ts[1]) <= 1 for ts in talked_squares):
+            m_squares = [m.square] + list(getattr(m, "earlier", None) or ())
+            if any(abs(msq[0] - ts[0]) + abs(msq[1] - ts[1]) <= 1 for msq in m_squares for ts in talked_squares):
+                continue
+            npc_obj = npc_dict.get(getattr(m, "npc_id", None))
+            if npc_obj is not None and bool(set(getattr(npc_obj, "candidates", None) or ()) & talked_ids):
                 continue
             if compact_cleared and getattr(m, "kind", "unknown") not in ("person", "trainer"):
                 mc = seg.get(m.square)
@@ -6634,7 +6690,7 @@ class GlobalMap(StrategistArtifact):
     ) -> List[Cell]:
         si = self.segment if segment is None else segment
         seg = self.segments[si] if 0 <= si < len(self.segments) else {}
-        if not seg:
+        if not seg or self.is_entrance_ejected_segment(si):
             return []
         cache = getattr(self, "_frontier_cache", None)
         if cache is None:
