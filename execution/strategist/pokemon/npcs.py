@@ -3074,7 +3074,7 @@ class NPCRegistry(StrategistArtifact):
         for c in self.conversations.values():
             if c.episode != episode or c.trigger == "battle_start" or not c.text.strip():
                 continue
-            if npc_model.is_routine_conversation(self, c):
+            if not npc_model.is_actionable_conversation(self, c):
                 continue
             if npc_model.is_repeat_conversation(self, c, before_episode=episode):
                 continue
@@ -3087,7 +3087,7 @@ class NPCRegistry(StrategistArtifact):
         for c in self.conversations.values():
             if c.episode != episode or c.trigger == "battle_start" or not c.text.strip():
                 continue
-            if npc_model.is_battle_start_text(c.text) or npc_model.is_routine_conversation(self, c):
+            if npc_model.is_battle_start_text(c.text) or not npc_model.is_actionable_conversation(self, c):
                 continue
             if npc_model.is_repeat_conversation(self, c, before_episode=episode):
                 continue
