@@ -282,10 +282,8 @@ class GlobalMap(StrategistArtifact):
         npcs = getattr(self, "_npcs", None)
         if npcs is None or not hasattr(npcs, "conversations"):
             return
-        guarded = getattr(self, "guarded_refusal_targets", None)
-        if guarded is None:
-            guarded = {}
-            self.guarded_refusal_targets = guarded
+        guarded: Dict[int, set] = {}
+        self.guarded_refusal_targets = guarded
         try:
             for conv in npcs.conversations.values():
                 c_target = getattr(conv, "target", None)
@@ -317,6 +315,11 @@ class GlobalMap(StrategistArtifact):
                     if not (horiz_walled or vert_walled):
                         continue
                 guarded.setdefault(r_seg, set()).add(r_target)
+            for si_idx, seg in enumerate(self.segments):
+                if si_idx < len(getattr(self, "blocked_cells", ())):
+                    for g, mc in seg.items():
+                        if getattr(mc, "kind", None) == OCCUPIED:
+                            self.blocked_cells[si_idx].discard(g)
         except Exception:  # noqa: BLE001
             pass
 
