@@ -662,7 +662,283 @@ def sanitize_stale_notepad_routes(
             flags=re.IGNORECASE,
         )
         text = re.sub(r"\bcuttable\s+tree\b", "fruit-bearing tree", text, flags=re.IGNORECASE)
+    text = _reconcile_notepad_branches_with_global_map(text, gmap)
     return text
+
+
+def _non_exhausted_segment_items(gmap: GlobalMap) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    for si, seg in enumerate(gmap.segments):
+        if not seg or si in gmap.merged_into:
+            continue
+        info = gmap.info(si)
+        if info.kind == "outdoors":
+            continue
+        reach = gmap.reachable_cells(si)
+        f_cnt = len(gmap.frontier(si, reachable=reach))
+        u_doors = sum(1 for d in gmap.reachable_door_list(si, reach) if d.get("leads_to") is None)
+        u_people = gmap._unexplored_indoor_people_count(si) if hasattr(gmap, "_unexplored_indoor_people_count") else 0
+        if f_cnt == 0 and u_doors == 0 and u_people == 0:
+            continue
+        raw_names = [info.name, gmap.area_label(si), f"area #{si}"]
+        for al in (info.aliases or ()):
+            if al and al[0]:
+                raw_names.append(al[0])
+        cand_names: List[str] = []
+        for rn in raw_names:
+            if not rn:
+                continue
+            rn_s = rn.strip()
+            if len(rn_s) >= 4:
+                cand_names.append(rn_s)
+            no_paren = re.sub(r"\s*\([^)]*\)\s*", " ", rn_s).strip()
+            if len(no_paren) >= 4 and no_paren.lower() not in ("area", "building", "cave", "house", "room"):
+                cand_names.append(no_paren)
+                for suffix in (
+                    " West Entrance",
+                    " East Entrance",
+                    " North Entrance",
+                    " South Entrance",
+                    " Entrance",
+                    " 1F",
+                    " 2F",
+                    " 3F",
+                    " B1F",
+                    " B2F",
+                ):
+                    if no_paren.lower().endswith(suffix.lower()):
+                        short_n = no_paren[: -len(suffix)].strip()
+                        if len(short_n) >= 4:
+                            cand_names.append(short_n)
+        seen_low: set = set()
+        uniq_names: List[str] = []
+        for cn in cand_names:
+            cl = cn.lower()
+            if cl not in seen_low:
+                seen_low.add(cl)
+                uniq_names.append(cn)
+        if not uniq_names:
+            continue
+        rem_parts = []
+        if f_cnt > 0:
+            rem_parts.append(f"{f_cnt} unexplored edge square{'s' if f_cnt != 1 else ''}")
+        if u_doors > 0:
+            rem_parts.append(f"{u_doors} unentered door{'s' if u_doors != 1 else ''}/stairs")
+        if u_people > 0:
+            rem_parts.append(f"{u_people} untalked-to {'person' if u_people == 1 else 'people'}")
+        items.append({
+            "si": si,
+            "label": gmap.area_label(si),
+            "names": uniq_names,
+            "f_cnt": f_cnt,
+            "u_doors": u_doors,
+            "u_people": u_people,
+            "summary": ", ".join(rem_parts),
+        })
+    return items
+
+
+def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> str:
+    if not text or not gmap.current:
+        return text
+    cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
+    frontiers_here = gmap.frontier(cur_seg)
+    cur_label = gmap.area_label(cur_seg)
+    is_indoor_or_cave_cur = gmap.info(cur_seg).kind != "outdoors"
+    non_exhausted = _non_exhausted_segment_items(gmap)
+    stale_exhaust_re = re.compile(
+        r"\b(?:dead[-\s]+end(?:\s+branch|\s+entrance|\s+chamber|\s+building|\s+room|\s+passage)?|"
+        r"fully\s+explored|do\s+not\s+re-enter|`?0`?\s+unexplored\s+edges?(?:\s+squares?)?|"
+        r"all\s+(?:currently\s+)?reachable\s+map\s+edges\b[^\n]*\bare\s+explored)\b",
+        re.IGNORECASE,
+    )
+
+    def matches_seg_item(text_str: str, it: Dict[str, Any]) -> bool:
+        tl = text_str.lower()
+        for nm in it["names"]:
+            nml = nm.lower()
+            if re.search(rf"(?<!\w){re.escape(nml)}(?!\w)", tl):
+                return True
+        return False
+
+    loc_changed = False
+    for m_loc in re.finditer(
+        r"^\s*-\s*Current\s+location\s*\(\s*`?([^)`,\n]+?)`?(?:\s*/\s*`?area\s+#(\d+)`?)?(?:\s+at\s+(?:area\s+)?(?:coordinate\s*)?`?\((-?\d+),\s*(-?\d+)\)`?)?\s*[,)]",
+        text,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        loc_name_str = (m_loc.group(1) or "").strip()
+        seg_num_str = m_loc.group(2)
+        lx_str, ly_str = m_loc.group(3), m_loc.group(4)
+        matched_seg = None
+        if seg_num_str is not None:
+            raw_s = int(seg_num_str)
+            matched_seg = gmap.resolve(raw_s, (0, 0))[0] if 0 <= raw_s < len(gmap.segments) else raw_s
+        elif loc_name_str:
+            m_a = re.match(r"^area\s+#(\d+)\b", loc_name_str, re.IGNORECASE)
+            if m_a:
+                raw_s = int(m_a.group(1))
+                matched_seg = gmap.resolve(raw_s, (0, 0))[0] if 0 <= raw_s < len(gmap.segments) else raw_s
+            else:
+                base_ln = re.sub(
+                    r"\s+at\s+(?:area\s+)?(?:coordinate\s*)?`?\(-?\d+,\s*-?\d+\)`?.*$",
+                    "",
+                    loc_name_str,
+                    flags=re.IGNORECASE,
+                ).strip().lower()
+                for si_cand in range(len(gmap.segments)):
+                    if not gmap.segments[si_cand] or si_cand in gmap.merged_into:
+                        continue
+                    if (
+                        (gmap.info(si_cand).name or "").strip().lower() == base_ln
+                        or gmap.area_label(si_cand).strip().lower() == base_ln
+                    ):
+                        matched_seg = si_cand
+                        break
+        if matched_seg is not None and matched_seg != cur_seg:
+            loc_changed = True
+        elif lx_str is not None and ly_str is not None and (int(lx_str), int(ly_str)) != (px, py):
+            loc_changed = True
+
+    for m_pcur in re.finditer(
+        r"^\s*-\s*`?([^`(\n:]+?)`?\s+status\s*\([^\n]*?\bplayer\s+currently\s+at\s+(?:area\s+)?(?:coordinate\s*)?`?\((-?\d+),\s*(-?\d+)\)`?",
+        text,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        hdr_name = m_pcur.group(1).strip().lower()
+        lx, ly = int(m_pcur.group(2)), int(m_pcur.group(3))
+        if hdr_name != cur_label.lower() and hdr_name != (gmap.info(cur_seg).name or "").lower():
+            loc_changed = True
+        elif (lx, ly) != (px, py):
+            loc_changed = True
+
+    out_lines: List[str] = []
+    in_dead_end_list = False
+    dead_end_indent = 0
+    in_cur_loc_block = False
+    cur_loc_indent = 0
+    in_immediate_plan = False
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if re.match(r"^(?:-\s*)?Immediate\s+plan\s*:", stripped, re.IGNORECASE):
+            in_immediate_plan = True
+            in_dead_end_list = False
+            in_cur_loc_block = False
+            out_lines.append(line)
+            continue
+        if re.match(r"^-\s*Latest\s*\(episode\s+\d+\b", stripped, re.IGNORECASE):
+            in_immediate_plan = False
+            in_dead_end_list = False
+            in_cur_loc_block = False
+        if in_dead_end_list and stripped and indent <= dead_end_indent:
+            in_dead_end_list = False
+        if in_cur_loc_block and stripped and indent <= cur_loc_indent:
+            in_cur_loc_block = False
+
+        if loc_changed and re.match(r"^\s*-\s*Current\s+location\s*\(", line, re.IGNORECASE):
+            in_cur_loc_block = True
+            cur_loc_indent = indent
+            unentered_cnt = sum(1 for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None)
+            out_lines.append(
+                f"{' ' * indent}- Current location (`{cur_label}` at area coordinate `({px}, {py})`, "
+                f"{len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
+                f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs):"
+            )
+            continue
+        if in_cur_loc_block and loc_changed:
+            if re.search(
+                r"\b(?:Standing\s+at|Only\s+exit|Remaining\s+unexplored\s+edges|dead[-\s]+end)\b",
+                line,
+                re.IGNORECASE,
+            ):
+                continue
+
+        if re.search(
+            r"\bplayer\s+currently\s+at\s+(?:area\s+)?(?:coordinate\s*)?`?\(-?\d+,\s*-?\d+\)`?",
+            line,
+            re.IGNORECASE,
+        ):
+            line = re.sub(
+                r"\s*\(\s*player\s+currently\s+at\s+(?:area\s+)?(?:coordinate\s*)?`?\(-?\d+,\s*-?\d+\)`?\s*\)",
+                "",
+                line,
+                flags=re.IGNORECASE,
+            )
+            line = re.sub(
+                r",\s*player\s+currently\s+at\s+(?:area\s+)?(?:coordinate\s*)?`?\(-?\d+,\s*-?\d+\)`?",
+                "",
+                line,
+                flags=re.IGNORECASE,
+            )
+
+        if re.search(
+            r"\b(?:fully\s+explored|dead[-\s]+end\s+(?:branches|buildings))\b.*:\s*$",
+            stripped,
+            re.IGNORECASE,
+        ) and not any(matches_seg_item(stripped, it) for it in non_exhausted):
+            in_dead_end_list = True
+            dead_end_indent = indent
+            out_lines.append(line)
+            continue
+
+        if in_dead_end_list and any(matches_seg_item(line, it) for it in non_exhausted):
+            continue
+
+        skip_line = False
+        for it in non_exhausted:
+            if not matches_seg_item(line, it):
+                continue
+            if re.match(r"^\s*-\s*.*?\bstatus\b.*:\s*$", line, re.IGNORECASE) and (
+                it["f_cnt"] > 0 or it["u_doors"] > 0
+            ):
+                line = f"{' ' * indent}- {it['label']} status (not fully explored: {it['summary']} inside):"
+                break
+            if stale_exhaust_re.search(line):
+                m_comp = re.match(r"^(\s*-\s*[^,\n]+?),\s+and\s+([^\n]+)$", line, re.IGNORECASE)
+                if m_comp and not matches_seg_item(m_comp.group(1), it) and matches_seg_item(m_comp.group(2), it):
+                    line = m_comp.group(1).rstrip(".") + "."
+                    break
+                skip_line = True
+                break
+            if in_immediate_plan and (it["f_cnt"] > 0 or it["u_doors"] > 0 or it["u_people"] > 0):
+                if re.search(
+                    r"\b(?:clear|break)\s+the\s+(?:cracked\s+)?boulder\s+in(?:side)?\b|"
+                    r"\breach\s+the\s+blocked\s+staircase\s+in(?:side)?\b|"
+                    r"\bto\s+the\s+exit\s+(?:mat|door)\b",
+                    line,
+                    re.IGNORECASE,
+                ):
+                    skip_line = True
+                    break
+        if skip_line:
+            continue
+
+        if is_indoor_or_cave_cur and frontiers_here:
+            if stale_exhaust_re.search(line):
+                continue
+            if in_immediate_plan and re.match(
+                r"^\s*1\.\s+(?:Step|From\b.*\bwalk|Walk)\b.*\b(?:exit\s+(?:door|mat)|cave\s+exit)\b",
+                line,
+                re.IGNORECASE,
+            ):
+                continue
+
+        if (
+            loc_changed
+            and in_immediate_plan
+            and re.match(r"^\s*1\.\s+Enter\b.*\bat\s+`?\(0,\s*0\)`?", line, re.IGNORECASE)
+        ):
+            has_door_at_origin = any(
+                (px, py) in (d.get("cells") or ())
+                for d in gmap.reachable_door_list(cur_seg)
+            )
+            if not has_door_at_origin:
+                continue
+
+        out_lines.append(line)
+    return "\n".join(out_lines)
 
 def sanitize_false_loss_notepad(text: str) -> str:
     if not text:
@@ -1974,6 +2250,111 @@ class PokemonStrategist:
         )
         return targets
 
+    def _active_goal_unexhausted_door_in_area(self) -> Optional[Dict[str, Any]]:
+        from execution.strategist.pokemon.global_map.routes import _snap, compress_moves, path_in_segment, walked_squares
+        from execution.strategist.pokemon.global_map.text import (
+            _mapped_paths_from_start,
+            _obstacle_detour_info,
+            project_route_next_leg,
+            sector,
+        )
+
+        gmap = self.global_map
+        if not gmap.current:
+            return None
+        cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
+        if gmap.info(cur_seg).kind != "outdoors":
+            return None
+        sub = self.goals.frontier()
+        if sub is None or not sub.root.description:
+            return None
+        goal_desc_low = sub.root.description.lower()
+        walked = walked_squares(gmap, cur_seg)
+        seg_blocked = self._current_segment_blocked_moves()
+        local = (
+            cell_kinds(
+                self._identified,
+                gmap.ledge_patterns,
+                gmap.walk_patterns,
+                self._screen_people(),
+                gmap.left_ledge_patterns,
+                self._local_blocked_cells(),
+                global_map=gmap,
+            )
+            if self._identified
+            else None
+        )
+        reached = _mapped_paths_from_start(gmap, blocked_moves=seg_blocked, local_kinds=local)
+        for d in gmap.reachable_door_list(cur_seg):
+            lt = d.get("leads_to")
+            if lt is None:
+                continue
+            t_seg = gmap.resolve(lt, (0, 0))[0]
+            if t_seg == cur_seg:
+                continue
+            br = gmap.branch_exploration(cur_seg, t_seg)
+            if br.get("exhausted") or br.get("connector"):
+                continue
+            u_f = int(br.get("frontiers", 0) or 0)
+            u_d = int(br.get("unentered_doors", 0) or 0)
+            u_p = int(br.get("untalked_people", 0) or 0)
+            if u_f == 0 and u_d == 0 and u_p == 0:
+                continue
+            t_info = gmap.info(t_seg)
+            cand_names: List[str] = []
+            for rn in (t_info.name, gmap.area_label(t_seg)):
+                if not rn:
+                    continue
+                no_p = re.sub(r"\s*\([^)]*\)\s*", " ", rn).strip()
+                if len(no_p) >= 4:
+                    cand_names.append(no_p)
+            if not any(re.search(rf"(?<!\w){re.escape(cn.lower())}(?!\w)", goal_desc_low) for cn in cand_names):
+                continue
+            cells = d.get("cells") or []
+            if not cells:
+                continue
+            goal_cell = min(cells, key=lambda g: abs(g[0] - px) + abs(g[1] - py))
+            dx, dy = goal_cell[0] - px, goal_cell[1] - py
+            steps = abs(dx) + abs(dy)
+            snapped = _snap(gmap, cur_seg, goal_cell, walked)
+            found = (
+                path_in_segment(gmap, cur_seg, (px, py), snapped, walked, blocked_moves=seg_blocked)
+                if snapped is not None
+                else None
+            )
+            p_moves = compress_moves(found[1]) if (found is not None and found[1]) else None
+            p_steps = len(found[1]) if found is not None else None
+            next_leg = (
+                project_route_next_leg(gmap, found[1], local_kinds=local, goal_rel=(dx, dy))
+                if (found is not None and found[1])
+                else None
+            )
+            detour = (
+                _obstacle_detour_info(gmap, goal_cell, local, reached=reached, blocked_moves=seg_blocked)
+                if p_moves is None
+                else None
+            )
+            rem = []
+            if u_f > 0:
+                rem.append(f"{u_f} unexplored edge square{'s' if u_f != 1 else ''}")
+            if u_d > 0:
+                rem.append(f"{u_d} unentered interior door{'s' if u_d != 1 else ''}/stairs")
+            if u_p > 0:
+                rem.append(f"{u_p} untalked-to {'person' if u_p == 1 else 'people'}")
+            return {
+                "area_name": gmap.area_label(t_seg),
+                "dx": dx,
+                "dy": dy,
+                "steps": steps,
+                "sector": sector(dx, dy) if steps else "here",
+                "rem_str": ", ".join(rem),
+                "path_steps": p_steps,
+                "path_moves": p_moves,
+                "next_leg": next_leg,
+                "detour": detour,
+            }
+        return None
+
     @staticmethod
     def _format_progression_target_route(target: Dict[str, Any]) -> str:
         leg_note = f" [next on-screen leg: {target['next_leg']}]" if target.get("next_leg") else ""
@@ -2644,6 +3025,24 @@ class PokemonStrategist:
                         )
             return
 
+        goal_door = self._active_goal_unexhausted_door_in_area()
+        if goal_door is not None:
+            g_route = self._format_progression_target_route(goal_door)
+            new_details = (
+                f"{goal_door['area_name']} is NOT fully explored ({goal_door['rem_str']} remain reachable inside). "
+                f"Walk to and enter the {goal_door['area_name']} doorway at ({goal_door['dx']}, {goal_door['dy']}) "
+                f"({goal_door['steps']} steps {goal_door['sector']}){g_route} to explore its remaining reachable "
+                f"interior edges and talk to the remaining people inside."
+            )
+            if subtree.root.details != new_details:
+                self.goals.edit(
+                    path,
+                    details=new_details,
+                    achievable_without_subgoals=n,
+                    episode_number=n,
+                )
+            return
+
         if subtree.root.source == "excursion":
             return
 
@@ -2828,6 +3227,18 @@ class PokemonStrategist:
                     + (f" (next priorities: {other_str})." if other_str else ".")
                 )
                 notepad_text = f"{notepad_text}\n{p_note}".strip() if notepad_text else p_note
+        elif unvisited_pc is None and terminus is None and not self._is_party_hp_low():
+            goal_door = self._active_goal_unexhausted_door_in_area()
+            if goal_door is not None:
+                g_route = self._format_progression_target_route(goal_door)
+                g_note = (
+                    f"- Active goal landmark priority: Your current goal targets {goal_door['area_name']}, which is "
+                    f"NOT fully explored ({goal_door['rem_str']} remain reachable inside). Walk to and enter the "
+                    f"{goal_door['area_name']} doorway at ({goal_door['dx']}, {goal_door['dy']}) ({goal_door['steps']} "
+                    f"steps {goal_door['sector']}){g_route} to explore its remaining reachable interior edges and talk "
+                    f"to the remaining people inside."
+                )
+                notepad_text = f"{notepad_text}\n{g_note}".strip() if notepad_text else g_note
         goal_text = frontier_text(self.goals)
         if self.global_map.current:
             goal_text = sanitize_unentered_indoor_door_coords_in_text(goal_text, self.global_map)

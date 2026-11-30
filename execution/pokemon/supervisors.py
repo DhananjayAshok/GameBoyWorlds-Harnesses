@@ -3715,6 +3715,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         )
         if not is_indoor or gmap.frontier(cur_seg):
             return None
+        if hasattr(gmap, "is_compact_enclosed_room") and not gmap.is_compact_enclosed_room(cur_seg):
+            return None
         seg_cells = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else {}
         walk_cells = [g for g, mc in seg_cells.items() if mc.kind == WALKABLE]
         if not walk_cells or len(walk_cells) > 64:
@@ -3722,30 +3724,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
         w_xmin, w_xmax = min(g[0] for g in walk_cells), max(g[0] for g in walk_cells)
         w_ymin, w_ymax = min(g[1] for g in walk_cells), max(g[1] for g in walk_cells)
         if (w_xmax - w_xmin + 1) > 10 or (w_ymax - w_ymin + 1) > 8:
-            return None
-        interacted_here: set = set()
-        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-            try:
-                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                if r_seg == cur_seg:
-                    interacted_here.add(r_pos)
-            except Exception:  # noqa: BLE001
-                pass
-        npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
-        if npc_reg is not None and hasattr(npc_reg, "map_people"):
-            try:
-                marks = list(npc_reg.map_people(gmap, cur_seg))
-            except Exception:  # noqa: BLE001
-                marks = []
-            if len(marks) > 2:
-                return None
-            talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"} | interacted_here
-            for m in marks:
-                if getattr(m, "talked", "no") != "no":
-                    continue
-                if not any(abs(m.square[0] - ts[0]) + abs(m.square[1] - ts[1]) <= 1 for ts in talked_squares):
-                    return None
-        elif not interacted_here:
             return None
         doors_here = gmap.reachable_door_list(cur_seg)
         unentered_doors = [d for d in doors_here if d.get("leads_to") is None and d.get("cells")]
@@ -3757,7 +3735,40 @@ class PokemonPlayThroughSupervisor(Supervisor):
             d for d in doors_here
             if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] != s_seg and d.get("cells")
         ]
-        if not interacted_here and not (len(doors_here) == 2 and len(unentered_doors) == 0 and len(other_entered_doors) == 1):
+        if len(doors_here) == 2 and len(unentered_doors) == 0 and not other_entered_doors and len(entered_doors) == 2:
+            d0_dist = min(abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]) for c in entered_doors[0]["cells"])
+            d1_dist = min(abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]) for c in entered_doors[1]["cells"])
+            if d0_dist != d1_dist:
+                other_entered_doors = [entered_doors[1] if d0_dist < d1_dist else entered_doors[0]]
+        is_traversed_two_door_connector = (
+            len(doors_here) == 2 and len(unentered_doors) == 0 and len(other_entered_doors) == 1
+        )
+        interacted_here: set = set()
+        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
+            try:
+                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
+                if r_seg == cur_seg:
+                    interacted_here.add(r_pos)
+            except Exception:  # noqa: BLE001
+                pass
+        npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
+        if not is_traversed_two_door_connector:
+            if npc_reg is not None and hasattr(npc_reg, "map_people"):
+                try:
+                    marks = list(npc_reg.map_people(gmap, cur_seg))
+                except Exception:  # noqa: BLE001
+                    marks = []
+                if len(marks) > 2:
+                    return None
+                talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"} | interacted_here
+                for m in marks:
+                    if getattr(m, "talked", "no") != "no":
+                        continue
+                    if not any(abs(m.square[0] - ts[0]) + abs(m.square[1] - ts[1]) <= 1 for ts in talked_squares):
+                        return None
+            elif not interacted_here:
+                return None
+        if not interacted_here and not is_traversed_two_door_connector:
             return None
         if len(doors_here) == 2 and len(unentered_doors) == 0 and len(other_entered_doors) == 1:
             target_cell = min(
@@ -3850,7 +3861,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
         ]
         w_width = (max(g[0] for g in walk_cells) - min(g[0] for g in walk_cells) + 1) if walk_cells else 0
         w_height = (max(g[1] for g in walk_cells) - min(g[1] for g in walk_cells) + 1) if walk_cells else 0
-        is_larger_multi_npc_room = (w_width > 10 or w_height > 8 or len(frontiers) > 10 or untalked_n >= 2)
+        not_compact = (
+            hasattr(gmap, "is_compact_enclosed_room") and not gmap.is_compact_enclosed_room(cur_seg)
+        )
+        is_larger_multi_npc_room = (not_compact or w_width > 10 or w_height > 8 or len(frontiers) > 10 or untalked_n >= 2)
         if is_larger_multi_npc_room and (frontiers or untalked_n > 0):
             return (
                 f"This building is a larger multi-NPC interior ({len(frontiers)} unexplored edge square(s) and "

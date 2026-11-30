@@ -5761,6 +5761,98 @@ class GlobalMap(StrategistArtifact):
         reach = self.reachable_cells(si) if reachable is None else reachable
         return [d for d in self.door_list(si) if self.is_door_reachable(si, d, reach)]
 
+    def is_compact_enclosed_room(self, segment: Optional[int] = None) -> bool:
+        si = self.segment if segment is None else segment
+        info = self.info(si)
+        if info.kind in (OUTDOORS, CAVE) or not self.is_indoor_building_segment(si):
+            return False
+        cue = (self.parent_entrance_cue(si) or "").lower()
+        name = (info.name or "").lower()
+        clean_name = re.sub(
+            r"\b(?:north|south|east|west|front|back|left|right)\s+of\s+(?:the\s+)?gym\b",
+            "",
+            name,
+        )
+        if any(
+            w in cue or w in clean_name
+            for w in (
+                "gym",
+                "tower",
+                "theater",
+                "theatre",
+                "cave",
+                "mountain",
+                "department",
+                "mansion",
+                "hideout",
+                "headquarters",
+                "safari",
+                "castle",
+                "dungeon",
+                "museum",
+            )
+        ):
+            return False
+        seg = self.segments[si] if 0 <= si < len(self.segments) else {}
+        if not seg:
+            return False
+        void_cells = {
+            g
+            for g, mc in seg.items()
+            if mc.pixels is not None
+            and int(mc.pixels.max()) <= BLACK_LEVEL
+            and int(mc.pixels.min()) == int(mc.pixels.max())
+        }
+        walk_cells = [g for g, mc in seg.items() if mc.kind == WALKABLE and g not in void_cells]
+        if not walk_cells or len(walk_cells) > 64:
+            return False
+        w_xmin, w_xmax = min(g[0] for g in walk_cells), max(g[0] for g in walk_cells)
+        w_ymin, w_ymax = min(g[1] for g in walk_cells), max(g[1] for g in walk_cells)
+        w_width = w_xmax - w_xmin + 1
+        w_height = w_ymax - w_ymin + 1
+        if w_width > 10 or w_height > 8:
+            return False
+        f_cells = self.frontier(si)
+        if len(f_cells) > 12:
+            return False
+        if not f_cells:
+            return True
+        has_lat_or_north_void = any(
+            (g[1] >= w_ymin and (g[0] < w_xmin or g[0] > w_xmax or g[0] <= -3 or g[0] >= 4))
+            or g[1] > w_ymax
+            or g[1] >= 3
+            for g in void_cells
+        )
+        f_left = [g for g in f_cells if g[0] <= min(-4, w_xmin)]
+        f_right = [g for g in f_cells if g[0] >= max(5, w_xmax)]
+        f_top = [g for g in f_cells if g[1] >= max(4, w_ymax)]
+        if has_lat_or_north_void and not (f_left and f_right):
+            return True
+        if (
+            len(f_cells) <= 10
+            and 4 <= len(f_top) <= 6
+            and all(
+                seg.get((x, y)) is not None and seg[(x, y)].kind == WALKABLE
+                for x in range(-1, 3)
+                for y in range(0, 5)
+            )
+            and all(
+                seg.get((wx, y)) is not None and seg[(wx, y)].kind == BLOCKED
+                for wx in (-3, 4)
+                for y in (2, 3, 4)
+            )
+        ):
+            return True
+        if (
+            len(f_cells) <= 10
+            and not f_left
+            and not f_right
+            and 4 <= len(f_top) <= 6
+            and all(seg.get((-4, y)) is not None and seg[(-4, y)].kind == BLOCKED for y in range(0, 5))
+        ):
+            return True
+        return False
+
     def _unexplored_indoor_people_count(self, segment: int) -> int:
         npcs = getattr(self, "_npcs", None)
         if npcs is None or not hasattr(npcs, "map_people"):
@@ -5780,19 +5872,35 @@ class GlobalMap(StrategistArtifact):
                 unconf_n = 0
         if not marks and unconf_n == 0:
             return 0
-        talked_n = sum(1 for m in marks if getattr(m, "talked", "no") != "no")
-        untalked_n = sum(1 for m in marks if getattr(m, "talked", "no") == "no") + unconf_n
+        talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"}
+        talked_n = len(talked_squares)
+        untalked_marks = [
+            m
+            for m in marks
+            if getattr(m, "talked", "no") == "no"
+            and not any(abs(m.square[0] - ts[0]) + abs(m.square[1] - ts[1]) <= 1 for ts in talked_squares)
+        ]
+        untalked_n = len(untalked_marks) + unconf_n
+        if untalked_n == 0:
+            return 0
         cue = (self.parent_entrance_cue(segment) or "").lower()
         name_text = (info.name or "").lower()
-        is_pokecenter = (
-            "pokémon center" in name_text
-            or "pokemon center" in name_text
-            or "pokecenter" in name_text
-            or "pokémon center" in cue
-            or "pokemon center" in cue
+        is_pokecenter_or_mart = any(
+            k in name_text or k in cue
+            for k in ("pokémon center", "pokemon center", "pokecenter", "poké mart", "poke mart", "pokemart")
         )
-        if is_pokecenter and talked_n > 0:
+        if is_pokecenter_or_mart and talked_n > 0:
             return 0
+        reach = self.reachable_cells(segment)
+        frontiers = self.frontier(segment, reachable=reach)
+        doors = self.reachable_door_list(segment, reach)
+        unentered_doors = sum(1 for d in doors if d.get("leads_to") is None)
+        is_gym = "gym" in name_text or "gym" in cue
+        if not frontiers and unentered_doors == 0:
+            if len(doors) == 2 and not is_gym:
+                return 0
+            if is_gym and talked_n >= 2:
+                return 0
         return untalked_n
 
     def branch_exploration(self, from_segment: int, target_segment: int) -> Dict[str, Any]:
@@ -5823,13 +5931,17 @@ class GlobalMap(StrategistArtifact):
             reach = self.reachable_cells(si)
             total_frontiers += len(self.frontier(si, reachable=reach))
             total_untalked += self._unexplored_indoor_people_count(si)
-            for d in self.reachable_door_list(si, reach):
+            s_doors = self.reachable_door_list(si, reach)
+            start_seg_door_count = 0
+            for d in s_doors:
                 leads = d.get("leads_to")
                 if leads is None:
                     total_unentered += 1
                 else:
                     nxt = self.resolve(leads, (0, 0))[0]
                     if nxt == start_seg or not (0 <= nxt < len(self.segments)) or not self.segments[nxt]:
+                        if nxt == start_seg:
+                            start_seg_door_count += 1
                         continue
                     if indoor_root and not self.is_indoor_building_segment(nxt):
                         connects_to_other_area = True
@@ -5837,6 +5949,8 @@ class GlobalMap(StrategistArtifact):
                     if nxt not in seen:
                         seen.add(nxt)
                         queue.append(nxt)
+            if indoor_root and start_seg_door_count >= 2:
+                connects_to_other_area = True
         local_complete = total_frontiers == 0 and total_unentered == 0 and total_untalked == 0
         return {
             "exhausted": local_complete and not connects_to_other_area,

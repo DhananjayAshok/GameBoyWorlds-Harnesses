@@ -200,8 +200,13 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
     recent = list(recent_episodes)
     stale = gmap.episodes_without_new_cells(recent)
     targets, mass = frontier_targets(gmap, local_kinds, blocked_moves=blocked_moves)
+    import re
     here = gmap.info(gmap.segment)
-    lines = [f"You are in the area you named {gmap.place_label()}: {here.description}"] if here.name else []
+    here_desc = here.description or ""
+    if targets and here_desc:
+        here_desc = re.sub(r"\bdead[-\s]+end\s+", "", here_desc, flags=re.IGNORECASE)
+        here_desc = re.sub(r",\s*with\s+no\s+forward\s+exit\b[^.]*", "", here_desc, flags=re.IGNORECASE)
+    lines = [f"You are in the area you named {gmap.place_label()}: {here_desc}"] if here.name else []
     if here.explored is not None and not targets:
         lines.append("You have fully explored this area: no edge of its map is left unexplored.")
     lines += [
@@ -242,8 +247,13 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
         )
         nearest_dist = targets[0].get("path_steps") if targets[0].get("path_steps") is not None else targets[0].get("steps")
         is_indoor_here = gmap.is_indoor_building_segment(gmap.segment) if hasattr(gmap, "is_indoor_building_segment") else (here.kind == "building")
+        is_compact_here = (
+            gmap.is_compact_enclosed_room(gmap.segment)
+            if hasattr(gmap, "is_compact_enclosed_room")
+            else (edge_here <= 10)
+        )
         if is_indoor_here and len(visits_here) <= 1 and len(doors_here) <= 2 and edge_here >= 1:
-            if unentered_here <= 1 and edge_here <= 10 and untalked_here <= 2:
+            if is_compact_here and unentered_here <= 1 and edge_here <= 12 and untalked_here <= 2:
                 lines.append(
                     f"Important: You have just entered this small room/gatehouse at {gmap.pos} "
                     f"({edge_here} reachable unexplored edge square{'s' if edge_here != 1 else ''} remain off screen, nearest at "
@@ -263,7 +273,7 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                     f"counter clerks inside first — do NOT include walking back to the exit door/mat to leave the building in this episode's Task."
                 )
         elif is_indoor_here and unentered_here <= 1 and len(doors_here) <= 2 and 1 <= edge_here <= 16 and nearest_dist is not None and nearest_dist <= 15:
-            if untalked_here <= 2 and edge_here <= 10:
+            if is_compact_here and untalked_here <= 2 and edge_here <= 10:
                 lines.append(
                     f"Important: Only {edge_here} reachable unexplored edge square{'s' if edge_here != 1 else ''} "
                     f"(nearest at ({targets[0]['dx']}, {targets[0]['dy']}), {targets[0]['steps']} steps {targets[0]['sector']}) "

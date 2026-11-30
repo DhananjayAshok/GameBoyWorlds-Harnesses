@@ -242,8 +242,13 @@ def people_lines(gmap: GlobalMap, ordered: List[Any], where: str = "here", maybe
         unentered_here = sum(d.get("leads_to") is None for d in doors_here)
         edge_here = len(gmap.frontier())
         talked_n = sum(m.talked != "no" for m in ordered)
+        is_compact_here = (
+            gmap.is_compact_enclosed_room(gmap.segment)
+            if hasattr(gmap, "is_compact_enclosed_room")
+            else (edge_here <= 10)
+        )
         if unentered_here == 0 and len(doors_here) <= 1 and talked_n == 0:
-            if untalked_n <= 2 and edge_here <= 10:
+            if is_compact_here and untalked_n <= 2 and edge_here <= 12:
                 lines.append(
                     f"Important: You have not spoken to anyone in this room yet ({untalked_n} untalked-to "
                     f"{'person' if untalked_n == 1 else 'people'} here). Before exiting through any doorway/stairs, "

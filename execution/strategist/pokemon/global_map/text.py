@@ -736,7 +736,11 @@ def _unentered_door_cues(
     return ("; " + "; ".join(cues)) if cues else ""
 
 
-def _leads_to_description(gmap: GlobalMap, leads_to: int) -> str:
+def _leads_to_description(
+    gmap: GlobalMap,
+    leads_to: int,
+    door_cells: Optional[List[Cell]] = None,
+) -> str:
     label = gmap.area_label(leads_to)
     branch = gmap.branch_exploration(gmap.segment, leads_to)
     if branch["exhausted"]:
@@ -773,6 +777,27 @@ def _leads_to_description(gmap: GlobalMap, leads_to: int) -> str:
                 d for d in t_doors
                 if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] != cur_seg and d.get("cells")
             ]
+            if len(d_from) == 2 and not d_to and door_cells:
+                c0 = door_cells[0]
+                entry_idx = None
+                for _, a, pa, b, pb in getattr(gmap, "warps", ()):
+                    ra, rpa = gmap.resolve(a, pa)
+                    rb, rpb = gmap.resolve(b, pb)
+                    if ra == cur_seg and rb == target_seg and max(abs(rpa[0] - c0[0]), abs(rpa[1] - c0[1])) <= 2:
+                        for idx, td in enumerate(t_doors):
+                            if any(max(abs(rpb[0] - tc[0]), abs(rpb[1] - tc[1])) <= 2 for tc in td.get("cells", ())):
+                                entry_idx = idx
+                                break
+                    elif rb == cur_seg and ra == target_seg and max(abs(rpb[0] - c0[0]), abs(rpb[1] - c0[1])) <= 2:
+                        for idx, td in enumerate(t_doors):
+                            if any(max(abs(rpa[0] - tc[0]), abs(rpa[1] - tc[1])) <= 2 for tc in td.get("cells", ())):
+                                entry_idx = idx
+                                break
+                    if entry_idx is not None:
+                        break
+                if entry_idx is not None:
+                    d_from = [t_doors[entry_idx]]
+                    d_to = [t_doors[1 - entry_idx]]
             if len(d_from) == 1 and len(d_to) == 1:
                 c_from = d_from[0]["cells"][0]
                 c_to = d_to[0]["cells"][0]
@@ -846,12 +871,12 @@ def door_lines(
         )
         cues = _unentered_door_cues(gmap, door["cells"], ctx=ctx) if leads_to is None else ""
         tier = _door_priority_tier(gmap, leads_to, door["cells"], cues, ctx, gmap.segment)
-        doors.append((tier, abs(dx) + abs(dy), dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues))
+        doors.append((tier, abs(dx) + abs(dy), dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, door["cells"]))
     if not doors:
         return []
     lines = ["Doors and stairs in this area (x = steps to the right, y = steps up, measured from you):"]
-    for _tier, steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues in sorted(doors, key=lambda d: d[:4])[:MAX_DOOR_LINES]:
-        behind = (_leads_to_description(gmap, leads_to)
+    for _tier, steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, d_cells in sorted(doors, key=lambda d: d[:4])[:MAX_DOOR_LINES]:
+        behind = (_leads_to_description(gmap, leads_to, door_cells=d_cells)
                   if leads_to is not None else f"NOT entered yet{cues}")
         leg_note = f" [next on-screen leg: {next_leg}]" if next_leg else ""
         if path_moves:
