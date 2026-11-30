@@ -1490,15 +1490,27 @@ def _is_npc_target_cell(
 ) -> bool:
     if people and target in people:
         label = str(people[target] or "")
-        if not label.startswith("sign:"):
+        lower = label.lower()
+        if not label.startswith("sign:") and not (
+            identified is not None and ("remembered here" in lower or "seen only in part" in lower)
+        ):
             return True
     if identified is not None:
         if _is_onscreen_npc_head_overhang_floor_cell(target, identified):
             return False
+        from execution.perception.pokemon.tiles import normalize_tabletop_tag
+
+        raw_q: Dict[str, str] = {}
+        raw_d: Dict[str, Optional[str]] = {}
         for q in QUARTERS:
             tile = identified.get((target[0], target[1], q))
-            if tile is not None and getattr(tile, "tag", None) == "npc":
-                return True
+            if tile is not None:
+                desc = getattr(tile, "description", None)
+                raw_q[q] = normalize_tabletop_tag(tile.tag, desc, getattr(tile, "image", None))
+                raw_d[q] = desc
+        filt_q = filter_cell_npc_quarter_tags(raw_q, raw_d) if raw_q else {}
+        if "npc" in filt_q.values():
+            return True
     return identified is None and people is None
 
 
@@ -1518,7 +1530,7 @@ APPROACH_SIDE_TO_FACING = {
 APPROACH_DIRECTION_CLAUSE_PATTERN = re.compile(
     r"(?:"
     r"\bfrom\s+(?:the\s+|directly\s+|its\s+)*(?:behind\s*\(\s*)?(north|south|east|west|left|right|above|below|top|bottom)(?:\s+or\s+(north|south|east|west|left|right|above|below|top|bottom))?"
-    r"|\b(?:on|to)\s+(?:the\s+|its\s+)+(north|south|east|west|left|right|top|bottom)\s+side\b"
+    r"|\b(?:on|to)\s+its\s+(north|south|east|west|left|right|top|bottom)\s+side\b"
     r"|\bstand(?:ing)?\s+(?:directly\s+)?(north|south|east|west|left|right|above|below)\s+of\b"
     r"|\bfacing\s+(up|down|left|right|north|south|east|west)\b"
     r")",
@@ -1610,16 +1622,27 @@ def is_empty_walkable_cell_for_interaction(
     if _is_npc_target_cell(cell, identified, people):
         return False
     if people and cell in people:
-        return False
+        lower = str(people[cell] or "").lower()
+        if not (identified is not None and ("remembered here" in lower or "seen only in part" in lower)):
+            return False
     if is_bottom_edge_overhang_only_cell(cell, identified=identified, global_map=global_map):
         return False
     if cell in warp_cells(identified, global_map):
         return False
     if identified is not None:
+        from execution.perception.pokemon.tiles import filter_cell_warp_quarter_tags, normalize_tabletop_tag
+
         overhang_floor = _is_onscreen_npc_head_overhang_floor_cell(cell, identified)
+        raw_q: Dict[str, str] = {}
+        raw_d: Dict[str, Optional[str]] = {}
         for q in QUARTERS:
             tile = identified.get((cell[0], cell[1], q))
-            tag = getattr(tile, "tag", None) if tile is not None else None
+            if tile is not None:
+                desc = getattr(tile, "description", None)
+                raw_q[q] = normalize_tabletop_tag(tile.tag, desc, getattr(tile, "image", None))
+                raw_d[q] = desc
+        filt_q = filter_cell_warp_quarter_tags(raw_q, raw_d) if raw_q else {}
+        for q, tag in filt_q.items():
             if overhang_floor and tag == "npc" and q in ("bottom_left", "bottom_right"):
                 continue
             if tag in (

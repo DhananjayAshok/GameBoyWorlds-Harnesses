@@ -601,6 +601,21 @@ class NPCRegistry(StrategistArtifact):
         _, rpos_now = gmap.resolve(gmap.segment, pos)
         resolved_live = {gmap.resolve(gmap.segment, sq)[1] for sq in live_squares}
         masked_cells = {key[:2] for key in TileRecognizer.overlay_tile_keys(frame)}
+        for m_key, m_entry in list(self.maybe_squares.items()):
+            if gmap.resolve(*m_key) == (rseg_now, rpos_now) and m_entry.verdict is None:
+                m_entry.verdict, m_entry.crop = "nothing", None
+        if (gmap.segment, pos) in self.tagged_squares:
+            self.tagged_squares[(gmap.segment, pos)] = False
+        if (rseg_now, rpos_now) in self.tagged_squares:
+            self.tagged_squares[(rseg_now, rpos_now)] = False
+        live_npc_ids = set(self._live.values())
+        for npc in self.live_npcs():
+            if npc.id in live_npc_ids or npc.conversations:
+                continue
+            if any(self.place(gmap, s) == (rseg_now, rpos_now) for s in npc.sightings):
+                rem_sightings = [s for s in npc.sightings if self.place(gmap, s) != (rseg_now, rpos_now)]
+                if rem_sightings:
+                    npc.sightings = rem_sightings
         for x in range(LEFT_COL, LEFT_COL + 10):
             for y in range(TOP_ROW - 8, TOP_ROW + 1):
                 rel = (x, y)
@@ -2814,7 +2829,17 @@ class NPCRegistry(StrategistArtifact):
             is_stationary = not mark.earlier or mark.kind == "trainer"
             if not mark.on_screen and is_stationary and cell not in people:
                 if self.in_view(gmap, mark.square) and self._episode - mark.last_seen[0] <= STALE_MARK_EPISODES:
-                    has_adj_live = any(_manhattan(cell, p_cell) <= 1 for p_cell in people)
+                    has_adj_live = any(_manhattan(cell, p_cell) <= 1 for p_cell in people) or bool(
+                        self._free_identified
+                        and any(
+                            (cell[0] + dx, cell[1] + dy) != (0, 0)
+                            and any(
+                                getattr(self._free_identified.get((cell[0] + dx, cell[1] + dy, q)), "tag", None) == "npc"
+                                for q in ("top_left", "top_right", "bottom_left", "bottom_right")
+                            )
+                            for dx, dy in ((0, 1), (0, -1), (-1, 0), (1, 0))
+                        )
+                    )
                     live_cell_has_npc_or_unk = bool(
                         self._free_identified
                         and any(

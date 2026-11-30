@@ -379,6 +379,40 @@ def is_overworld_item_ball_quarter(
     )
 
 
+def is_round_stool_quarter(image: Optional[np.ndarray]) -> bool:
+    if image is None or getattr(image, "size", 0) == 0:
+        return False
+    arr = np.squeeze(np.asarray(image))
+    if arr.shape != (8, 8):
+        return False
+    vals, inv = np.unique(arr, return_inverse=True)
+    if len(vals) != 4 or int(vals[0]) != 0 or int(vals[-1]) < 240:
+        return False
+    q = inv.reshape(8, 8)
+    for cand in (q, q[:, ::-1]):
+        if (
+            bool(np.all(cand[0:2, :] >= 2))
+            and tuple(int(v) for v in cand[2, 4:8]) == (0, 0, 0, 0)
+            and bool(np.all(cand[2, :4] >= 2))
+            and tuple(int(v) for v in cand[3, 3:8]) == (0, 1, 2, 2, 2)
+            and all(tuple(int(v) for v in cand[r, 2:8]) == (0, 1, 2, 2, 2, 2) for r in (4, 5, 6))
+            and tuple(int(v) for v in cand[7, 2:8]) == (0, 1, 1, 2, 2, 2)
+        ):
+            return True
+        if (
+            tuple(int(v) for v in cand[0, 2:8]) == (0, 1, 1, 1, 1, 1)
+            and tuple(int(v) for v in cand[1, 3:8]) == (0, 1, 1, 1, 1)
+            and tuple(int(v) for v in cand[2, 4:8]) == (0, 0, 0, 0)
+            and tuple(int(v) for v in cand[3, 4:8]) == (0, 3, 0, 2)
+            and tuple(int(v) for v in cand[4, 3:8]) == (0, 3, 3, 0, 3)
+            and tuple(int(v) for v in cand[5, 3:8]) == (0, 3, 3, 3, 1)
+            and tuple(int(v) for v in cand[6, 4:8]) == (0, 3, 3, 3)
+            and tuple(int(v) for v in cand[7, 5:8]) == (0, 0, 0)
+        ):
+            return True
+    return False
+
+
 def is_plain_tabletop_quarter(
     tag: str, description: Optional[str], image: Optional[np.ndarray] = None
 ) -> bool:
@@ -410,6 +444,8 @@ def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional
         return "entrance"
     if is_fruit_tree_quarter(image):
         return "obstacle"
+    if is_round_stool_quarter(image):
+        return "ground decoration"
     if is_indoor_floor_ladder_quarter(tag, description, image):
         return "staircase"
     if is_overworld_item_ball_quarter(tag, description, image):
@@ -1089,6 +1125,8 @@ class TileRecognizer(StrategistArtifact):
                 tile.description = "hole in the wall"
             elif is_fruit_tree_quarter(img):
                 tile.description = "fruit-bearing tree"
+            elif is_round_stool_quarter(img):
+                tile.description = "round stool on the floor"
             elif tile.tag == "sign" and new_tag == "staircase":
                 tile.description = "indoor floor ladder"
             elif tile.tag == "interactable object" and new_tag == "obstacle" and is_plain_tabletop_quarter(tile.tag, tile.description, img):
@@ -1109,6 +1147,8 @@ class TileRecognizer(StrategistArtifact):
                 tile.description = "hole in the wall"
             elif is_fruit_tree_quarter(img):
                 tile.description = "fruit-bearing tree"
+            elif is_round_stool_quarter(img):
+                tile.description = "round stool on the floor"
             elif tile.tag == "sign" and new_tag == "staircase":
                 tile.description = "indoor floor ladder"
             elif tile.tag == "interactable object" and new_tag == "obstacle" and is_plain_tabletop_quarter(tile.tag, tile.description, img):

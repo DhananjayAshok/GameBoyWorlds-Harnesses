@@ -1652,12 +1652,15 @@ class GlobalMap(StrategistArtifact):
                 if can_learn_walkable and old.kind == BLOCKED:
                     self._learn_walkable(old)
                 continue
-            if (x, y) == (0, 1) and kind == WALKABLE:
-                if old.kind == WALKABLE:
-                    # keep clean ground hashes/pixels at (0, 1) rather than overwriting with the player's cap overhang
-                    continue
-                if old.hashes and len(set(old.hashes)) == 1 and None not in old.hashes:
-                    old.kind, old.tags = kind, tags
+            if (x, y) == (0, 1):
+                if kind == WALKABLE:
+                    if old.kind == WALKABLE:
+                        # keep clean ground hashes/pixels at (0, 1) rather than overwriting with the player's cap overhang
+                        continue
+                    if old.hashes and len(set(old.hashes)) == 1 and None not in old.hashes:
+                        old.kind, old.tags = kind, tags
+                        continue
+                elif old.kind == WALKABLE and self.visits[self.segment].get(g, 0) > 0 and g not in seg_blocked:
                     continue
             if (
                 old.kind == WALKABLE
