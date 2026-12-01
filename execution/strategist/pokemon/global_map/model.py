@@ -6549,7 +6549,7 @@ class GlobalMap(StrategistArtifact):
         w_ymin, w_ymax = min(g[1] for g in walk_cells), max(g[1] for g in walk_cells)
         w_width = w_xmax - w_xmin + 1
         w_height = w_ymax - w_ymin + 1
-        if w_width > 10 or w_height > 8:
+        if w_width > 12 or w_height > 8:
             return False
         f_cells = self.frontier(si, reachable=set(), ignore_npcs=True)
         if len(f_cells) > 12:

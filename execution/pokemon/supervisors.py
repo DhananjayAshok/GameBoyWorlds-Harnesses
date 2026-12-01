@@ -3167,7 +3167,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
         hp = read_battle_hud_hp(frame) if frame is not None else None
         if hp is None:
             hp = self._last_seen_battle_hp
+        if hp is None and getattr(self, "party_state", None) is not None:
+            hp = getattr(self.party_state, "last_battle_hp", None)
         if hp is None:
+            if (
+                not self._battles_lost()
+                and getattr(self, "party_state", None) is not None
+                and getattr(self.party_state, "fought_since_heal", 0) <= 0
+            ):
+                return True
             return False
         cur_hp, max_hp = hp
         return cur_hp > 0 and max_hp > 0 and (cur_hp * 2 > max_hp)
@@ -4059,6 +4067,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
             r"\b(?:heal|pok[eé]mon\s+center|nurse)\b",
             self._task or "",
             re.IGNORECASE,
+        ) or (
+            re.search(r"\b(?:buy|purchase|sell|shop|mart)\b", self._task or "", re.IGNORECASE)
+            and not re.search(
+                r"\b(?:everyone|all\s+(?:the\s+)?(?:people|occupants|residents|customers|shoppers)|customers?|shoppers?|patrons?)\b",
+                self._task or "",
+                re.IGNORECASE,
+            )
         ):
             return False
         gmap = self._global_map()
@@ -5115,11 +5130,14 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 return None
         raw_context = f"{self._task or ''} {self._guidance or ''} {subgoal or ''}"
         if re.search(
-            r"\b(?:buy|purchase|sell|shop|mart|heal|nurse|pc|computer|deposit|withdraw|trade|teach|taught|learn)\b",
+            r"\b(?:heal|nurse|pc|computer|deposit|withdraw|trade|teach|taught|learn)\b",
             raw_context,
             re.IGNORECASE,
         ):
             return None
+        is_shop_context = bool(
+            re.search(r"\b(?:buy|purchase|sell|shop|mart)\b", raw_context, re.IGNORECASE)
+        )
         gmap = self._global_map()
         if gmap is None or before_place is None or after_place is None or self._start_place is None:
             return None
@@ -5142,6 +5160,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return None
         if action == "Interact" and b_seg != a_seg:
             return None
+        if is_shop_context and not (action == "MoveTo" and b_seg != a_seg):
+            return None
 
         after_frame = self._current_frame()
         if self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
@@ -5161,14 +5181,66 @@ class PokemonPlayThroughSupervisor(Supervisor):
         new_idx = subgoal_index
         if action == "MoveTo" and b_seg != a_seg:
             if not re.search(
-                r"\b(?:enter(?:ed|ing)?|step(?:ped|ping)?\s+(?:into|through|inside)|inside\s+the\s+(?:cabin|room|building|house)|door(?:way)?)\b",
+                r"\b(?:enter(?:ed|ing)?|step(?:ped|ping)?\s+(?:into|through|inside)|inside\s+the\s+(?:cabin|room|building|house|shop|mart)|door(?:way)?)\b",
                 subgoal or "",
                 re.IGNORECASE,
             ):
                 return None
             if not self.plan or subgoal_index + 1 >= len(self.plan):
                 return None
-            if not self._is_compact_room_exploration_subgoal(self.plan[subgoal_index + 1]):
+            next_sg = self.plan[subgoal_index + 1] or ""
+            if is_shop_context or re.search(r"\b(?:clerk|counter|shop\s+menu)\b", next_sg, re.IGNORECASE):
+                if not re.search(
+                    r"\b(?:talk(?:ed|ing)?|speak(?:ing)?|spoke|interact(?:ed|ing)?|clerk|counter|open(?:ed)?\s+the\s+shop\s+menu)\b",
+                    next_sg,
+                    re.IGNORECASE,
+                ):
+                    return None
+                new_idx = subgoal_index + 1
+                clerk_candidates: List[Tuple[int, int, Tuple[int, int]]] = []
+                npc_screen_cells: set = {
+                    c for c, lbl in after_people.items()
+                    if c != (0, 0) and in_bounds(c) and not str(lbl or "").startswith("sign:")
+                }
+                for (ix, iy, _), tile in (after_identified or {}).items():
+                    if (ix, iy) != (0, 0) and in_bounds((ix, iy)) and getattr(tile, "tag", None) == "npc":
+                        npc_screen_cells.add((ix, iy))
+                for p_cell in sorted(npc_screen_cells):
+                    p_goals = approach_cells(after_kinds, p_cell, identified=after_identified, people=after_people)
+                    if not p_goals:
+                        continue
+                    across_counter = int(
+                        any(abs(g[0] - p_cell[0]) + abs(g[1] - p_cell[1]) == 2 for g in p_goals)
+                    )
+                    desc_blob = " ".join(
+                        str(getattr((after_identified or {}).get((p_cell[0], p_cell[1], q)), "description", "") or "")
+                        for q in ("top_left", "top_right", "bottom_left", "bottom_right")
+                    ).lower()
+                    is_clerk_desc = int("clerk" in desc_blob or "counter" in desc_blob)
+                    if not across_counter and not is_clerk_desc:
+                        continue
+                    if (0, 0) in p_goals:
+                        path_len = 0
+                    else:
+                        sp_c = shortest_path(after_kinds, (0, 0), p_goals, people=after_people)
+                        if sp_c is None:
+                            continue
+                        path_len = len(sp_c)
+                    clerk_candidates.append((-(across_counter + is_clerk_desc), path_len, p_cell))
+                if not clerk_candidates:
+                    return None
+                clerk_candidates.sort()
+                _, _, rel_clerk = clerk_candidates[0]
+                summary = (
+                    f"The player stepped through the doorway into the compact shop room (area #{a_seg} at {a_pos}); "
+                    f"the shop clerk behind the counter is visible at {rel_clerk}."
+                )
+                next_reasoning = (
+                    f"Inside the shop at {a_pos}, the counter clerk is visible and reachable at {rel_clerk}; "
+                    f"interacting with the clerk will walk up to the counter and open the shop menu."
+                )
+                return summary, ("Interact", f"shop clerk behind the counter at {rel_clerk}"), next_reasoning, new_idx, False
+            if not self._is_compact_room_exploration_subgoal(next_sg):
                 return None
             new_idx = subgoal_index + 1
         else:

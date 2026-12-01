@@ -304,7 +304,7 @@ def settle_overworld_free_roam(
             ):
                 return state, 0, False
         env_dialogue_settled = getattr(env, "_last_dialogue_settled_step", None)
-        if cur_step == env_dialogue_settled:
+        if cur_step == env_dialogue_settled and settle_wait <= INTERACT_SETTLE_WAIT:
             settle_wait = min(settle_wait, 1)
 
     waited = 0
@@ -532,13 +532,43 @@ class InteractionExecutor(PolicyExecutor):
 
     def _task_may_trigger_battle(self) -> bool:
         raw = " ".join(part for part in (self._task, self._subgoal, self._episode_task, self._guidance) if part)
-        return bool(
-            re.search(
-                r"\b(?:battle|challenge|defeat|fight|beat|confront|trainer|leader|gym|grunt|executive|boss|rival|champion|tree|obstacle|use\s+(?:the\s+)?[a-z0-9_-]+\s+on|block(?:ing|s)?\s+the\s+(?:path|road|way|passage))\b",
-                raw,
-                re.IGNORECASE,
-            )
-        )
+        if re.search(
+            r"\b(?:battle|challenge|defeat|fight|beat|confront|trainer|leader|gym|grunt|executive|boss|rival|champion|tree|obstacle|use\s+(?:the\s+)?[a-z0-9_-]+\s+on|block(?:ing|s)?\s+the\s+(?:path|road|way|passage))\b",
+            raw,
+            re.IGNORECASE,
+        ):
+            return True
+        local_target = " ".join(part for part in (self._task, self._subgoal) if part)
+        if re.search(
+            r"\b(?:sign(?:post)?|bookshelf|bookcase|shelf|statue|trash(?:\s*can)?|bin|poster|map|painting|picture|tv|television|stove|sink|fridge|refrigerator|pc|computer|machine|clock|radio|bed|plant|diary|journal|notebook|clipboard|item(?:\s+ball)?|poke\s*ball|pok[eé]\s*ball|potion)\b",
+            local_target,
+            re.IGNORECASE,
+        ) and not re.search(
+            r"\b(?:person|people|npc|man|woman|boy|girl|figure|someone|occupant|resident|stranger|trainer|rival|leader|guard|sailor|fisherman|lass|youngster|scientist|burglar|hiker|grunt|executive|elder|monk|sage|medium|kimono|dancer|gentleman|beauty|swimmer|blackbelt|camper|picnicker|bug\s+catcher|rocket|brother|sister|captain|master|clerk|nurse|receptionist)\b",
+            local_target,
+            re.IGNORECASE,
+        ):
+            return False
+        if re.search(
+            r"\b(?:person|people|npc|man|woman|boy|girl|figure|someone|occupant|resident|stranger|trainer|rival|leader|guard|sailor|fisherman|lass|youngster|scientist|burglar|hiker|grunt|executive|elder|monk|sage|medium|kimono|dancer|gentleman|beauty|swimmer|blackbelt|camper|picnicker|bug\s+catcher|rocket|brother|sister|captain|master|clerk|nurse|receptionist|talk(?:ed|ing)?\s+to|speak(?:ing)?\s+(?:to|with)|spoke\s+(?:to|with))\b",
+            local_target,
+            re.IGNORECASE,
+        ):
+            return True
+        adj_dir = getattr(self, "_last_interact_direction", None) or getattr(self._env, "facing", None)
+        if adj_dir in DIRECTIONS:
+            dx, dy = DIRECTIONS[adj_dir]
+            people = None
+            if callable(self.people_fn):
+                try:
+                    people = self.people_fn()
+                except Exception:  # noqa: BLE001
+                    people = None
+            for dist in (1, 2):
+                cell = (dx * dist, dy * dist)
+                if _is_npc_target_cell(cell, self.identified, people):
+                    return True
+        return False
 
     def _combined_task_context(self) -> str:
         return " ".join(
@@ -1714,11 +1744,13 @@ class InteractionExecutor(PolicyExecutor):
             if state == AgentState.IN_BATTLE or is_battle_screen(cur_frame):
                 break
             if state == AgentState.IN_DIALOGUE:
+                rec_len_before = len(records)
                 self._clear_interaction_dialogue(records)
                 if self._last_terminated or self._last_truncated:
                     break
                 if (
-                    self._agent_state() == AgentState.FREE_ROAM
+                    len(records) == rec_len_before
+                    and self._agent_state() == AgentState.FREE_ROAM
                     and not self._has_interaction_overlay()
                     and not is_battle_screen(self._current_frame())
                 ):
@@ -3255,9 +3287,20 @@ Location: <(x, y) or Not Found>
             interrupted = self._check_post_settle_interruption(state, f"after warping at {target}")
             if interrupted is not None:
                 return interrupted
-            self.report.termination_reason = "left_screen"
-            self.report.notes = f"Walked to {target} and stepped off the screen {direction}"
-            return MOVE_OK
+            settled_after_warp = self._current_map_place()
+            if (
+                before_walk_place is None
+                or settled_after_warp is None
+                or settled_after_warp[0] != before_walk_place[0]
+                or settled_after_warp[1] != before_walk_place[1]
+                or self._displacement != (0, 0)
+            ):
+                self.report.termination_reason = "left_screen"
+                self.report.notes = f"Walked to {target} and stepped off the screen {direction}"
+                return MOVE_OK
+            if self._steps_taken == 0:
+                self._record_empirical_block(direction)
+                return self._fail(MOVE_BLOCKED, "move_blocked", f"Blocked moving {direction} toward {target}")
         after_walk_frame = self._get_state()["core"]["current_frame"]
         scrolled_to_edge = self._steps_taken > 0 and (
             self._screen_scrolled_along(initial_frame, after_walk_frame, direction)
@@ -3392,6 +3435,16 @@ Location: <(x, y) or Not Found>
         interrupted = self._check_post_settle_interruption(state, f"after stepping {direction} from {target}")
         if interrupted is not None:
             return interrupted
+        final_place = self._current_map_place()
+        if (
+            self._steps_taken == 0
+            and self._displacement == (0, 0)
+            and before_walk_place is not None
+            and final_place == before_walk_place
+            and not self._screen_scrolled_along(initial_frame, self._get_state()["core"]["current_frame"], direction)
+        ):
+            self._record_empirical_block(direction)
+            return self._fail(MOVE_BLOCKED, "move_blocked", f"Blocked at {target} moving {direction}")
         self.report.termination_reason = "left_screen"
         self.report.notes = f"Walked to {target} and stepped off the screen {direction}"
         return MOVE_OK
@@ -4873,16 +4926,24 @@ Press: <one of up, down, left, right, confirm, back>
         if not (is_battle_command_menu(cur_frame) or is_move_selection_screen(cur_frame)):
             return None
         primary_task = ((self._task or "").split("\nYour battle tips:", 1)[0]).strip()
+        primary_flee_clause = re.sub(r"\([^)]*\)", " ", primary_task)
+        primary_flee_clause = re.split(
+            r"\b(?:or\s+(?:defeat|fight|attack|knock\s+out|use)\b|if\s+(?:you\s+cannot|unable\s+to)\s+(?:run|flee|escape)\b)",
+            primary_flee_clause,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0].strip()
         if (
             not self._cannot_escape_battle
             and re.search(
-                r"^run\s+away\s+from\s+the\s+wild\b|\bflee\s+from\s+(?:this\s+|the\s+)?wild\b",
-                primary_task,
+                r"^(?:always\s+|immediately\s+|simply\s+)?(?:run(?:\s+away)?|flee|escape)\s+from\s+(?:this\s+|the\s+|any\s+)?wild\b"
+                r"|\b(?:run(?:\s+away)?|flee)\s+from\s+(?:this\s+|the\s+|any\s+)?wild\b",
+                primary_flee_clause,
                 re.IGNORECASE,
             )
             and not re.search(
                 r"\b(?:catch|capture|defeat|fight|attack|train|grind)\b",
-                primary_task,
+                primary_flee_clause,
                 re.IGNORECASE,
             )
         ):
