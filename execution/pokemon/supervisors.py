@@ -4286,8 +4286,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 priority = 0
             elif is_sole_outgoing_connector_door or (leads_to is None and subgoal_targets_unentered_warp):
                 priority = 1
-            elif task_door_coord_matched or leads_to is None:
-                priority = 2
+            elif leads_to is None:
+                priority = 1 if task_door_coord_matched else 2
             else:
                 try:
                     label = self._normalize_ascii_text(gmap.area_label(leads_to))
@@ -4306,6 +4306,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     ] or primary_words
                     is_pass_by_only = bool(
                         specific_words
+                        and not task_door_coord_matched
                         and re.search(
                             r"\b(?:past|beyond|from|outside|after|avoid(?:ing)?|do\s+not\s+(?:re-?)?enter)\s+(?:the\s+)?"
                             + r"(?:\w+\s+){0,3}"
@@ -4325,16 +4326,23 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     )
                     if is_pass_by_only:
                         continue
-                    if primary_words and all(w in subgoal_and_task for w in primary_words):
+                    if (primary_words and all(w in subgoal_and_task for w in primary_words)) or (
+                        task_door_coord_matched
+                        and (
+                            len(active_task_coords - completed_prior_coords) == 1
+                            or (specific_words and all(w in subgoal_and_task for w in specific_words))
+                        )
+                    ):
                         priority = 1
-                    elif primary_words and any(w in subgoal_and_task for w in primary_words):
+                    elif task_door_coord_matched or (primary_words and any(w in subgoal_and_task for w in primary_words)):
                         priority = 2
                     elif all_words and any(w in combined for w in all_words):
                         priority = 3
                     elif any(k in combined for k in ("gatehouse", "door", "entrance", "exit", "route", "town", "city")):
                         priority = 3
                 except Exception:  # noqa: BLE001
-                    pass
+                    if task_door_coord_matched:
+                        priority = 2
             if priority >= 4:
                 continue
             if (dx, dy) == (0, 0):
