@@ -1683,11 +1683,14 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if self._active_pokemon_status:
             if self._status_heal_bag_empty:
                 status_note = (
-                    f" [status: {self._active_pokemon_status} — bag was already checked and has NO Antidote or "
-                    f"status-curing item; do NOT ask for an Antidote in the menu]"
+                    f" [status: {self._active_pokemon_status} — bag was already checked and has NO status-curing item "
+                    f"for {self._active_pokemon_status}; do NOT ask for a status-healing item in the menu]"
                 )
             else:
-                status_note = f" [status: {self._active_pokemon_status}]"
+                status_note = (
+                    f" [status: {self._active_pokemon_status} — cure {self._active_pokemon_status} with a status-healing item "
+                    f"from the ITEM/PACK menu before trainer battles]"
+                )
         if self._last_seen_battle_hp is not None:
             cur_hp, max_hp = self._last_seen_battle_hp
             low = cur_hp * 2 <= max_hp
@@ -1697,10 +1700,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if self._healing_bag_empty else ""
             )
             if low and not self._healing_bag_empty:
+                cure_clause = (
+                    f" and a status-healing item to cure {self._active_pokemon_status}"
+                    if (self._active_pokemon_status and not self._status_heal_bag_empty)
+                    else ""
+                )
                 lines.append(
                     f"Active Pokemon last seen battle HP: {cur_hp}/{max_hp} HP{status_note} (LOW — at or below 50% max HP; "
                     f"before walking further along a route/cave or talking to a trainer, use Menu(open the ITEM menu "
-                    f"and use a Potion to heal your active Pokemon, then close the menu) first)."
+                    f"and use a Potion{cure_clause} to heal your active Pokemon, then close the menu) first)."
                 )
             elif low and self._healing_bag_empty:
                 lines.append(

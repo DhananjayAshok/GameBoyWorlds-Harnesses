@@ -7540,10 +7540,10 @@ Press: <one of up, down, left, right, confirm, back>
                 not self._bag_scrolled_in_opening
                 and cursor_idx == 0
                 and bool(items)
+                and has_more
                 and (
                     not self._seen_bag_items
-                    or items[0] not in self._seen_bag_items
-                    or self._seen_bag_items.index(items[0]) == 0
+                    or (items[0] in self._seen_bag_items and self._seen_bag_items.index(items[0]) == 0)
                 )
             ):
                 self._saw_bag_top = True
@@ -7629,6 +7629,24 @@ Press: <one of up, down, left, right, confirm, back>
             flags=re.IGNORECASE,
         )
 
+    def _active_status_for_bag_heal(self) -> Optional[str]:
+        if self._saw_status_cure_effect():
+            return None
+        if self._party_state is not None and self._party_state.active_pokemon_status:
+            return self._party_state.active_pokemon_status
+        clause_up = self._task_bag_clause().upper()
+        if "PARALYZ" in clause_up or "PARLYZ" in clause_up:
+            return "PAR"
+        if "POISON" in clause_up or "ANTIDOTE" in clause_up:
+            return "PSN"
+        if "BURN" in clause_up:
+            return "BRN"
+        if "SLEEP" in clause_up or "ASLEEP" in clause_up or "AWAKENING" in clause_up:
+            return "SLP"
+        if "FREEZ" in clause_up or "FROZEN" in clause_up or "ICE HEAL" in clause_up:
+            return "FRZ"
+        return None
+
     def _bag_target_matches(self, item_name: Optional[str]) -> bool:
         if not item_name or item_name == "CANCEL" or item_name in self._confirmed_bag_items:
             return False
@@ -7636,21 +7654,44 @@ Press: <one of up, down, left, right, confirm, back>
         if len(up) < 2:
             return False
         clause_up = self._task_bag_clause().upper()
-        if re.search(r"\b" + re.escape(up) + r"S?\b", clause_up):
-            return True
-        if self._task_wants_status_heal() and is_status_heal_item_name(up):
-            return True
-        if (
+        active_st = self._active_status_for_bag_heal()
+        wants_hp_heal = bool(
             re.search(r"\b(?:heal|restore\s+hp|potion)\b", clause_up, re.IGNORECASE)
             and not re.search(r"\bhp\s+up\b", clause_up, re.IGNORECASE)
-            and is_healing_item_name(up)
-        ):
+        )
+        if active_st and (wants_hp_heal or self._task_wants_status_heal()):
+            if is_status_heal_item_for_status(up, active_st):
+                return True
+        elif self._task_wants_status_heal() and not self._saw_status_cure_effect() and is_status_heal_item_name(up):
+            return True
+        if is_healing_item_name(up):
+            last_hp = self._last_seen_party_hp() or (
+                self._party_state.last_battle_hp if self._party_state is not None else None
+            )
+            if last_hp is not None and last_hp[1] > 0:
+                deficit = last_hp[1] - last_hp[0]
+                if deficit <= 0:
+                    return False
+                if any(is_healing_item_name(c) for c in self._confirmed_bag_items):
+                    restore_amt = healing_item_restore_amount(up, last_hp[1]) or 20
+                    if last_hp[0] * 4 >= last_hp[1] * 3 and restore_amt > deficit * 2:
+                        return False
+            if re.search(r"\b" + re.escape(up) + r"S?\b", clause_up) or wants_hp_heal:
+                return True
+            return False
+        if re.search(r"\b" + re.escape(up) + r"S?\b", clause_up):
+            if is_status_heal_item_name(up) and self._saw_status_cure_effect():
+                return False
             return True
         return False
 
     def _seen_status_heal_item(self) -> bool:
+        active_st = self._active_status_for_bag_heal()
         for item in self._seen_bag_items:
-            if is_status_heal_item_name(item):
+            if active_st:
+                if is_status_heal_item_for_status(item, active_st):
+                    return True
+            elif is_status_heal_item_name(item):
                 return True
         return False
 
@@ -7921,6 +7962,15 @@ Press: <one of up, down, left, right, confirm, back>
         if not self._task_allows_party_item_use(selected_item):
             return auto_steps
         cur_frame = self._get_state()["core"]["current_frame"]
+        if is_pack_screen(cur_frame) and not is_item_use_subbox_screen(cur_frame) and not is_pack_item_list_screen(cur_frame):
+            for _ in range(3):
+                if self._last_terminated or self._last_truncated:
+                    return auto_steps
+                wait_rec = self._take_action(WaitAction)
+                drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+                cur_frame = self._get_state()["core"]["current_frame"]
+                if is_item_use_subbox_screen(cur_frame) or is_party_menu_screen(cur_frame):
+                    break
         if is_item_use_subbox_screen(cur_frame):
             if self._current_call is None:
                 self._begin_scripted(f"confirm USE on {selected_item}")
@@ -7930,12 +7980,21 @@ Press: <one of up, down, left, right, confirm, back>
             if self._last_terminated or self._last_truncated:
                 return auto_steps
             cur_frame = self._get_state()["core"]["current_frame"]
+            for _ in range(6):
+                if self._last_terminated or self._last_truncated:
+                    return auto_steps
+                if is_party_menu_screen(cur_frame) or is_pack_item_list_screen(cur_frame) or is_gen1_item_list_screen(cur_frame):
+                    break
+                wait_rec = self._take_action(WaitAction)
+                drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+                cur_frame = self._get_state()["core"]["current_frame"]
         if is_party_menu_selection_screen(cur_frame):
             members = read_party_menu_members(cur_frame)
             cursor_slot = read_party_menu_cursor_slot(cur_frame)
             if self._party_slot_matches_task(selected_item, members, cursor_slot):
                 if self._current_call is None:
                     self._begin_scripted(f"apply {selected_item} to party Pokemon")
+                pre_st = read_party_menu_status(cur_frame)
                 target_rec = self._take_action(MenuAction, menu_action="confirm")
                 drop_prefix_crops(captured_dialogue_crops([target_rec]), self.dialogue_crops)
                 target_name = (
@@ -7950,6 +8009,30 @@ Press: <one of up, down, left, right, confirm, back>
                 if self._should_settle_menu_dialogue(cur_frame, after_target, "confirm"):
                     self._settle_menu_dialogue()
                     auto_steps.append("settled effect dialogue")
+                if self._last_terminated or self._last_truncated:
+                    return auto_steps
+                settled_fr = self._get_state()["core"]["current_frame"]
+                for _ in range(6):
+                    if self._last_terminated or self._last_truncated:
+                        return auto_steps
+                    if (
+                        is_pack_item_list_screen(settled_fr)
+                        or is_gen1_item_list_screen(settled_fr)
+                        or is_party_menu_screen(settled_fr)
+                        or self._effective_menu_state(settled_fr) != AgentState.IN_MENU
+                    ):
+                        break
+                    wait_rec = self._take_action(WaitAction)
+                    drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+                    settled_fr = self._get_state()["core"]["current_frame"]
+                if (
+                    is_status_heal_item_name(selected_item)
+                    and not is_healing_item_name(selected_item)
+                    and "settled effect dialogue" in auto_steps
+                    and self._party_state is not None
+                    and is_status_heal_item_for_status(selected_item, pre_st or self._party_state.active_pokemon_status)
+                ):
+                    self._party_state.record_status("")
         return auto_steps
 
     def _task_allows_tm_hm_use(self) -> bool:
@@ -8640,90 +8723,135 @@ Press: <one of up, down, left, right, confirm, back>
     def _auto_scroll_bag_for_status_item(self) -> None:
         if self._task_wants_tm_hm_pocket() and self._task_wants_move_teaching():
             return
-        frame = self._get_state()["core"]["current_frame"]
-        info = self._scan_bag_frame(frame)
-        if info is None:
-            return
-        confirmed_count = len(self._confirmed_bag_items)
-        if self._last_auto_scrolled_confirmed_count == confirmed_count:
-            return
-        if confirmed_count > 0 and not any(self._bag_target_matches(it) for it in self._seen_bag_items):
-            self._last_auto_scrolled_confirmed_count = confirmed_count
-            return
-        self._last_auto_scrolled_confirmed_count = confirmed_count
-        if self._current_call is None:
-            self._begin_scripted("scroll bag to find target item")
-
-        for _ in range(24):
+        for _ in range(3):
             if self._last_terminated or self._last_truncated:
                 return
-            cur_frame = self._get_state()["core"]["current_frame"]
-            cur_info = self._scan_bag_frame(cur_frame)
-            if cur_info is None:
-                break
-            vis_items, has_more = cur_info
-            cursor_row = read_bag_cursor_row(cur_frame, tracked_index=self._bag_cursor_idx)
-            vis_targets = [it for it in vis_items if self._bag_target_matches(it)]
-            if vis_targets:
-                target = vis_targets[0]
-                if cursor_row == target:
+            frame = self._get_state()["core"]["current_frame"]
+            info = self._scan_bag_frame(frame)
+            if info is None:
+                return
+            confirmed_count = len(self._confirmed_bag_items)
+            if self._last_auto_scrolled_confirmed_count == confirmed_count:
+                return
+            if confirmed_count > 0 and not any(self._bag_target_matches(it) for it in self._seen_bag_items):
+                self._last_auto_scrolled_confirmed_count = confirmed_count
+                return
+            self._last_auto_scrolled_confirmed_count = confirmed_count
+            if self._current_call is None:
+                self._begin_scripted("scroll bag to find target item")
+
+            matched_target: Optional[str] = None
+            for _ in range(24):
+                if self._last_terminated or self._last_truncated:
+                    return
+                cur_frame = self._get_state()["core"]["current_frame"]
+                cur_info = self._scan_bag_frame(cur_frame)
+                if cur_info is None:
                     break
-                if cursor_row == "CANCEL":
-                    step_dir = "up"
-                elif cursor_row in vis_items:
-                    step_dir = "down" if vis_items.index(target) > vis_items.index(cursor_row) else "up"
+                vis_items, has_more = cur_info
+                cursor_row = read_bag_cursor_row(cur_frame, tracked_index=self._bag_cursor_idx)
+                vis_targets = [it for it in vis_items if self._bag_target_matches(it)]
+                if vis_targets:
+                    target = vis_targets[0]
+                    if cursor_row == target:
+                        matched_target = target
+                        break
+                    if cursor_row == "CANCEL":
+                        step_dir = "up"
+                    elif cursor_row in vis_items:
+                        step_dir = "down" if vis_items.index(target) > vis_items.index(cursor_row) else "up"
+                    else:
+                        step_dir = "down" if has_more else "up"
                 else:
-                    step_dir = "down" if has_more else "up"
-            else:
-                seen_targets = [it for it in self._seen_bag_items if self._bag_target_matches(it)]
-                if seen_targets and vis_items and vis_items[0] in self._seen_bag_items:
-                    target = seen_targets[0]
-                    if self._seen_bag_items.index(target) < self._seen_bag_items.index(vis_items[0]):
+                    seen_targets = [it for it in self._seen_bag_items if self._bag_target_matches(it)]
+                    if seen_targets and vis_items and vis_items[0] in self._seen_bag_items:
+                        target = seen_targets[0]
+                        if self._seen_bag_items.index(target) < self._seen_bag_items.index(vis_items[0]):
+                            step_dir = "up"
+                        else:
+                            step_dir = "down"
+                    elif not self._saw_bag_bottom:
+                        step_dir = "down"
+                    elif not self._saw_bag_top:
                         step_dir = "up"
                     else:
-                        step_dir = "down"
-                elif not self._saw_bag_bottom:
-                    step_dir = "down"
-                elif not self._saw_bag_top:
-                    step_dir = "up"
-                else:
-                    break
+                        break
 
-            self._bag_scrolled_in_opening = True
-            n_vis = len(vis_items)
-            max_idx = n_vis if not has_more else max(0, n_vis - 1)
-            if self._bag_cursor_idx is not None:
-                if step_dir == "down":
-                    self._bag_cursor_idx = min(max_idx, self._bag_cursor_idx + 1)
-                elif step_dir == "up":
-                    self._bag_cursor_idx = max(0, self._bag_cursor_idx - 1)
-            rec = self._take_action(MenuAction, menu_action=step_dir)
-            drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
-            if self._last_terminated or self._last_truncated:
-                return
-            after_fr = self._get_state()["core"]["current_frame"]
-            after_info = self._scan_bag_frame(after_fr)
-            if after_info is None:
-                break
-            after_items, after_more = after_info
-            after_cursor = read_bag_cursor_row(after_fr, tracked_index=self._bag_cursor_idx)
-            if step_dir == "down" and (
-                not after_more
-                or (after_items == vis_items and after_cursor == cursor_row)
-                or is_same_battle_frame(rec.frame_before, rec.frame_after)
+                self._bag_scrolled_in_opening = True
+                n_vis = len(vis_items)
+                max_idx = n_vis if not has_more else max(0, n_vis - 1)
+                if self._bag_cursor_idx is not None:
+                    if step_dir == "down":
+                        self._bag_cursor_idx = min(max_idx, self._bag_cursor_idx + 1)
+                    elif step_dir == "up":
+                        self._bag_cursor_idx = max(0, self._bag_cursor_idx - 1)
+                rec = self._take_action(MenuAction, menu_action=step_dir)
+                drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
+                if self._last_terminated or self._last_truncated:
+                    return
+                after_fr = self._get_state()["core"]["current_frame"]
+                after_info = self._scan_bag_frame(after_fr)
+                if after_info is None:
+                    break
+                after_items, after_more = after_info
+                after_cursor = read_bag_cursor_row(after_fr, tracked_index=self._bag_cursor_idx)
+                if step_dir == "down" and (
+                    not after_more
+                    or (after_items == vis_items and after_cursor == cursor_row)
+                    or is_same_battle_frame(rec.frame_before, rec.frame_after)
+                ):
+                    self._saw_bag_bottom = True
+                    if self._party_state is not None:
+                        self._party_state.saw_bottom = True
+                    self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
+                elif step_dir == "up" and (
+                    (after_items == vis_items and after_cursor == cursor_row)
+                    or is_same_battle_frame(rec.frame_before, rec.frame_after)
+                ):
+                    self._saw_bag_top = True
+                    if self._party_state is not None:
+                        self._party_state.saw_top = True
+                    self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
+
+            if (
+                matched_target
+                and self._overworld_menu_session
+                and self._task_allows_party_item_use(matched_target)
+                and (is_healing_item_name(matched_target) or is_status_heal_item_name(matched_target))
             ):
-                self._saw_bag_bottom = True
-                if self._party_state is not None:
-                    self._party_state.saw_bottom = True
-                self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
-            elif step_dir == "up" and (
-                (after_items == vis_items and after_cursor == cursor_row)
-                or is_same_battle_frame(rec.frame_before, rec.frame_after)
-            ):
-                self._saw_bag_top = True
-                if self._party_state is not None:
-                    self._party_state.saw_top = True
-                self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
+                cur_frame = self._get_state()["core"]["current_frame"]
+                if not is_shop_item_list_screen(cur_frame) and not is_shop_main_menu_screen(cur_frame):
+                    self._active_menu_item = matched_target
+                    self._pending_bag_item = matched_target
+                    sel_rec = self._take_action(MenuAction, menu_action="confirm")
+                    drop_prefix_crops(captured_dialogue_crops([sel_rec]), self.dialogue_crops)
+                    self.presses.append("confirm")
+                    self.press_outcomes.append(f"confirm (selected {matched_target})")
+                    if self._last_terminated or self._last_truncated:
+                        return
+                    auto_steps = self._complete_menu_party_item_application(matched_target)
+                    if self._last_terminated or self._last_truncated:
+                        return
+                    if auto_steps:
+                        after_frame = self._get_state()["core"]["current_frame"]
+                        self._scan_bag_frame(after_frame)
+                        if "settled effect dialogue" in auto_steps or is_party_menu_screen(after_frame):
+                            self._consume_confirmed_bag_item(matched_target)
+                            self._pending_bag_item = None
+                            if not is_party_menu_screen(after_frame):
+                                if any(self._bag_target_matches(it) for it in self._seen_bag_items):
+                                    self.press_outcomes[-1] = (
+                                        f"confirm (selected {matched_target}, {', '.join(auto_steps)}, and returned to item menu)"
+                                    )
+                                    continue
+                                self.press_outcomes[-1] = (
+                                    f"confirm (selected {matched_target}, {', '.join(auto_steps)}, and returned to item menu — press back to close the item and Start menus)"
+                                )
+                            else:
+                                self.press_outcomes[-1] = f"confirm (selected {matched_target}, {', '.join(auto_steps)})"
+                        else:
+                            self.press_outcomes[-1] = f"confirm (selected {matched_target}, {', '.join(auto_steps)})"
+            break
 
     def _last_seen_party_hp(self) -> Optional[Tuple[int, int]]:
         last_party: Optional[Tuple[int, int]] = None
@@ -8756,19 +8884,16 @@ Press: <one of up, down, left, right, confirm, back>
         return last_st
 
     def _saw_status_cure_effect(self) -> bool:
-        if self.dialogue_text and re.search(
-            r"\b(?:cured\s+of\s+(?:its\s+)?poison|poison\s+faded|healed\s+of\s+(?:its\s+)?(?:poison|burn|paralysis)|woke\s+up|thawed\s+out)\b",
-            self.dialogue_text,
-            re.IGNORECASE,
-        ):
+        pattern = (
+            r"\b(?:cured\s+of\s+(?:its\s+)?(?:poison|burn|paralysis)|poison\s+faded"
+            r"|healed\s+of\s+(?:its\s+)?(?:poison|burn|paralysis)|rid\s+of\s+paralysis"
+            r"|burn\s+was\s+healed|was\s+defrosted|woke\s+up|thawed\s+out)\b"
+        )
+        if self.dialogue_text and re.search(pattern, self.dialogue_text, re.IGNORECASE):
             return True
         for call in self.report.vlm_call_log:
             if isinstance(call, ExecutorVLMCallRecord) and call.tag == self.STEP_TAG:
-                if re.search(
-                    r"\b(?:cured\s+of\s+(?:its\s+)?poison|poison\s+faded|healed\s+of\s+(?:its\s+)?(?:poison|burn|paralysis)|woke\s+up|thawed\s+out)\b",
-                    str(call.response),
-                    re.IGNORECASE,
-                ):
+                if re.search(pattern, str(call.response), re.IGNORECASE):
                     return True
         return False
 
@@ -9342,7 +9467,7 @@ Press: <one of up, down, left, right, confirm, back>
                 self._settle_overworld_menu_transition_dialogue(cur_frame)
 
     def _auto_close_completed_overworld_menu(self) -> None:
-        if not self._overworld_menu_session or not self._completed_tm_hm_party_attempt:
+        if not self._overworld_menu_session or not (self._completed_tm_hm_party_attempt or self._confirmed_bag_items):
             return
         if any(self._bag_target_matches(it) for it in self._seen_bag_items):
             return
@@ -9456,6 +9581,17 @@ Press: <one of up, down, left, right, confirm, back>
                 return self._finish(MENU_TERMINATED, "terminated")
             if self._last_truncated:
                 return self._finish(MENU_TRUNCATED, "truncated")
+            if self._confirmed_bag_items and needs_menu_closed:
+                self._auto_close_completed_overworld_menu()
+                if self._last_terminated:
+                    return self._finish(MENU_TERMINATED, "terminated")
+                if self._last_truncated:
+                    return self._finish(MENU_TRUNCATED, "truncated")
+                closed_frame = self._get_state()["core"]["current_frame"]
+                closed_state = self._effective_menu_state(closed_frame)
+                if closed_state != AgentState.IN_MENU:
+                    code, reason = LEFT_MENU_OUTCOMES.get(closed_state, (MENU_OK, "menu_closed"))
+                    return self._finish(code, reason)
             if needs_menu_closed and self._shop_money_spent > 0:
                 self._auto_close_completed_shop_menu()
                 if self._last_terminated:

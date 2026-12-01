@@ -1443,11 +1443,12 @@ class PokemonStrategist:
             if fought_after_hp > 0:
                 hp_note += f", followed by {fought_after_hp} more battle(s) without healing"
             parts.append(hp_note)
+        can_cure_status = bool(self._active_pokemon_status and not self._status_heal_bag_empty)
         if self._active_pokemon_status:
             if self._status_heal_bag_empty:
                 parts.append(
                     f"active Pokemon status: {self._active_pokemon_status} "
-                    f"(bag has NO Antidote or status-curing item — do NOT ask to use an Antidote)"
+                    f"(bag has NO status-curing item for {self._active_pokemon_status} — do NOT ask to use a status-healing item)"
                 )
             else:
                 parts.append(f"active Pokemon status: {self._active_pokemon_status}")
@@ -1460,10 +1461,23 @@ class PokemonStrategist:
         status = "; ".join(parts)
         low_hp = self._is_party_hp_low()
         if low_hp:
-            if self._healing_bag_empty:
+            if self._healing_bag_empty and not can_cure_status:
                 warning = (
                     " — party HP is low/weakened and the bag has no healing items; "
                     "enter a Pokemon Center to heal (or buy Potions) before continuing onto a route or trainer battles."
+                )
+            elif can_cure_status and not self._healing_bag_empty:
+                warning = (
+                    f" — party HP is low/weakened and active Pokemon is afflicted with {self._active_pokemon_status}; "
+                    f"open the Start menu to heal your active Pokemon with a Potion and cure its {self._active_pokemon_status} "
+                    f"with a status-healing item from the ITEM/PACK menu (or enter a nearby Pokemon Center to heal) "
+                    f"before walking further along a route/cave or engaging trainer battles."
+                )
+            elif can_cure_status:
+                warning = (
+                    f" — active Pokemon is afflicted with {self._active_pokemon_status}; "
+                    f"open the Start menu to cure its {self._active_pokemon_status} with a status-healing item from the ITEM/PACK menu "
+                    f"(or enter a nearby Pokemon Center to heal) before engaging trainer battles."
                 )
             else:
                 warning = (
@@ -1471,6 +1485,12 @@ class PokemonStrategist:
                     "from the ITEM menu (or enter a nearby Pokemon Center to heal) before walking further along a "
                     "route/cave or engaging trainer battles."
                 )
+        elif can_cure_status:
+            warning = (
+                f" — active Pokemon is afflicted with {self._active_pokemon_status}; "
+                f"open the Start menu to cure its {self._active_pokemon_status} with a status-healing item from the ITEM/PACK menu "
+                f"(or enter a nearby Pokemon Center to heal) before engaging trainer or Gym Leader battles."
+            )
         elif last_hp is not None and fought_after_hp <= 0 and last_hp[0] >= last_hp[1]:
             warning = " — active Pokemon is at full HP, though the party has fought battles since the last Pokemon Center visit."
         else:

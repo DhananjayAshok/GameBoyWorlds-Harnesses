@@ -1556,7 +1556,14 @@ def read_party_menu_level(frame: np.ndarray) -> Optional[int]:
                     break
         if found_cursor:
             break
-    for check_ty in (target_slot_ty - 1, target_slot_ty, target_slot_ty + 1):
+    gen1_name0 = read_tile_text(img, 0, 3, 14)
+    is_gen1_layout = bool(gen1_name0 and gen1_name0 != "CANCEL")
+    check_rows = (
+        (target_slot_ty - 1, target_slot_ty, target_slot_ty + 1)
+        if is_gen1_layout
+        else (target_slot_ty + 1, target_slot_ty, target_slot_ty - 1)
+    )
+    for check_ty in check_rows:
         if 0 <= check_ty < 13:
             lvl = _read_hud_level_on_row(img, ty=check_ty, tx_start=6, tx_end=18)
             if lvl is not None:
@@ -1597,11 +1604,20 @@ def read_party_menu_status(frame: np.ndarray) -> Optional[str]:
             break
     if _read_tile_hp_fraction(img, ty=target_slot_ty, slash_tx=16) is None:
         return None
-    for check_ty in (target_slot_ty - 1, target_slot_ty, target_slot_ty + 1):
-        if 0 <= check_ty < 13:
-            code = _read_status_code_on_row(img, ty=check_ty, tx_start=9, tx_end=20)
-            if code is not None:
-                return code
+    gen1_name0 = read_tile_text(img, 0, 3, 14)
+    is_gen1_layout = bool(gen1_name0 and gen1_name0 != "CANCEL")
+    if is_gen1_layout:
+        for check_ty in (target_slot_ty - 1, target_slot_ty):
+            if 0 <= check_ty < 13:
+                code = _read_status_code_on_row(img, ty=check_ty, tx_start=9, tx_end=20)
+                if code is not None:
+                    return code
+    else:
+        for check_ty in (target_slot_ty + 1, target_slot_ty):
+            if 0 <= check_ty < 13:
+                code = _read_status_code_on_row(img, ty=check_ty, tx_start=4, tx_end=20)
+                if code is not None:
+                    return code
     return ""
 
 
@@ -2188,13 +2204,23 @@ def _match_pack_row_from_description(rows: List[str], line1: str, line2: str) ->
             for dw in desc_words:
                 if dw == rw or (len(rw) >= 3 and dw.startswith(rw)) or (len(dw) >= 4 and rw.startswith(dw[:4])):
                     score += 2
-        if ("PARALYZ" in clean_r or "PARLYZ" in clean_r) and "PARALY" in desc_up:
+        if ("PARALYZ" in clean_r or "PARLYZ" in clean_r or "PRZCURE" in clean_r) and "PARALY" in desc_up:
             score += 3
-        if "ANTIDOTE" in clean_r and "POISON" in desc_up:
+        if ("ANTIDOTE" in clean_r or "PSNCURE" in clean_r) and "POISON" in desc_up:
+            score += 3
+        if ("AWAKENING" in clean_r or "MINT BERRY" in clean_r) and "SLEEP" in desc_up:
+            score += 3
+        if "ICE BERRY" in clean_r and ("SELF-HEAL" in desc_up or "BURN" in desc_up):
+            score += 3
+        if ("BURNT BERRY" in clean_r or "ICE HEAL" in clean_r) and "FROZEN" in desc_up:
+            score += 3
+        if "BURN HEAL" in clean_r and "BURN" in desc_up:
+            score += 3
+        if ("FULL HEAL" in clean_r or "MIRACLEBERRY" in clean_r or "HEAL POWDER" in clean_r) and "STATUS" in desc_up:
             score += 3
         if "REVIVE" in clean_r and ("FAINT" in desc_up or "RESTORES A FA" in desc_up):
             score += 3
-        if "ETHER" in clean_r and "PP" in desc_words:
+        if ("ETHER" in clean_r or "ELIX" in clean_r) and "PP" in desc_words:
             score += 3
         if "BALL" in clean_r and ("CATCH" in desc_up or "ING POKEMON" in desc_up):
             score += 3

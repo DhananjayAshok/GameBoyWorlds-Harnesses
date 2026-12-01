@@ -8,6 +8,7 @@ from execution.perception.pokemon.battle import (
     has_player_pokemon_fainted_text,
     is_battle_defeat_text,
     is_healing_item_name,
+    is_status_heal_item_for_status,
     is_status_heal_item_name,
     is_tm_hm_item_name,
 )
@@ -640,6 +641,14 @@ class PartyInventoryState(StrategistArtifact):
     def has_status_heal_item(self) -> bool:
         return any(is_status_heal_item_name(it) for it in self.items)
 
+    def has_status_heal_for_active_status(self) -> bool:
+        if not self.active_pokemon_status:
+            return self.has_status_heal_item
+        return any(
+            is_status_heal_item_for_status(it, self.active_pokemon_status)
+            for it in self.items
+        )
+
     @property
     def healing_bag_empty(self) -> bool:
         if self.has_healing_item:
@@ -657,6 +666,10 @@ class PartyInventoryState(StrategistArtifact):
 
     @property
     def status_heal_bag_empty(self) -> bool:
+        if self.active_pokemon_status:
+            if self.has_status_heal_for_active_status():
+                return False
+            return bool(self.bag_complete or self.status_heal_exhausted)
         if self.has_status_heal_item:
             return False
         return bool(self.bag_complete or self.status_heal_exhausted)
@@ -828,8 +841,10 @@ class PartyInventoryState(StrategistArtifact):
                     idx0 = self.items.index(clean_vis[0])
                     if 0 < idx0 <= 2:
                         for top_it in list(self.items[:idx0]):
-                            if top_it not in clean_vis and (
-                                is_healing_item_name(top_it) or is_status_heal_item_name(top_it)
+                            if (
+                                top_it not in clean_vis
+                                and not (pocket_kind == "items" and (is_tm_hm_item_name(top_it) or "BALL" in top_it))
+                                and (is_healing_item_name(top_it) or is_status_heal_item_name(top_it))
                             ):
                                 self.items.remove(top_it)
                                 self.quantities.pop(top_it, None)
@@ -1237,7 +1252,7 @@ class PartyInventoryState(StrategistArtifact):
         if last_tag is not None:
             return last_tag
         if re.search(
-            r"\b(?:cured\s+of\s+(?:its\s+)?poison|poison\s+faded|healed\s+of\s+(?:its\s+)?(?:poison|burn|paralysis))\b",
+            r"\b(?:cured\s+of\s+(?:its\s+)?(?:poison|burn|paralysis)|poison\s+faded|healed\s+of\s+(?:its\s+)?(?:poison|burn|paralysis)|rid\s+of\s+paralysis|burn\s+was\s+healed|was\s+defrosted|thawed\s+out|woke\s+up)\b",
             text,
             re.IGNORECASE,
         ):
