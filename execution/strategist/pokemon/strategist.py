@@ -2057,6 +2057,8 @@ class PokemonStrategist:
     def _unused_bag_tms_for_post_defeat_prep(self) -> List[str]:
         if not self._needs_post_gym_defeat_preparation():
             return []
+        if getattr(self.party, "learned_move_since_defeat", False):
+            return []
         self._sync_party_tms_from_knowledge()
         return self.party.unused_bag_tms(combat_only=True)
 

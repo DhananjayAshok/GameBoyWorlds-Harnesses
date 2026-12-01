@@ -150,8 +150,42 @@ class PartyInventoryState(StrategistArtifact):
         "KINESIS",
         "FLASH",
         "SWEET SCENT",
+        "SWEET SC",
         "ROAR",
         "WHIRLWIND",
+        "ATTRACT",
+        "CURSE",
+        "TOXIC",
+        "PSYCH UP",
+        "SUNNY DAY",
+        "SUNNY DA",
+        "RAIN DANCE",
+        "RAIN DAN",
+        "SANDSTORM",
+        "SANDSTOR",
+        "PROTECT",
+        "DETECT",
+        "ENDURE",
+        "SWAGGER",
+        "REST",
+        "SLEEP TALK",
+        "SLEEP TA",
+        "REFLECT",
+        "LIGHT SCREEN",
+        "LIGHT SC",
+        "DOUBLE TEAM",
+        "DOUBLE T",
+        "SWORDS DANCE",
+        "SWORDS D",
+        "MIMIC",
+        "METRONOME",
+        "METRONOM",
+        "SUBSTITUTE",
+        "SUBSTITU",
+        "THUNDER WAVE",
+        "THUNDER ",
+        "SOFTBOILED",
+        "SOFTBOIL",
     )
 
     def __setstate__(self, state: dict) -> None:
@@ -249,10 +283,11 @@ class PartyInventoryState(StrategistArtifact):
         is_new = norm_move not in self.learned_moves
         if is_new:
             self.learned_moves.append(norm_move)
-            if getattr(self, "last_defeat_episode", None) is not None and (
-                episode_number is None or episode_number >= self.last_defeat_episode
-            ):
-                self.learned_move_since_defeat = True
+        if getattr(self, "last_defeat_episode", None) is not None and (
+            (is_new and (episode_number is None or episode_number >= self.last_defeat_episode))
+            or (episode_number is not None and episode_number > self.last_defeat_episode)
+        ):
+            self.learned_move_since_defeat = True
         if norm_poke:
             self.learned_move_holders[norm_move] = norm_poke
         self._reconcile_active_move_slots()
@@ -923,12 +958,18 @@ class PartyInventoryState(StrategistArtifact):
                     self.last_written = episode_number
 
     def record_defeat(self, episode_number: Optional[int] = None) -> None:
+        same_defeat_ep = (
+            episode_number is not None
+            and self.last_defeat_episode is not None
+            and int(episode_number) == self.last_defeat_episode
+        )
         if episode_number is not None:
             self.last_defeat_episode = int(episode_number)
             self.last_written = int(episode_number)
         self.last_defeat_party_level = self.active_pokemon_level
         self.last_defeat_healing_bag_empty = bool(self.healing_bag_empty)
-        self.learned_move_since_defeat = False
+        if not same_defeat_ep:
+            self.learned_move_since_defeat = False
 
     def record_tried_or_incompatible_tm(
         self,
@@ -955,6 +996,20 @@ class PartyInventoryState(StrategistArtifact):
         }
         return bool((norm and norm in tried) or (code and code in tried))
 
+    @classmethod
+    def is_non_damaging_tm_move(cls, move_name: Optional[str]) -> bool:
+        norm = " ".join(str(move_name or "").strip().upper().split())
+        if not norm:
+            return False
+        if norm in cls.NON_DAMAGING_TM_MOVES:
+            return True
+        for nd in cls.NON_DAMAGING_TM_MOVES:
+            if len(norm) >= 6 and (nd.startswith(norm) or norm.startswith(nd)):
+                return True
+        from execution.pokemon.executors import CombatExecutor
+        bp, _ = CombatExecutor.lookup_move_info(norm)
+        return bp <= 0
+
     def unused_bag_tms(self, *, combat_only: bool = False) -> List[str]:
         tried = {
             self.extract_tm_hm_code(t) or self.normalize_item_name(t)
@@ -971,7 +1026,7 @@ class PartyInventoryState(StrategistArtifact):
             move_name = self.extract_tm_hm_move_name(it) or tm_map.get(code, "")
             if move_name and move_name in learned_set:
                 continue
-            if combat_only and move_name and move_name in self.NON_DAMAGING_TM_MOVES:
+            if combat_only and move_name and self.is_non_damaging_tm_move(move_name):
                 continue
             seen_codes.add(code)
             label = f"{code} ({move_name})" if move_name else code
@@ -987,10 +1042,10 @@ class PartyInventoryState(StrategistArtifact):
             and self.active_pokemon_level > self.last_defeat_party_level
         ):
             return False
-        if self.learned_move_since_defeat:
-            return False
         if getattr(self, "last_defeat_healing_bag_empty", False) and not self.healing_bag_empty:
             return False
+        if self.learned_move_since_defeat:
+            return bool(getattr(self, "last_defeat_healing_bag_empty", False) and self.healing_bag_empty)
         return True
 
     @classmethod
