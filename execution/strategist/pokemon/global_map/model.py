@@ -6172,9 +6172,11 @@ class GlobalMap(StrategistArtifact):
                 for adj_vmat in ((0, 1), (0, -1)):
                     if adj_vmat in cells:
                         ca = seg.get(adj_vmat)
+                        beyond_vmat = seg.get((0, 2 * adj_vmat[1]))
                         if (
                             ca is not None
                             and "entrance" in (ca.tags or ())
+                            and (beyond_vmat is None or beyond_vmat.kind != BLOCKED)
                             and (
                                 (seg.get((-1, 0)) is not None and seg[(-1, 0)].kind == BLOCKED and seg.get((-1, adj_vmat[1])) is not None and seg[(-1, adj_vmat[1])].kind == BLOCKED)
                                 or (seg.get((1, 0)) is not None and seg[(1, 0)].kind == BLOCKED and seg.get((1, adj_vmat[1])) is not None and seg[(1, adj_vmat[1])].kind == BLOCKED)

@@ -5655,16 +5655,25 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if not self._is_compact_room_exploration_subgoal(self.plan[idx_cand]):
                     break
         if exit_idx is not None:
+            door_warp_cells = [
+                c for c in sole_door["cells"]
+                if (mc := seg_cells.get(c)) is not None and bool(set(mc.tags or ()) & {"entrance", "staircase", "elevator"})
+            ]
             exit_cell = min(
-                sole_door["cells"],
+                door_warp_cells or sole_door["cells"],
                 key=lambda c: abs(c[0] - a_pos[0]) + abs(c[1] - a_pos[1]),
             )
             rel_exit = (exit_cell[0] - a_pos[0], exit_cell[1] - a_pos[1])
+            exit_goals = (
+                [rel_exit]
+                if after_kinds.get(rel_exit) == WALKABLE
+                else approach_cells(after_kinds, rel_exit, identified=after_identified, people=after_people)
+            )
             if (
                 rel_exit != (0, 0)
                 and in_bounds(rel_exit)
-                and after_kinds.get(rel_exit) == WALKABLE
-                and shortest_path(after_kinds, (0, 0), [rel_exit], people=after_people) is not None
+                and exit_goals
+                and shortest_path(after_kinds, (0, 0), exit_goals, people=after_people) is not None
             ):
                 summary = (
                     f"{action_summary}, finishing all occupants and items in this compact room "

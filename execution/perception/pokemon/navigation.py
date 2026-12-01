@@ -932,6 +932,13 @@ def classify_cell_from_quarters(
         return WALKABLE, (cell_q["top_left"],)
     if (
         len(cell_q) == 4
+        and list(cell_q.values()).count("entrance") >= 3
+        and "obstacle" not in cell_tag_set
+        and "npc" not in cell_tag_set
+    ):
+        return WALKABLE, ("entrance",)
+    if (
+        len(cell_q) == 4
         and list(cell_q.values()).count("staircase") >= 3
         and "obstacle" not in cell_tag_set
         and "npc" not in cell_tag_set
@@ -2857,7 +2864,12 @@ def _is_known_map_exit_cell(global_map: Optional[Any], cell: Cell) -> Tuple[bool
                         )
                     ):
                         pc = seg.get(p)
-                        if pc is not None and "entrance" in getattr(pc, "tags", ()):
+                        beyond_p = seg.get((p[0], p[1] + (p[1] - abs_cell[1])))
+                        if (
+                            pc is not None
+                            and "entrance" in getattr(pc, "tags", ())
+                            and (beyond_p is None or beyond_p.kind != BLOCKED)
+                        ):
                             matched_warp = True
                             break
         if not matched_warp:
