@@ -532,7 +532,11 @@ def _door_priority_tier(
     if is_local_building:
         if int(branch.get("unentered_doors", 0) or 0) > 0:
             return 1
-        if int(branch.get("frontiers", 0) or 0) > 0 or int(branch.get("untalked_people", 0) or 0) > 0:
+        if (
+            int(branch.get("frontiers", 0) or 0) > 0
+            or int(branch.get("untalked_people", 0) or 0) > 0
+            or int(branch.get("uncollected_items", 0) or 0) > 0
+        ):
             return 2
     return 4
 
@@ -763,12 +767,15 @@ def _leads_to_description(
         f_cnt = int(branch.get("frontiers", 0) or 0)
         d_cnt = int(branch.get("unentered_doors", 0) or 0)
         p_cnt = int(branch.get("untalked_people", 0) or 0)
+        i_cnt = int(branch.get("uncollected_items", 0) or 0)
         if f_cnt > 0:
             rem_parts.append(f"{f_cnt} unexplored edge square{'s' if f_cnt != 1 else ''}")
         if d_cnt > 0:
             rem_parts.append(f"{d_cnt} unentered door{'s' if d_cnt != 1 else ''}/stairs")
         if p_cnt > 0:
             rem_parts.append(f"{p_cnt} untalked-to {'person' if p_cnt == 1 else 'people'}")
+        if i_cnt > 0:
+            rem_parts.append(f"{i_cnt} uncollected item ball{'s' if i_cnt != 1 else ''}")
         if rem_parts:
             return f"leads to {label} (not fully explored: {', '.join(rem_parts)} inside)"
     cur_seg = gmap.resolve(gmap.segment, (0, 0))[0]

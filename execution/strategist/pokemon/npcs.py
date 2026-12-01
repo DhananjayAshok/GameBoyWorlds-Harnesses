@@ -3127,15 +3127,29 @@ class NPCRegistry(StrategistArtifact):
                     in_compact.discard(segment)
                 if is_compact:
                     seg_cells = gmap.segments[segment]
+                    tile_lookup = getattr(gmap, "_tile_lookup", None) or {}
                     filtered_marks: List[PersonMark] = []
                     for m in marks:
                         if m.talked == "no" and m.kind not in ("person", "trainer"):
                             mc = seg_cells.get(m.square)
-                            has_non_npc_tag = mc is not None and bool(set(mc.tags or ()) & {"unknown", "obstacle"})
-                            near_talked_diag = any(
-                                max(abs(m.square[0] - ts[0]), abs(m.square[1] - ts[1])) <= 1 for ts in talked_sqs
+                            npc_q_cnt = (
+                                sum(
+                                    1
+                                    for h in mc.hashes
+                                    if h is not None and gmap._normalized_tile_tag(h, tile_lookup.get(h)) == "npc"
+                                )
+                                if (mc is not None and mc.hashes and tile_lookup)
+                                else (
+                                    sum(1 for h in mc.hashes if h is not None)
+                                    if (mc is not None and mc.hashes and "npc" in (mc.tags or ()))
+                                    else 0
+                                )
                             )
-                            if has_non_npc_tag or near_talked_diag:
+                            has_non_npc_tag = mc is not None and (
+                                "npc" not in (mc.tags or ())
+                                or bool(set(mc.tags or ()) & {"unknown", "obstacle", "item"})
+                            )
+                            if npc_q_cnt < 3 or has_non_npc_tag:
                                 continue
                         filtered_marks.append(m)
                     marks = filtered_marks

@@ -2205,6 +2205,46 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 reached_index = subgoal_index
                 replan_needed = True
                 summary = f"{summary} [Note: {unreached_coord_note}.]"
+            elif re.search(
+                r"\b(?:item(?:\s+ball)?|poke\s*ball|pick(?:ed|ing)?\s+up|collect(?:ed|ing)?)\b",
+                subgoal or "",
+                re.IGNORECASE,
+            ):
+                place_now = self._current_map_place()
+                gmap_now = self._global_map()
+                if (
+                    place_now is not None
+                    and gmap_now is not None
+                    and hasattr(gmap_now, "is_compact_enclosed_room")
+                    and gmap_now.is_compact_enclosed_room(place_now[0])
+                ):
+                    interacted_here_now = {
+                        gmap_now.resolve(p_s, p_p)[1]
+                        for p_s, p_p in getattr(self, "_interacted_places", ())
+                        if gmap_now.resolve(p_s, p_p)[0] == place_now[0]
+                    }
+                    rem_items = [
+                        c
+                        for c in sorted(
+                            self._on_screen_item_cells(
+                                after_identified,
+                                gmap=gmap_now,
+                                seg=place_now[0],
+                                pos=place_now[1],
+                                people=after_people,
+                                interacted_here=interacted_here_now,
+                            )
+                        )
+                        if approach_cells(after_kinds, c, identified=after_identified, people=after_people)
+                    ]
+                    if rem_items:
+                        complete = False
+                        reached_index = subgoal_index
+                        replan_needed = False
+                        summary = (
+                            f"{summary} [Note: an uncollected item ball is still visible and reachable on screen at "
+                            f"{rem_items[0]} — interact with it to pick it up before completing this subgoal.]"
+                        )
         if complete and reached_index >= len(self.plan) - 1:
             unfinished_note = self._unfinished_room_exploration_note(subgoal, after_kinds)
             if unfinished_note is None:
@@ -2639,8 +2679,14 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if sg_dirs:
                 active_dirs = sg_dirs
         if local_kinds is not None:
-            for (lx, ly), kind in local_kinds.items():
-                if abs(lx) + abs(ly) <= 6 and kind == "item":
+            for (lx, ly) in self._on_screen_item_cells(
+                self._identified,
+                gmap=gmap,
+                seg=cur_seg,
+                pos=cur_pos,
+                people=self._last_perceived_people,
+            ):
+                if abs(lx) + abs(ly) <= 6:
                     return None
         targets, _ = frontier_targets(gmap, local_kinds, blocked_moves=self._current_segment_blocked_moves())
         doors_here = gmap.reachable_door_list(cur_seg)
@@ -3415,17 +3461,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
             result = self.call_executor(tag, task, identified=self._identified,
                                         cell_kinds=kinds, people_fn=self._people_now)
             if result.get("dialogue") or result.get("succeeded"):
-                interacted_places = getattr(self, "_interacted_places", None)
-                if interacted_places is None:
-                    interacted_places = set()
-                    self._interacted_places = interacted_places
                 after_place = self._current_map_place()
-                for pl in (before_place, after_place):
-                    if pl is not None:
-                        interacted_places.add(pl)
-                if before_place is not None:
-                    for dx, dy in parse_all_cells(task or ""):
-                        interacted_places.add((before_place[0], (before_place[1][0] + dx, before_place[1][1] + dy)))
+                self._record_interacted_target_places(
+                    task,
+                    before_place,
+                    after_place,
+                    from_battle_interruption=(result.get("reason") == "dialogue_ended_in_in_battle"),
+                )
         elif tag == "menu":
             task, is_start_menu = self._menu_objective(task, frame)
             result = self.call_executor(tag, task, is_start_menu=is_start_menu)
@@ -3799,6 +3841,112 @@ class PokemonPlayThroughSupervisor(Supervisor):
         return (a_seg, a_pos) not in visited
 
     MAX_DETERMINISTIC_CORRIDOR_CHAIN = 3
+    MAX_DETERMINISTIC_COMPACT_ROOM_CHAIN = 5
+
+    def _record_interacted_target_places(
+        self,
+        task: Optional[str],
+        before_place: Optional[Tuple[int, Tuple[int, int]]],
+        after_place: Optional[Tuple[int, Tuple[int, int]]],
+        *,
+        from_battle_interruption: bool = False,
+    ) -> None:
+        interacted_places = getattr(self, "_interacted_places", None)
+        if interacted_places is None:
+            interacted_places = set()
+            self._interacted_places = interacted_places
+        added = False
+        interact_dir = getattr(self.last_executor, "_last_interact_direction", None) or getattr(self._env, "facing", None)
+        if after_place is not None and interact_dir in DIRECTIONS:
+            dx_f, dy_f = DIRECTIONS[interact_dir]
+            interacted_places.add((after_place[0], (after_place[1][0] + dx_f, after_place[1][1] + dy_f)))
+            added = True
+        if before_place is not None and not (
+            from_battle_interruption and re.search(r"\b(?:item|ball)\b", task or "", re.IGNORECASE)
+        ):
+            for dx, dy in parse_all_cells(task or ""):
+                target_pos = (before_place[1][0] + dx, before_place[1][1] + dy)
+                if after_place is None or target_pos != after_place[1]:
+                    interacted_places.add((before_place[0], target_pos))
+                    added = True
+        if not added and after_place is not None and not from_battle_interruption:
+            interacted_places.add(after_place)
+
+    def _on_screen_item_cells(
+        self,
+        identified: Optional[Dict[Any, Any]],
+        *,
+        gmap: Optional[Any] = None,
+        seg: Optional[int] = None,
+        pos: Optional[Tuple[int, int]] = None,
+        people: Optional[Dict[Tuple[int, int], str]] = None,
+        interacted_here: Optional[set] = None,
+    ) -> set:
+        from execution.perception.pokemon.navigation import OVERHANG_TOP_TAGS
+        from execution.perception.pokemon.tiles import (
+            _quarter_tag_map,
+            is_player_overhang_floor_cell,
+            is_walkable_seating_cell,
+        )
+
+        out: set = set()
+        if identified:
+            quarter_tags, quarter_descriptions, quarter_images = _quarter_tag_map(identified)
+            player_overhang_cells = {
+                cell
+                for cell in quarter_tags
+                if is_player_overhang_floor_cell(
+                    cell, quarter_tags, quarter_descriptions, quarter_images=quarter_images
+                )
+            }
+            seating_floor_cells = {
+                cell
+                for cell in quarter_tags
+                if is_walkable_seating_cell(cell, quarter_tags, quarter_descriptions)
+            }
+            for cell, cell_q in quarter_tags.items():
+                if cell == (0, 0) or not in_bounds(cell) or cell in seating_floor_cells:
+                    continue
+                for q, tag in cell_q.items():
+                    if cell in player_overhang_cells and q in ("bottom_left", "bottom_right") and tag in OVERHANG_TOP_TAGS:
+                        continue
+                    if tag == "item":
+                        out.add(cell)
+                        break
+        if gmap is not None and seg is not None and pos is not None and 0 <= seg < len(gmap.segments):
+            seg_cells = gmap.segments[seg]
+            for (gx, gy), mc in seg_cells.items():
+                if "item" not in (getattr(mc, "tags", None) or ()):
+                    continue
+                rel = (gx - pos[0], gy - pos[1])
+                if rel != (0, 0) and in_bounds(rel):
+                    out.add(rel)
+        if not out:
+            return out
+        inspected_signs: set = set()
+        if gmap is not None and seg is not None:
+            npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
+            if npc_reg is not None:
+                for sign in (getattr(npc_reg, "signs", None) or {}).values():
+                    try:
+                        r_s, r_sq = gmap.resolve(sign.segment, sign.square)
+                        if r_s == seg:
+                            inspected_signs.add(r_sq)
+                    except Exception:  # noqa: BLE001
+                        pass
+        filtered: set = set()
+        for rel in out:
+            lbl = str((people or {}).get(rel) or "")
+            if lbl.startswith("sign:"):
+                continue
+            if pos is not None:
+                abs_c = (pos[0] + rel[0], pos[1] + rel[1])
+                if interacted_here and abs_c in interacted_here:
+                    continue
+                if abs_c in inspected_signs:
+                    continue
+            filtered.add(rel)
+        return filtered
 
     @staticmethod
     def _normalize_ascii_text(text: Optional[str]) -> str:
@@ -4686,9 +4834,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
             )
         )
         seg_map = gmap.segments[a_seg] if 0 <= a_seg < len(gmap.segments) else {}
-        for (lx, ly), kind in (after_kinds or {}).items():
-            if kind != "item":
-                continue
+        for (lx, ly) in self._on_screen_item_cells(
+            after_identified,
+            gmap=gmap,
+            seg=a_seg,
+            pos=a_pos,
+            people=after_people,
+        ):
             dist_item = abs(lx) + abs(ly)
             if dist_item <= 2:
                 return None
@@ -5127,7 +5279,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
     ) -> Optional[Tuple[str, Optional[Tuple[str, str]], str, int, bool]]:
         if (
             not result.get("succeeded")
-            or chain_count >= self.MAX_DETERMINISTIC_CORRIDOR_CHAIN
+            or chain_count >= self.MAX_DETERMINISTIC_COMPACT_ROOM_CHAIN
             or self._out_of_calls()
             or max(0, self._max_steps - self._calls) < 1
         ):
@@ -5259,10 +5411,26 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if not self._is_compact_room_exploration_subgoal(subgoal):
                 return None
 
+        interacted_here: set = set()
+        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
+            try:
+                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
+                if r_seg == a_seg:
+                    interacted_here.add(r_pos)
+            except Exception:  # noqa: BLE001
+                pass
+
         item_candidates: List[Tuple[int, Tuple[int, int]]] = []
-        for (lx, ly), kind in after_kinds.items():
-            if kind != "item" or (lx, ly) == (0, 0) or not in_bounds((lx, ly)):
-                continue
+        for (lx, ly) in sorted(
+            self._on_screen_item_cells(
+                after_identified,
+                gmap=gmap,
+                seg=a_seg,
+                pos=a_pos,
+                people=after_people,
+                interacted_here=interacted_here,
+            )
+        ):
             item_goals = approach_cells(after_kinds, (lx, ly), identified=after_identified, people=after_people)
             if not item_goals:
                 continue
@@ -5284,14 +5452,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
         ):
             new_idx += 1
 
-        interacted_here: set = set()
-        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-            try:
-                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                if r_seg == a_seg:
-                    interacted_here.add(r_pos)
-            except Exception:  # noqa: BLE001
-                pass
         npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
         marks = []
         if npc_reg is not None and hasattr(npc_reg, "map_people"):
@@ -5305,15 +5465,50 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 for esq in (getattr(m, "earlier", None) or ()):
                     talked_squares.add(esq)
 
+        from execution.perception.pokemon import sprites as S
+
+        live_npc_cells = set(S.find_npc_cells(after_identified or {}, min_quarters=3))
+        bg_squares = (
+            {sq for seg_b, sq in npc_reg.background_squares(gmap) if seg_b == a_seg}
+            if (npc_reg is not None and hasattr(npc_reg, "background_squares"))
+            else set()
+        )
+        seg_cells = gmap.segments[a_seg] if 0 <= a_seg < len(gmap.segments) else {}
+        candidate_people: Dict[Tuple[int, int], str] = dict(after_people)
+        for p_cell in sorted(live_npc_cells):
+            if p_cell == (0, 0) or not in_bounds(p_cell) or p_cell in candidate_people:
+                continue
+            abs_sq = (a_pos[0] + p_cell[0], a_pos[1] + p_cell[1])
+            if abs_sq in bg_squares:
+                continue
+            mc = seg_cells.get(abs_sq)
+            if mc is not None and bool(set(mc.tags or ()) & {"unknown", "obstacle", "item"}):
+                continue
+            candidate_people[p_cell] = "person (not talked to here)"
+
+        def _is_talked_or_vacated_neighbor(abs_sq: Tuple[int, int]) -> bool:
+            if abs_sq in talked_squares:
+                return True
+            for ts in talked_squares:
+                if abs(abs_sq[0] - ts[0]) + abs(abs_sq[1] - ts[1]) == 1:
+                    rel_ts = (ts[0] - a_pos[0], ts[1] - a_pos[1])
+                    ts_occupied_now = (
+                        (rel_ts in after_people and not str(after_people.get(rel_ts) or "").startswith("sign:"))
+                        or rel_ts in live_npc_cells
+                    )
+                    if not ts_occupied_now:
+                        return True
+            return False
+
         untalked_on_screen: List[Tuple[int, Tuple[int, int]]] = []
-        for p_cell, p_label in after_people.items():
+        for p_cell, p_label in candidate_people.items():
             if p_cell == (0, 0) or not in_bounds(p_cell) or str(p_label or "").startswith("sign:"):
                 continue
             lower_lbl = str(p_label or "").lower()
             if "talked to here" in lower_lbl and "not talked to here" not in lower_lbl:
                 continue
             abs_sq = (a_pos[0] + p_cell[0], a_pos[1] + p_cell[1])
-            if any(abs(abs_sq[0] - ts[0]) + abs(abs_sq[1] - ts[1]) <= 1 for ts in talked_squares):
+            if _is_talked_or_vacated_neighbor(abs_sq):
                 continue
             p_goals = approach_cells(after_kinds, p_cell, identified=after_identified, people=after_people)
             if not p_goals:
@@ -5336,7 +5531,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
         else:
             action_summary = f"The player completed {request} inside the compact room at {a_pos}"
 
-        if item_candidates:
+        pure_item_sg = bool(
+            self.plan and 0 <= new_idx < len(self.plan) and self._is_pure_item_collection_subgoal(self.plan[new_idx])
+        )
+        item_first = bool(
+            item_candidates and (pure_item_sg or not untalked_on_screen or item_candidates[0][0] == 0)
+        )
+        if item_first:
             _, rel_item = item_candidates[0]
             summary = f"{action_summary}; an uncollected item ball is visible on screen at {rel_item}."
             next_reasoning = (
@@ -5354,18 +5555,32 @@ class PokemonPlayThroughSupervisor(Supervisor):
             )
             return summary, ("Interact", f"person at {rel_person}"), next_reasoning, new_idx, False
 
+        if item_candidates:
+            _, rel_item = item_candidates[0]
+            summary = f"{action_summary}; an uncollected item ball is visible on screen at {rel_item}."
+            next_reasoning = (
+                f"Inside the compact room at {a_pos}, an item ball is visible and reachable at {rel_item}; "
+                f"interacting with it will pick it up."
+            )
+            return summary, ("Interact", f"item at {rel_item}"), next_reasoning, new_idx, False
+
         untalked_n = (
             gmap._unexplored_indoor_people_count(a_seg)
             if hasattr(gmap, "_unexplored_indoor_people_count")
             else 0
         )
+        uncollected_items_n = (
+            gmap._uncollected_indoor_items_count(a_seg, exclude_squares=interacted_here)
+            if hasattr(gmap, "_uncollected_indoor_items_count")
+            else 0
+        )
         has_uninteracted_mark = any(
             getattr(m, "talked", "no") == "no"
-            and not any(abs(m.square[0] - ts[0]) + abs(m.square[1] - ts[1]) <= 1 for ts in talked_squares)
+            and not _is_talked_or_vacated_neighbor(m.square)
             for m in marks
         )
         frontiers = gmap.frontier(a_seg)
-        if untalked_n > 0 or has_uninteracted_mark or frontiers:
+        if untalked_n > 0 or uncollected_items_n > 0 or has_uninteracted_mark or frontiers:
             return None
 
         exit_idx = None
@@ -5734,16 +5949,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     return "env_done", attempts, subgoal_index
                 if handled.get("succeeded"):
                     if action == "Interact" and (result.get("dialogue") or handled.get("dialogue") or handled.get("succeeded")):
-                        interacted_places = getattr(self, "_interacted_places", None)
-                        if interacted_places is None:
-                            interacted_places = set()
-                            self._interacted_places = interacted_places
-                        for pl in (before_place, after_place):
-                            if pl is not None:
-                                interacted_places.add(pl)
-                        if before_place is not None:
-                            for dx, dy in parse_all_cells(task or ""):
-                                interacted_places.add((before_place[0], (before_place[1][0] + dx, before_place[1][1] + dy)))
+                        self._record_interacted_target_places(
+                            task,
+                            before_place,
+                            after_place,
+                            from_battle_interruption=("battle" in str(state or "").lower()),
+                        )
                     compact_cont = (
                         self._try_deterministic_compact_room_continuation(
                             subgoal=subgoal,

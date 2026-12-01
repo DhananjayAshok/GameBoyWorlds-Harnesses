@@ -6712,18 +6712,24 @@ class GlobalMap(StrategistArtifact):
                 continue
             if compact_cleared and getattr(m, "kind", "unknown") not in ("person", "trainer"):
                 mc = seg.get(m.square)
-                npc_q_cnt = 0
-                if mc is not None and mc.hashes:
-                    npc_q_cnt = sum(
+                npc_q_cnt = (
+                    sum(
                         1
                         for h in mc.hashes
                         if h is not None and self._normalized_tile_tag(h, tile_lookup.get(h)) == "npc"
                     )
-                has_non_npc_tag = mc is not None and bool(set(mc.tags or ()) & {"unknown", "obstacle"})
-                near_talked_diag = any(
-                    max(abs(m.square[0] - ts[0]), abs(m.square[1] - ts[1])) <= 1 for ts in talked_squares
+                    if (mc is not None and mc.hashes and tile_lookup)
+                    else (
+                        sum(1 for h in mc.hashes if h is not None)
+                        if (mc is not None and mc.hashes and "npc" in (mc.tags or ()))
+                        else 0
+                    )
                 )
-                if npc_q_cnt < 3 or has_non_npc_tag or near_talked_diag:
+                has_non_npc_tag = mc is not None and (
+                    "npc" not in (mc.tags or ())
+                    or bool(set(mc.tags or ()) & {"unknown", "obstacle", "item"})
+                )
+                if npc_q_cnt < 3 or has_non_npc_tag:
                     continue
             untalked_marks.append(m)
         untalked_n = len(untalked_marks) + unconf_n
@@ -6749,6 +6755,41 @@ class GlobalMap(StrategistArtifact):
                 return 0
         return untalked_n
 
+    def _uncollected_indoor_items_count(
+        self,
+        segment: int,
+        *,
+        exclude_squares: Optional[Collection[Cell]] = None,
+    ) -> int:
+        info = self.info(segment)
+        if info.kind in (OUTDOORS, CAVE) or self.is_entrance_ejected_segment(segment):
+            return 0
+        if not (0 <= segment < len(self.segments)):
+            return 0
+        seg = self.segments[segment]
+        if not seg:
+            return 0
+        reach = self.reachable_cells(segment)
+        inspected_signs = set(exclude_squares or ())
+        npcs = getattr(self, "_npcs", None)
+        if npcs is not None:
+            for sign in (getattr(npcs, "signs", None) or {}).values():
+                try:
+                    r_s, r_sq = self.resolve(sign.segment, sign.square)
+                    if r_s == segment:
+                        inspected_signs.add(r_sq)
+                except self.FATAL_PROGRAMMING_ERRORS:
+                    raise
+                except Exception:  # noqa: BLE001
+                    pass
+        count = 0
+        for pos, mc in seg.items():
+            if "item" not in (mc.tags or ()) or pos in inspected_signs:
+                continue
+            if any((pos[0] + dx, pos[1] + dy) in reach for dx, dy in ((0, 1), (0, -1), (-1, 0), (1, 0))):
+                count += 1
+        return count
+
     def branch_exploration(self, from_segment: int, target_segment: int) -> Dict[str, Any]:
         from collections import deque
 
@@ -6762,6 +6803,7 @@ class GlobalMap(StrategistArtifact):
                 "frontiers": 0,
                 "unentered_doors": 0,
                 "untalked_people": 0,
+                "uncollected_items": 0,
             }
         if self.info(root_target).kind == OUTDOORS:
             return {
@@ -6771,6 +6813,7 @@ class GlobalMap(StrategistArtifact):
                 "frontiers": 0,
                 "unentered_doors": 0,
                 "untalked_people": 0,
+                "uncollected_items": 0,
             }
         indoor_root = self.is_indoor_building_segment(root_target)
         seen = {start_seg, root_target}
@@ -6779,6 +6822,7 @@ class GlobalMap(StrategistArtifact):
         total_frontiers = 0
         total_unentered = 0
         total_untalked = 0
+        total_items = 0
         connects_to_other_area = False
         while queue:
             si = queue.popleft()
@@ -6786,6 +6830,7 @@ class GlobalMap(StrategistArtifact):
             reach = self.reachable_cells(si)
             total_frontiers += len(self.frontier(si, reachable=reach))
             total_untalked += self._unexplored_indoor_people_count(si)
+            total_items += self._uncollected_indoor_items_count(si)
             s_doors = self.reachable_door_list(si, reach)
             start_seg_door_count = 0
             for d in s_doors:
@@ -6806,7 +6851,7 @@ class GlobalMap(StrategistArtifact):
                         queue.append(nxt)
             if indoor_root and start_seg_door_count >= 2:
                 connects_to_other_area = True
-        local_complete = total_frontiers == 0 and total_unentered == 0 and total_untalked == 0
+        local_complete = total_frontiers == 0 and total_unentered == 0 and total_untalked == 0 and total_items == 0
         return {
             "exhausted": local_complete and not connects_to_other_area,
             "connector": local_complete and connects_to_other_area,
@@ -6814,6 +6859,7 @@ class GlobalMap(StrategistArtifact):
             "frontiers": total_frontiers,
             "unentered_doors": total_unentered,
             "untalked_people": total_untalked,
+            "uncollected_items": total_items,
         }
 
     def frontier(

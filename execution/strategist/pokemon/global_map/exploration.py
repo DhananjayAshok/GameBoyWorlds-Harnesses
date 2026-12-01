@@ -154,12 +154,15 @@ def explore_text(
             f_cnt = int(branch.get("frontiers", 0) or 0)
             d_cnt = int(branch.get("unentered_doors", 0) or 0)
             p_cnt = int(branch.get("untalked_people", 0) or 0)
+            i_cnt = int(branch.get("uncollected_items", 0) or 0)
             if f_cnt > 0:
                 rem_parts.append(f"{f_cnt} unexplored edge square{'s' if f_cnt != 1 else ''}")
             if d_cnt > 0:
                 rem_parts.append(f"{d_cnt} unentered door{'s' if d_cnt != 1 else ''}/stairs")
             if p_cnt > 0:
                 rem_parts.append(f"{p_cnt} untalked-to {'person' if p_cnt == 1 else 'people'}")
+            if i_cnt > 0:
+                rem_parts.append(f"{i_cnt} uncollected item ball{'s' if i_cnt != 1 else ''}")
             if rem_parts:
                 lines.append(
                     f"- Door/stairs in {here} leading to {chain}: partially explored building branch "
@@ -300,13 +303,27 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
             if hasattr(gmap, "_unexplored_indoor_people_count")
             else 0
         )
+        uncollected_items_here = int(
+            gmap._uncollected_indoor_items_count(gmap.segment)
+            if hasattr(gmap, "_uncollected_indoor_items_count")
+            else 0
+        )
         is_indoor_here = gmap.is_indoor_building_segment(gmap.segment) if hasattr(gmap, "is_indoor_building_segment") else (here.kind == "building")
         if is_indoor_here and unentered_here == 0 and len(doors_here) == 1 and 1 <= untalked_here <= 2:
+            item_clause = " and collecting any uncollected item ball inside" if uncollected_items_here > 0 else ""
             lines.append(
                 f"Important: All walls of this room are mapped with 0 unentered interior doors/stairs and only "
                 f"{untalked_here} untalked-to {'person' if untalked_here == 1 else 'people'} remaining. Task the player "
-                f"with talking to the remaining untalked-to {'person' if untalked_here == 1 else 'people'}/clerk and then "
+                f"with talking to the remaining untalked-to {'person' if untalked_here == 1 else 'people'}/clerk{item_clause} and then "
                 f"walking to the exit mat/door to exit back outside in the same episode."
+            )
+        elif is_indoor_here and unentered_here == 0 and len(doors_here) == 1 and untalked_here == 0 and uncollected_items_here > 0:
+            lines.append(
+                f"Important: All walls of this room are mapped and all people inside have been talked to, but "
+                f"{uncollected_items_here} uncollected item ball{'s' if uncollected_items_here != 1 else ''} still "
+                f"remain{'s' if uncollected_items_here == 1 else ''} in this room. Task the player with picking up the "
+                f"remaining item ball{'s' if uncollected_items_here != 1 else ''} and then walking to the exit mat/door "
+                f"to leave the room in the same episode."
             )
         elif is_indoor_here and unentered_here == 0 and len(doors_here) == 1 and untalked_here == 0:
             lines.append(
