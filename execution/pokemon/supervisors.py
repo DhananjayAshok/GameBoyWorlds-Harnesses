@@ -1629,6 +1629,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 "initial_last_turn_was_net_negative_heal": bool(
                     getattr(ex, "_last_turn_was_net_negative_heal", False)
                 ),
+                "initial_player_cursed": bool(getattr(ex, "_player_cursed", False)),
+                "initial_lead_player_fainted": bool(getattr(ex, "_lead_player_fainted", False)),
+                "initial_lead_player_revived_on_bench": bool(
+                    getattr(ex, "_lead_player_revived_on_bench", False)
+                ),
                 "initial_cannot_escape_battle": bool(getattr(ex, "_cannot_escape_battle", False)),
                 "initial_lead_player_pokemon_name": getattr(ex, "_lead_player_pokemon_name", None),
                 "initial_active_player_pokemon_name": getattr(ex, "_active_player_pokemon_name", None),

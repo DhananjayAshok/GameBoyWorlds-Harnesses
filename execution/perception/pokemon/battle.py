@@ -257,6 +257,12 @@ PARTY_BOOST_ITEM_NAMES = (
     "CALCIUM",
     "PP UP",
 )
+REVIVE_ITEM_NAMES = (
+    "REVIVE",
+    "MAX REVIVE",
+    "SACRED ASH",
+    "REVIVAL HERB",
+)
 MULTIPLY_SIGN_SIGNATURE = (0, 0, 68, 40, 16, 40, 68, 0)
 
 
@@ -2056,10 +2062,19 @@ def is_party_boost_item_name(name: str) -> bool:
     return any(up == target or target in up for target in PARTY_BOOST_ITEM_NAMES)
 
 
+def is_revive_item_name(name: str) -> bool:
+    """Return True if an uppercase bag item name revives a fainted party Pokemon."""
+    up = re.sub(r"\s*\(X\d+\)\s*$", "", (name or "").strip().upper())
+    if not up or up == "CANCEL":
+        return False
+    return any(up == target or target in up for target in REVIVE_ITEM_NAMES)
+
+
 def is_party_consumable_item_name(name: str) -> bool:
-    """Return True if an uppercase bag item name is an HP-healing, status-healing, or stat/level-boosting party item."""
+    """Return True if an uppercase bag item name is an HP-healing, revive, status-healing, or stat/level-boosting party item."""
     return (
         is_healing_item_name(name)
+        or is_revive_item_name(name)
         or is_status_heal_item_name(name)
         or is_party_boost_item_name(name)
     )

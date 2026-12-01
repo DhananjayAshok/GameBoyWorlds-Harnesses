@@ -37,6 +37,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  healing_item_restore_amount,
                                                  is_healing_item_name, is_item_use_subbox_screen,
                                                  is_party_boost_item_name, is_party_consumable_item_name,
+                                                 is_revive_item_name,
                                                  is_status_heal_item_for_status,
                                                  is_status_heal_item_name,
                                                  pack_action_box_height,
@@ -3761,6 +3762,11 @@ Press: <one of up, down, left, right, confirm, back>
         self._last_turn_was_net_negative_heal: bool = bool(
             kwargs.pop("initial_last_turn_was_net_negative_heal", False)
         )
+        self._player_cursed: bool = bool(kwargs.pop("initial_player_cursed", False))
+        self._lead_player_fainted: bool = bool(kwargs.pop("initial_lead_player_fainted", False))
+        self._lead_player_revived_on_bench: bool = bool(
+            kwargs.pop("initial_lead_player_revived_on_bench", False)
+        )
         self._cannot_escape_battle: bool = bool(kwargs.pop("initial_cannot_escape_battle", False))
         self._turn_start_hp: Optional[Tuple[int, int]] = None
         self._turn_start_opp_bar_px: Optional[int] = None
@@ -4798,6 +4804,28 @@ Press: <one of up, down, left, right, confirm, back>
             if re.search(r"\bsuper[-\s]+effective\b", joined, re.IGNORECASE):
                 self._opponent_used_super_effective = True
             if re.search(
+                r"\bput\s+a\s+CURSE\s+on\b|\bhurt\s+by\s+the\s+CURSE!",
+                joined,
+                re.IGNORECASE,
+            ):
+                self._player_cursed = True
+            for m_faint in re.finditer(
+                r"(?:^|\n)\s*(?!Enemy\b|Wild\b|Foe\b)([A-Z0-9♀♂.'-]+)\s+fainted!",
+                joined,
+                re.IGNORECASE,
+            ):
+                fainted_name = m_faint.group(1).strip().upper()
+                self._player_cursed = False
+                if (
+                    self._lead_player_pokemon_name is None
+                    or fainted_name == self._lead_player_pokemon_name.upper()
+                    or fainted_name.startswith(self._lead_player_pokemon_name.upper()[:5])
+                ):
+                    if self._lead_player_pokemon_name is None:
+                        self._lead_player_pokemon_name = fainted_name
+                    self._lead_player_fainted = True
+                    self._lead_player_revived_on_bench = False
+            if re.search(
                 r"(?:^|\n)\s*(?!Enemy\b|Wild\b|Foe\b)[A-Z0-9♀♂.'-]+\s+(?:used\s+BIDE!|unleashed\s+energy!)",
                 joined,
                 re.IGNORECASE,
@@ -4816,6 +4844,33 @@ Press: <one of up, down, left, right, confirm, back>
             ):
                 self._bide_failed_against_opponent = True
         if frame is not None:
+            if is_party_menu_screen(frame):
+                members = read_party_menu_members(frame)
+                if members:
+                    lead_idx = 0
+                    if self._lead_player_pokemon_name:
+                        for idx, m_name, _ in members:
+                            if m_name and (
+                                m_name.upper() == self._lead_player_pokemon_name.upper()
+                                or m_name.upper().startswith(self._lead_player_pokemon_name.upper()[:5])
+                            ):
+                                lead_idx = idx
+                                break
+                    elif self._lead_player_pokemon_name is None and members[0][1]:
+                        self._lead_player_pokemon_name = members[0][1]
+                    for idx, m_name, m_hp in members:
+                        if idx == lead_idx and m_hp is not None and m_hp[1] > 0:
+                            if m_hp[0] == 0:
+                                self._lead_player_fainted = True
+                                self._lead_player_revived_on_bench = False
+                            elif self._lead_player_fainted:
+                                self._lead_player_fainted = False
+                                if (
+                                    self._active_player_pokemon_name
+                                    and self._lead_player_pokemon_name
+                                    and self._active_player_pokemon_name != self._lead_player_pokemon_name
+                                ):
+                                    self._lead_player_revived_on_bench = True
             lvl = read_battle_hud_level(frame) or read_party_menu_level(frame)
             if lvl is not None:
                 self._active_player_level = lvl
@@ -4837,6 +4892,13 @@ Press: <one of up, down, left, right, confirm, back>
                     ):
                         self._lead_player_pokemon_name = p_hud_name
                     if self._active_player_pokemon_name and p_hud_name != self._active_player_pokemon_name:
+                        if (
+                            self._lead_player_pokemon_name
+                            and self._active_player_pokemon_name == self._lead_player_pokemon_name
+                            and read_battle_hud_hp(frame) == (0, read_battle_hud_hp(frame)[1])
+                        ):
+                            self._lead_player_fainted = True
+                        self._player_cursed = False
                         self._move_names.clear()
                         self._move_types.clear()
                         self._move_pp.clear()
@@ -4845,6 +4907,13 @@ Press: <one of up, down, left, right, confirm, back>
                         self._immune_moves_for_opponent.clear()
                         self._consecutive_fury_cutter_hits = 0
                     self._active_player_pokemon_name = p_hud_name
+                    if (
+                        self._lead_player_pokemon_name
+                        and p_hud_name == self._lead_player_pokemon_name
+                        and read_battle_hud_hp(frame)[0] > 0
+                    ):
+                        self._lead_player_fainted = False
+                        self._lead_player_revived_on_bench = False
             opp_lvl = read_battle_opponent_hud_level(frame)
             if opp_lvl is not None:
                 self._current_opponent_level = opp_lvl
@@ -4907,6 +4976,34 @@ Press: <one of up, down, left, right, confirm, back>
             return True
         return False
 
+    def _effective_observed_turn_damage(self, max_hp: Optional[int] = None) -> int:
+        obs_dmg = max(self._last_opponent_damage or 0, self._max_opponent_damage)
+        if self._player_cursed and max_hp is not None and max_hp > 0:
+            curse_dmg = max(1, max_hp // 4)
+            obs_dmg = max(obs_dmg, curse_dmg)
+        return obs_dmg
+
+    def _should_revive_fainted_lead_now(self) -> bool:
+        if self._bag_unavailable or not self._lead_player_fainted:
+            return False
+        if (
+            self._lead_player_pokemon_name
+            and self._active_player_pokemon_name == self._lead_player_pokemon_name
+        ):
+            return False
+        return any(is_revive_item_name(it) for it in self._seen_bag_items)
+
+    def _should_switch_in_revived_lead_now(self) -> bool:
+        if not self._lead_player_revived_on_bench or self._lead_player_fainted:
+            return False
+        if (
+            self._lead_player_pokemon_name
+            and self._active_player_pokemon_name
+            and self._active_player_pokemon_name != self._lead_player_pokemon_name
+        ):
+            return True
+        return False
+
     def _should_skip_low_hp_bag_heal(
         self,
         cur_hp: int,
@@ -4915,9 +5012,16 @@ Press: <one of up, down, left, right, confirm, back>
     ) -> Optional[str]:
         if max_hp <= 0 or cur_hp <= 0:
             return None
-        obs_dmg = max(self._last_opponent_damage or 0, self._max_opponent_damage)
+        obs_dmg = self._effective_observed_turn_damage(max_hp)
+        live_st = self._last_seen_player_status(cur_frame)
         if self._is_opponent_in_ko_range(cur_frame) and (
-            obs_dmg <= 0 or cur_hp > obs_dmg or self._player_significantly_outlevels_opponent(cur_frame)
+            obs_dmg <= 0
+            or cur_hp > obs_dmg
+            or (
+                self._player_significantly_outlevels_opponent(cur_frame)
+                and live_st != "PAR"
+                and not self._player_cursed
+            )
         ):
             return (
                 " — Opponent HP is in 1-hit KO range (can be finished off on this turn): "
@@ -5002,8 +5106,10 @@ Press: <one of up, down, left, right, confirm, back>
             return False
         if self._should_skip_low_hp_bag_heal(cur_hp, max_hp, cur_frame) is not None:
             return False
-        obs_dmg = max(self._last_opponent_damage or 0, self._max_opponent_damage)
+        obs_dmg = self._effective_observed_turn_damage(max_hp)
         outlevels = self._player_significantly_outlevels_opponent(cur_frame)
+        if self._player_cursed and cur_hp * 3 <= max_hp * 2:
+            return True
         if obs_dmg > 0:
             danger_hp = max(obs_dmg, int(1.5 * obs_dmg))
             if cur_hp <= danger_hp:
@@ -5062,13 +5168,21 @@ Press: <one of up, down, left, right, confirm, back>
             return None
         if re.search(r"\b(?:catch|capture|poke\s*ball|poké\s*ball|great\s*ball|ultra\s*ball)\b", primary_task, re.IGNORECASE):
             return None
+        if self._should_revive_fainted_lead_now():
+            return ("bag", None, "deterministic bag revive for fainted lead Pokemon")
+        if self._should_switch_in_revived_lead_now() and not self._has_direct_damaging_non_bide_move_with_pp():
+            return ("pokemon", None, "deterministic switch to revived lead Pokemon")
         cur_hp = pre_turn_hp[0] if pre_turn_hp is not None else None
         max_hp = pre_turn_hp[1] if pre_turn_hp is not None else None
         best_atk = self._best_non_bide_attack_slot()
-        if self._is_opponent_in_ko_range(cur_frame) and best_atk is not None:
-            return ("fight", best_atk, "deterministic 1-hit KO finisher")
         if self._should_heal_from_bag_now(cur_hp, max_hp, cur_frame):
             return ("bag", None, "deterministic survival bag heal")
+        if (
+            self._is_opponent_in_ko_range(cur_frame)
+            and best_atk is not None
+            and (self._has_direct_damaging_non_bide_move_with_pp() or best_atk == self._bide_slot())
+        ):
+            return ("fight", best_atk, "deterministic 1-hit KO finisher")
         if self._opponent_escalating_move and not is_battle_opponent_critical_hp(cur_frame) and self._opponent_accuracy_lowered < 2:
             for s in sorted(self._move_names):
                 if s not in self._zero_pp_slots and any(
@@ -5508,7 +5622,12 @@ Press: <one of up, down, left, right, confirm, back>
         live_status: Optional[str],
         max_hp: int = 999,
         obs_dmg: int = 0,
+        needs_revive: bool = False,
     ) -> Optional[str]:
+        if needs_revive:
+            for it in candidates:
+                if is_revive_item_name(it):
+                    return it
         if wants_ball and not low_hp:
             for it in candidates:
                 if self._is_ball_item_name(it):
@@ -5559,12 +5678,13 @@ Press: <one of up, down, left, right, confirm, back>
             or self._last_seen_player_hp()
         )
         live_status = self._last_seen_player_status(cur_frame)
+        needs_revive = self._should_revive_fainted_lead_now()
         needs_heal = live_hp is None or (live_hp[1] > 0 and live_hp[0] < live_hp[1])
         low_hp = live_hp is not None and live_hp[1] > 0 and live_hp[0] * 2 <= live_hp[1]
         max_hp = live_hp[1] if (live_hp is not None and live_hp[1] > 0) else 999
         cur_hp = live_hp[0] if live_hp is not None else 0
         deficit = max(0, max_hp - cur_hp) if live_hp is not None else 20
-        obs_dmg = int(self._last_opponent_damage if self._last_opponent_damage is not None else self._max_opponent_damage)
+        obs_dmg = int(self._effective_observed_turn_damage(max_hp))
         wants_ball = bool(
             re.search(
                 r"\b(?:catch|capture|poke\s*ball|poké\s*ball|great\s*ball|ultra\s*ball)\b",
@@ -5590,6 +5710,7 @@ Press: <one of up, down, left, right, confirm, back>
                 live_status=live_status,
                 max_hp=max_hp,
                 obs_dmg=obs_dmg,
+                needs_revive=needs_revive,
             )
             seen_target = self._select_best_in_battle_bag_target(
                 self._seen_bag_items,
@@ -5600,6 +5721,7 @@ Press: <one of up, down, left, right, confirm, back>
                 live_status=live_status,
                 max_hp=max_hp,
                 obs_dmg=obs_dmg,
+                needs_revive=needs_revive,
             )
             if (
                 vis_target is not None
@@ -5700,6 +5822,7 @@ Press: <one of up, down, left, right, confirm, back>
             live_status=live_status,
             max_hp=max_hp,
             obs_dmg=obs_dmg,
+            needs_revive=needs_revive,
         )
         if (
             target_now is not None
@@ -5725,7 +5848,8 @@ Press: <one of up, down, left, right, confirm, back>
                 )
         if target_now is not None and cursor_row == target_now:
             if not wants_ball and (
-                (needs_heal and is_healing_item_name(cursor_row))
+                (needs_revive and is_revive_item_name(cursor_row))
+                or (needs_heal and is_healing_item_name(cursor_row))
                 or (live_status and is_status_heal_item_for_status(cursor_row, live_status))
             ):
                 self._ensure_scripted(f"confirm {cursor_row} in battle bag")
@@ -5754,6 +5878,9 @@ Press: <one of up, down, left, right, confirm, back>
                         self._in_bag_menu = False
                 if b_presses > 0 or auto_steps:
                     self._consume_selected_bag_item(cursor_row)
+                    if is_revive_item_name(cursor_row):
+                        self._lead_player_fainted = False
+                        self._lead_player_revived_on_bench = True
                 self._selected_bag_item = None
                 step_desc = f", {' and '.join(auto_steps)}" if auto_steps else ""
                 return f" (selected {cursor_row}{step_desc})", b_presses, b_dismisses
@@ -5766,6 +5893,7 @@ Press: <one of up, down, left, right, confirm, back>
             low_hp=low_hp,
             deficit=deficit,
             live_status=live_status,
+            needs_revive=needs_revive,
         )
         if any_seen_target is None and self._saw_bag_end and not wants_ball:
             self._ensure_scripted("close battle bag without usable healing item")
@@ -5790,10 +5918,14 @@ Press: <one of up, down, left, right, confirm, back>
         auto_steps: List[str] = []
         if not selected_item or selected_item == "CANCEL":
             return auto_steps
-        if not (is_healing_item_name(selected_item) or is_status_heal_item_name(selected_item)):
+        if not (
+            is_healing_item_name(selected_item)
+            or is_revive_item_name(selected_item)
+            or is_status_heal_item_name(selected_item)
+        ):
             return auto_steps
         cur_frame = self._current_frame()
-        if is_pack_action_subbox_screen(cur_frame):
+        if is_pack_action_subbox_screen(cur_frame) or is_item_use_subbox_screen(cur_frame):
             self._ensure_scripted("confirm USE on in-battle bag item")
             use_rec = self._take_battle_menu_press("confirm")
             turn_records.append(use_rec)
@@ -5802,25 +5934,148 @@ Press: <one of up, down, left, right, confirm, back>
                 return auto_steps
             cur_frame = self._current_frame()
         if is_party_menu_selection_screen(cur_frame):
+            members = read_party_menu_members(cur_frame)
+            target_slot: Optional[int] = None
+            if is_revive_item_name(selected_item):
+                if self._lead_player_pokemon_name:
+                    for idx, m_name, m_hp in members:
+                        if (
+                            m_name
+                            and (
+                                m_name.upper() == self._lead_player_pokemon_name.upper()
+                                or m_name.upper().startswith(self._lead_player_pokemon_name.upper()[:5])
+                            )
+                            and (m_hp is None or m_hp[0] == 0)
+                        ):
+                            target_slot = idx
+                            break
+                if target_slot is None:
+                    fainted_slots = [
+                        (m_hp[1] if m_hp is not None else 0, idx)
+                        for idx, _, m_hp in members
+                        if m_hp is not None and m_hp[0] == 0
+                    ]
+                    if fainted_slots:
+                        fainted_slots.sort(reverse=True)
+                        target_slot = fainted_slots[0][1]
+                    else:
+                        target_slot = 0
+            elif self._active_player_pokemon_name and members:
+                for idx, m_name, m_hp in members:
+                    if m_name and (
+                        m_name.upper() == self._active_player_pokemon_name.upper()
+                        or m_name.upper().startswith(self._active_player_pokemon_name.upper()[:5])
+                    ):
+                        if not is_healing_item_name(selected_item) or m_hp is None or (0 < m_hp[0] < m_hp[1]):
+                            target_slot = idx
+                            break
+            if target_slot is not None:
+                for _ in range(6):
+                    if self._last_terminated or self._last_truncated:
+                        return auto_steps
+                    cur_frame = self._current_frame()
+                    if not is_party_menu_selection_screen(cur_frame):
+                        break
+                    cur_slot = read_party_menu_cursor_slot(cur_frame)
+                    if cur_slot is None or cur_slot == target_slot:
+                        break
+                    step_dir = "down" if target_slot > cur_slot else "up"
+                    self._ensure_scripted("move cursor to target Pokemon on party screen")
+                    move_rec = self._take_battle_menu_press(step_dir)
+                    turn_records.append(move_rec)
+                cur_frame = self._current_frame()
             party_hp = read_party_menu_hp(cur_frame)
             party_st = read_party_menu_status(cur_frame)
+            needs_revive = is_revive_item_name(selected_item) and (
+                party_hp is None or party_hp[0] == 0
+            )
             needs_heal = is_healing_item_name(selected_item) and (
-                party_hp is None or party_hp[0] < party_hp[1]
+                party_hp is None or (0 < party_hp[0] < party_hp[1])
             )
             needs_status = is_status_heal_item_name(selected_item) and bool(
                 party_st or self._last_seen_player_status()
             )
-            if needs_heal or needs_status:
-                self._ensure_scripted("confirm active Pokemon on party screen")
+            if needs_revive or needs_heal or needs_status:
+                self._ensure_scripted("confirm target Pokemon on party screen")
                 target_rec = self._take_battle_menu_press("confirm")
                 turn_records.append(target_rec)
-                auto_steps.append("confirmed active Pokemon on party screen")
+                auto_steps.append("confirmed target Pokemon on party screen")
                 if self._last_terminated or self._last_truncated:
                     return auto_steps
                 after_target = self._current_frame()
                 if is_party_menu_screen(after_target) and not has_menu_cursor(after_target):
                     self._party_effect_pending = True
         return auto_steps
+
+    def _auto_switch_to_lead_pokemon(
+        self,
+        turn_records: List[EnvironmentStepRecord],
+    ) -> Tuple[str, int, int]:
+        cur_frame = self._current_frame()
+        if not is_party_menu_screen(cur_frame):
+            return "", 0, 0
+        members = read_party_menu_members(cur_frame)
+        target_slot = 0
+        target_name = self._lead_player_pokemon_name or "lead Pokemon"
+        if members:
+            found = False
+            if self._lead_player_pokemon_name:
+                for idx, m_name, m_hp in members:
+                    if (
+                        m_name
+                        and (
+                            m_name.upper() == self._lead_player_pokemon_name.upper()
+                            or m_name.upper().startswith(self._lead_player_pokemon_name.upper()[:5])
+                        )
+                        and (m_hp is None or m_hp[0] > 0)
+                    ):
+                        target_slot = idx
+                        target_name = m_name
+                        found = True
+                        break
+            if not found:
+                if members[0][2] is not None and members[0][2][0] > 0:
+                    target_slot = 0
+                    target_name = members[0][1] or target_name
+                else:
+                    return "", 0, 0
+        for _ in range(6):
+            if self._last_terminated or self._last_truncated:
+                return "", 0, 0
+            cur_frame = self._current_frame()
+            if not is_party_menu_selection_screen(cur_frame):
+                break
+            cur_slot = read_party_menu_cursor_slot(cur_frame)
+            if cur_slot is None or cur_slot == target_slot:
+                break
+            step_dir = "down" if target_slot > cur_slot else "up"
+            self._ensure_scripted("move party cursor to revived lead Pokemon")
+            move_rec = self._take_battle_menu_press(step_dir)
+            turn_records.append(move_rec)
+        if self._last_terminated or self._last_truncated:
+            return "", 0, 0
+        self._ensure_scripted(f"select {target_name} on party screen")
+        sel_rec = self._take_battle_menu_press("confirm")
+        turn_records.append(sel_rec)
+        if self._last_terminated or self._last_truncated:
+            return "", 0, 0
+        after_sel = self._current_frame()
+        if is_party_menu_screen(after_sel) and has_menu_cursor(after_sel):
+            self._ensure_scripted(f"confirm SWITCH to {target_name}")
+            sw_rec = self._take_battle_menu_press("confirm")
+            turn_records.append(sw_rec)
+            if self._last_terminated or self._last_truncated:
+                return "", 0, 0
+        b_presses, b_dismisses = self._advance_until_decision(turn_records)
+        if self._last_terminated or self._last_truncated:
+            return "", 0, 0
+        self._lead_player_revived_on_bench = False
+        if (
+            self._agent_state() != AgentState.IN_MENU
+            or is_battle_command_menu(self._current_frame())
+        ):
+            self._in_pokemon_menu = False
+        return f" (switched in {target_name})", b_presses, b_dismisses
 
     def _history_block(self) -> str:
         cur_frame = self._current_frame()
@@ -6962,6 +7217,16 @@ Press: <one of up, down, left, right, confirm, back>
 
                 elif option == "pokemon" and record.action_success != -1 and self._agent_state() == AgentState.IN_MENU:
                     self._in_pokemon_menu = True
+                    if self._lead_player_revived_on_bench:
+                        sw_note, sw_presses, sw_dismisses = self._auto_switch_to_lead_pokemon(turn_records)
+                        if self._last_terminated:
+                            return self._fail(BATTLE_TERMINATED, "terminated")
+                        if self._last_truncated:
+                            return self._fail(BATTLE_TRUNCATED, "truncated")
+                        if sw_note:
+                            entry += sw_note
+                        presses += sw_presses
+                        dismisses += sw_dismisses
                 if option == "fight":
                     attack = None
                     move = None
