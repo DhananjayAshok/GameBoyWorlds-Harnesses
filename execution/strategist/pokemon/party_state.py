@@ -296,6 +296,14 @@ class PartyInventoryState(StrategistArtifact):
             self.last_written = episode_number
         return removed
 
+    @staticmethod
+    def _move_names_match(a: str, b: str) -> bool:
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        return (len(a) >= 6 and b.startswith(a)) or (len(b) >= 6 and a.startswith(b))
+
     def _reconcile_active_move_slots(self) -> bool:
         if not getattr(self, "active_move_names", None):
             return False
@@ -304,17 +312,17 @@ class PartyInventoryState(StrategistArtifact):
         learned = [self.normalize_move_name(m) for m in (getattr(self, "learned_moves", None) or ())]
         learned = [m for m in learned if m]
         changed = False
-        current_vals = set(self.active_move_names.values())
+        current_vals = list(self.active_move_names.values())
         unslotted = [
             m
             for m in learned
-            if m not in current_vals
-            and not any(m == fg or m.startswith(fg) or fg.startswith(m) for fg in forgotten)
+            if not any(self._move_names_match(m, cv) for cv in current_vals)
+            and not any(self._move_names_match(m, fg) for fg in forgotten)
         ]
         if forgotten:
             for slot in sorted(self.active_move_names):
                 cur_m = self.active_move_names.get(slot, "")
-                if cur_m and any(cur_m == fg or cur_m.startswith(fg) or fg.startswith(cur_m) for fg in forgotten):
+                if cur_m and any(self._move_names_match(cur_m, fg) for fg in forgotten):
                     if unslotted:
                         replacement = unslotted.pop(0)
                         self.active_move_names[slot] = replacement
@@ -327,6 +335,48 @@ class PartyInventoryState(StrategistArtifact):
                     self.active_move_names[slot] = unslotted.pop(0)
                     changed = True
         return changed
+
+    def repair_corrupted_active_moves_from_episode(
+        self,
+        record: Any,
+        strategist_calls: Optional[List[Any]] = None,
+    ) -> bool:
+        digest = record.supervisor_report.digest if getattr(record, "supervisor_report", None) is not None else ""
+        sent_out = set(re.findall(r"\bGo!\s+([A-Z0-9♀♂.'-]+)!", digest))
+        if len(sent_out) <= 1 or not strategist_calls:
+            return False
+        dispatch_moves: Dict[int, str] = {}
+        for call in strategist_calls:
+            if getattr(call, "stage", None) == "dispatch":
+                m_line = re.search(r"Active Pokemon current battle moves:\s*([^\n.]+)", getattr(call, "prompt", "") or "")
+                if m_line:
+                    for m_slot in re.finditer(r"Move\s+(\d):\s*([A-Z][A-Z0-9 -]{1,14})", m_line.group(1)):
+                        slot_idx = int(m_slot.group(1))
+                        mv_name = self.normalize_move_name(m_slot.group(2))
+                        if 1 <= slot_idx <= 4 and mv_name:
+                            dispatch_moves[slot_idx] = mv_name
+                break
+        if not dispatch_moves or dispatch_moves == getattr(self, "active_move_names", None):
+            return False
+        cur_vals = list((getattr(self, "active_move_names", None) or {}).values())
+        disp_vals = list(dispatch_moves.values())
+        learned = [self.normalize_move_name(m) for m in (getattr(self, "learned_moves", None) or ())]
+        learned = [m for m in learned if m]
+        missing_in_cur = any(
+            any(self._move_names_match(m, dv) for dv in disp_vals)
+            and not any(self._move_names_match(m, cv) for cv in cur_vals)
+            for m in learned
+        )
+        if not missing_in_cur and len(cur_vals) == len(disp_vals):
+            return False
+        if not hasattr(self, "active_move_types") or self.active_move_types is None:
+            self.active_move_types = {}
+        for slot_idx, mv_name in dispatch_moves.items():
+            if self.active_move_names.get(slot_idx) != mv_name:
+                self.active_move_types.pop(slot_idx, None)
+        self.active_move_names = dict(dispatch_moves)
+        self._reconcile_active_move_slots()
+        return True
 
     def record_stats_screen_moves(
         self,

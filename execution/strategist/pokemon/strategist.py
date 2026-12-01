@@ -1579,6 +1579,7 @@ class PokemonStrategist:
                         self.party.record_active_level(lvl, episode_number=ep.n)
                     if self.party.is_real_battle_loss(ep):
                         self.party.record_defeat(episode_number=ep.n)
+                    self.party.repair_corrupted_active_moves_from_episode(ep, archive.strategist_calls)
                     self.party.update_learned_moves_from_text(digest, episode_number=ep.n)
                 if n in keep_from:
                     episodes.append(ep)

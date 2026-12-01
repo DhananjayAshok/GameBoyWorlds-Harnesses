@@ -2544,6 +2544,7 @@ def read_party_move_forget_list(frame: np.ndarray) -> Optional[Tuple[List[str], 
     img = _grey_frame(frame)
     if (
         all(is_horizontal_border_tile(img[2 * TILE_SIZE:3 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]) for tx in range(5, 19))
+        and all(is_horizontal_border_tile(img[11 * TILE_SIZE:12 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]) for tx in range(6, 15))
         and sum(1 for ty in range(3, 11) if is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 19 * TILE_SIZE:20 * TILE_SIZE])) >= 6
     ):
         moves: List[str] = []
@@ -2554,11 +2555,11 @@ def read_party_move_forget_list(frame: np.ndarray) -> Optional[Tuple[List[str], 
                 moves.append(name)
                 if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 6 * TILE_SIZE:7 * TILE_SIZE]):
                     cur_move = name
-        if len(moves) >= 2:
+        if len(moves) == 4:
             return (moves, cur_move)
     if (
         all(is_horizontal_border_tile(img[7 * TILE_SIZE:8 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]) for tx in range(5, 19))
-        and all(is_horizontal_border_tile(img[12 * TILE_SIZE:13 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]) for tx in range(5, 19))
+        and all(is_horizontal_border_tile(img[12 * TILE_SIZE:13 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]) for tx in range(6, 15))
     ):
         moves = []
         cur_move = None
@@ -2568,7 +2569,7 @@ def read_party_move_forget_list(frame: np.ndarray) -> Optional[Tuple[List[str], 
                 moves.append(name)
                 if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE]):
                     cur_move = name
-        if len(moves) >= 2:
+        if len(moves) == 4:
             return (moves, cur_move)
     return None
 

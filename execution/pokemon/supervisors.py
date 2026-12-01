@@ -1608,6 +1608,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     getattr(ex, "_last_turn_was_net_negative_heal", False)
                 ),
                 "initial_cannot_escape_battle": bool(getattr(ex, "_cannot_escape_battle", False)),
+                "initial_lead_player_pokemon_name": getattr(ex, "_lead_player_pokemon_name", None),
+                "initial_active_player_pokemon_name": getattr(ex, "_active_player_pokemon_name", None),
+                "initial_lead_move_names": dict(getattr(ex, "_lead_move_names", None) or {}),
+                "initial_lead_move_types": dict(getattr(ex, "_lead_move_types", None) or {}),
                 "initial_move_names": dict(getattr(ex, "_move_names", None) or {}),
                 "initial_move_types": dict(getattr(ex, "_move_types", None) or {}),
                 "initial_move_pp": dict(getattr(ex, "_move_pp", None) or {}),

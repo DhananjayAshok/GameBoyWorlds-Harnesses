@@ -3522,8 +3522,26 @@ Press: <one of up, down, left, right, confirm, back>
                 else {}
             )
         )
-        self._lead_move_names: Dict[int, str] = dict(self._move_names)
-        self._lead_move_types: Dict[int, str] = dict(self._move_types)
+        seed_lead_moves = kwargs.pop("initial_lead_move_names", None)
+        self._lead_move_names: Dict[int, str] = (
+            dict(seed_lead_moves)
+            if seed_lead_moves
+            else (
+                dict(party_state.active_move_names)
+                if (party_state is not None and getattr(party_state, "active_move_names", None))
+                else dict(self._move_names)
+            )
+        )
+        seed_lead_types = kwargs.pop("initial_lead_move_types", None)
+        self._lead_move_types: Dict[int, str] = (
+            dict(seed_lead_types)
+            if seed_lead_types
+            else (
+                dict(party_state.active_move_types)
+                if (party_state is not None and getattr(party_state, "active_move_types", None))
+                else dict(self._move_types)
+            )
+        )
         self._lead_player_pokemon_name: Optional[str] = kwargs.pop("initial_lead_player_pokemon_name", None)
         self._active_player_pokemon_name: Optional[str] = kwargs.pop("initial_active_player_pokemon_name", None)
         self._move_pp: Dict[int, Tuple[int, int]] = dict(kwargs.pop("initial_move_pp", None) or {})
@@ -4585,9 +4603,16 @@ Press: <one of up, down, left, right, confirm, back>
                 ):
                     self._party_state.record_active_level(lvl)
             if read_battle_hud_hp(frame) is not None:
-                p_hud_name = read_tile_text(frame, 7, 8, 19)
+                p_hud_name = read_tile_text(frame, 7, 8, 20)
                 if len(p_hud_name) >= 2 and p_hud_name not in ("LEVEL", "HP"):
-                    if self._lead_player_pokemon_name is None:
+                    known_lead_lvl = (
+                        getattr(self._party_state, "active_pokemon_level", None)
+                        if self._party_state is not None
+                        else None
+                    )
+                    if self._lead_player_pokemon_name is None and (
+                        known_lead_lvl is None or lvl is None or lvl >= known_lead_lvl
+                    ):
                         self._lead_player_pokemon_name = p_hud_name
                     if self._active_player_pokemon_name and p_hud_name != self._active_player_pokemon_name:
                         self._move_names.clear()
@@ -5003,11 +5028,22 @@ Press: <one of up, down, left, right, confirm, back>
         if frame is None:
             return
         self._update_opponent_tracking(frame=frame)
-        is_lead_pokemon = (
+        known_lead_lvl = (
+            getattr(self._party_state, "active_pokemon_level", None)
+            if self._party_state is not None
+            else None
+        )
+        level_matches_lead = (
+            known_lead_lvl is None
+            or self._active_player_level is None
+            or self._active_player_level >= known_lead_lvl
+        )
+        name_matches_lead = (
             self._lead_player_pokemon_name is None
             or self._active_player_pokemon_name is None
             or self._active_player_pokemon_name == self._lead_player_pokemon_name
         )
+        is_lead_pokemon = bool(name_matches_lead and level_matches_lead)
         names = read_move_menu_names(frame)
         if names:
             for extra_s in [s for s in list(self._move_names) if s not in names]:
@@ -7375,20 +7411,36 @@ Press: <one of up, down, left, right, confirm, back>
                 and re.search(r"\b" + re.escape(mv) + r"\b", up_task)
             ):
                 return (idx, mv)
+        candidates: List[Tuple[Tuple[int, int, int, int], int, str]] = []
         for idx, mv in enumerate(moves):
-            if mv in self.WEAK_EARLY_NORMAL_MOVES and mv not in keep_clause_moves:
-                return (idx, mv)
-        for idx, mv in enumerate(moves):
-            if mv not in self.PROTECTED_HM_MOVES and mv not in keep_clause_moves:
-                return (idx, mv)
+            if mv in self.PROTECTED_HM_MOVES or mv in keep_clause_moves:
+                continue
+            bp, mtype = CombatExecutor.lookup_move_info(mv)
+            is_non_damaging = 0 if mv in self.NON_DAMAGING_REPLACEABLE_MOVES else 1
+            eff_bp = bp if bp > 0 else (35 if mv in self.WEAK_EARLY_NORMAL_MOVES else 999)
+            if mv in self.WEAK_EARLY_NORMAL_MOVES:
+                tier = 0
+            elif mtype == "NORMAL" and mv not in ("QUICK ATTACK", "QUICK AT", "EXTREMESPEED", "EXTREMES"):
+                tier = 1
+            elif mv in ("QUICK ATTACK", "QUICK AT", "MACH PUNCH", "MACH PUN", "EXTREMESPEED", "EXTREMES"):
+                tier = 2
+            else:
+                tier = 3
+            candidates.append(((is_non_damaging, eff_bp, tier, idx), idx, mv))
+        if candidates:
+            candidates.sort(key=lambda item: item[0])
+            _, best_idx, best_mv = candidates[0]
+            return (best_idx, best_mv)
         return (0, moves[0])
 
-    def _auto_forget_move_on_list(self) -> Optional[str]:
+    def _auto_forget_move_on_list(self, pokemon_name: Optional[str] = None) -> Optional[str]:
         cur_frame = self._get_state()["core"]["current_frame"]
         forget_info = read_party_move_forget_list(cur_frame)
         if forget_info is None:
             return None
         moves, _ = forget_info
+        if self._party_state is not None and len(moves) == 4:
+            self._party_state.record_stats_screen_moves(pokemon_name, moves)
         chosen = self._select_move_to_forget(moves)
         if chosen is None:
             return None
@@ -7429,6 +7481,7 @@ Press: <one of up, down, left, right, confirm, back>
         tm_label: Optional[str] = None,
     ) -> Optional[str]:
         forgotten_move: Optional[str] = None
+        awaiting_forget_list: bool = False
         for _ in range(72):
             if self._last_terminated or self._last_truncated:
                 return forgotten_move
@@ -7443,18 +7496,25 @@ Press: <one of up, down, left, right, confirm, back>
                 break
             forget_info = read_party_move_forget_list(cur_frame)
             if forget_info is not None:
+                awaiting_forget_list = False
                 _, cur_hi = forget_info
                 if cur_hi is None:
                     wait_rec = self._take_action(WaitAction)
                     drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
                     continue
-                forgot = self._auto_forget_move_on_list()
+                forgot = self._auto_forget_move_on_list(pokemon_name=pokemon_name)
                 if forgot:
                     forgotten_move = forgot
                 continue
+            d_l1, d_l2 = read_dialogue_box_lines(cur_frame)
+            d_low = f"{d_l1} {d_l2}".lower()
+            if awaiting_forget_list or re.search(r"whi.?h\s+move|be\s+forg|forgotten", d_low):
+                awaiting_forget_list = True
+                wait_rec = self._take_action(WaitAction)
+                drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+                self._scan_move_learning_frame(wait_rec.frame_after)
+                continue
             if is_party_menu_screen(cur_frame) and has_party_subbox(cur_frame):
-                d_l1, d_l2 = read_dialogue_box_lines(cur_frame)
-                d_low = f"{d_l1} {d_l2}".lower()
                 if not has_menu_cursor(cur_frame):
                     wait_rec = self._take_action(WaitAction)
                     drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
@@ -7465,9 +7525,16 @@ Press: <one of up, down, left, right, confirm, back>
                     continue
                 yes_rec = self._take_action(MenuAction, menu_action="confirm")
                 drop_prefix_crops(captured_dialogue_crops([yes_rec]), self.dialogue_crops)
+                if any(kw in d_low for kw in ("delete", "older", "make", "room")):
+                    awaiting_forget_list = True
                 continue
             if is_party_menu_selection_screen(cur_frame) and not has_bottom_dialogue_box(cur_frame):
-                break
+                if has_menu_cursor(cur_frame):
+                    break
+                wait_rec = self._take_action(WaitAction)
+                drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+                self._scan_move_learning_frame(wait_rec.frame_after)
+                continue
             if not has_bottom_dialogue_box(cur_frame) and not is_party_menu_screen(cur_frame):
                 wait_rec = self._take_action(WaitAction)
                 drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
