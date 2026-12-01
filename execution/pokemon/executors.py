@@ -49,7 +49,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  read_battle_opponent_hud_name,
                                                  read_move_menu_cursor_slot,
                                                  read_move_menu_names, read_move_menu_pp,
-                                                 read_move_menu_type,
+                                                 read_move_menu_type, read_tile_text,
                                                  read_party_menu_compatibility,
                                                  read_party_menu_cursor_slot, read_party_menu_hp,
                                                  read_party_menu_level,
