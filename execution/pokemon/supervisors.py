@@ -3755,7 +3755,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         return bool(
             re.search(
                 r"\b(?:walk(?:ed|ing)?|step(?:ped|ping)?|mov(?:ed|ing)?|continu(?:ed|ing)?|follow(?:ed|ing)?"
-                r"|head(?:ed|ing)?|jump(?:ed|ing)?|pass(?:ed|ing)?|reached|visible|in\s+view)\b",
+                r"|head(?:ed|ing)?|jump(?:ed|ing)?|pass(?:ed|ing)?|reached|visible|in\s+view"
+                r"|stand(?:ing)?\s+(?:at|in|on|below|above|beside|near)|reveal(?:ed|ing)?|uncover(?:ed|ing)?)\b",
                 sg,
                 re.IGNORECASE,
             )
@@ -3776,10 +3777,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return False
         has_front_exit = bool(
             re.search(
-                r"\b(?:exit\s+mat|entrance\s+mat|south\s+exit|front\s+(?:exit|entrance)"
-                r"|leave\s+the\s+(?:house|room|building|shop)"
-                r"|return\s+outside|back\s+outside"
-                r"|exited\s+(?:through\s+the\s+(?:front\s+|south\s+)?(?:exit|entrance)\s+mat|the\s+(?:house|room|building|shop)))\b",
+                r"\b(?:exit\s+mat|entrance\s+mat|south(?:ern)?\s+exit|front\s+(?:exit|entrance)"
+                r"|leave\s+the\s+(?:house|room|building|shop|cabin)"
+                r"|return(?:ed)?\s+(?:outside|to\s+the\s+corridor|back\s+to)"
+                r"|back\s+(?:outside|to\s+the\s+corridor)"
+                r"|exited\s+(?:through\s+the\s+(?:front\s+|south(?:ern)?\s+)?(?:exit|entrance)\s+mat|the\s+(?:house|room|building|shop|cabin)))\b",
                 subgoal,
                 re.IGNORECASE,
             )
@@ -4435,6 +4437,101 @@ class PokemonPlayThroughSupervisor(Supervisor):
         )
         return door_arg
 
+    def _try_deterministic_corridor_waypoint_door_continuation(
+        self,
+        *,
+        gmap,
+        subgoal: str,
+        subgoal_index: int,
+        task: str,
+        b_seg: int,
+        b_pos: Tuple[int, int],
+        a_seg: int,
+        a_pos: Tuple[int, int],
+    ) -> Optional[Tuple[str, Optional[Tuple[str, str]], str]]:
+        if b_seg != a_seg or a_pos == b_pos or not self.plan or subgoal_index + 1 >= len(self.plan):
+            return None
+        if not self._is_pure_movement_subgoal(subgoal):
+            return None
+        next_sg = self.plan[subgoal_index + 1] or ""
+        if not re.search(
+            r"\b(?:enter(?:ed|ing)?|step(?:ped|ping)?\s+(?:into|through)|into\s+the\s+(?:cabin|room|building|house|door(?:way)?))\b",
+            next_sg,
+            re.IGNORECASE,
+        ) or not re.search(
+            r"\b(?:door(?:way)?|cabin|room|entrance|building|house)\b",
+            next_sg,
+            re.IGNORECASE,
+        ):
+            return None
+        after_frame = self._current_frame()
+        if self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
+            return None
+        self._perceive(after_frame)
+        after_identified = self._identified
+        after_people = self._last_perceived_people
+        after_kinds = self._last_perceived_kinds or {}
+        if self._unreached_explicit_coordinate_subgoal_note(
+            subgoal,
+            after_kinds,
+            subgoal_index=subgoal_index,
+            reached_index=subgoal_index,
+        ) is not None:
+            return None
+        start_seg = gmap.resolve(self._start_place[0], self._start_place[1])[0] if self._start_place is not None else None
+        start_pos = gmap.resolve(self._start_place[0], self._start_place[1])[1] if self._start_place is not None else None
+        next_coords = set(parse_all_cells(next_sg))
+        adj_unentered_doors: List[Tuple[int, Tuple[int, int], Tuple[int, int]]] = []
+        for door in gmap.reachable_door_list(a_seg) or ():
+            if door.get("leads_to") is not None or not door.get("cells"):
+                continue
+            goal_cell = min(door["cells"], key=lambda g: abs(g[0] - a_pos[0]) + abs(g[1] - a_pos[1]))
+            rel_door = (goal_cell[0] - a_pos[0], goal_cell[1] - a_pos[1])
+            if abs(rel_door[0]) + abs(rel_door[1]) != 1:
+                continue
+            rel_start = (
+                (goal_cell[0] - start_pos[0], goal_cell[1] - start_pos[1])
+                if (start_seg == a_seg and start_pos is not None)
+                else None
+            )
+            coord_matched = (
+                rel_door in next_coords
+                or goal_cell in next_coords
+                or (rel_start is not None and rel_start in next_coords)
+            )
+            adj_unentered_doors.append((0 if coord_matched else 1, rel_door, goal_cell))
+        if not adj_unentered_doors:
+            return None
+        adj_unentered_doors.sort(key=lambda item: item[0])
+        if len(adj_unentered_doors) > 1 and adj_unentered_doors[0][0] == adj_unentered_doors[1][0]:
+            return None
+        best_prio, rel_door, goal_cell = adj_unentered_doors[0]
+        if next_coords and best_prio != 0:
+            return None
+        door_goals = (
+            [rel_door]
+            if after_kinds.get(rel_door) == WALKABLE
+            else list(approach_cells(after_kinds, rel_door, identified=after_identified, people=after_people))
+        )
+        if not door_goals and not any(
+            getattr(after_identified.get((rel_door[0], rel_door[1], q)), "tag", None)
+            in ("door", "entrance", "exit", "staircase")
+            for q in ("top_left", "top_right", "bottom_left", "bottom_right")
+        ):
+            return None
+        dx, dy = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
+        steps_taken = abs(dx) + abs(dy)
+        summary = (
+            f"The player walked {steps_taken} step{'s' if steps_taken != 1 else ''} "
+            f"from {b_pos} to {a_pos} ({task}), reaching the doorway approach tile adjacent to "
+            f"the unentered door at {rel_door} (area coordinate {goal_cell})."
+        )
+        next_reasoning = (
+            f"The player has reached {a_pos} directly adjacent to the target unentered doorway "
+            f"at {rel_door}; stepping into {rel_door} will enter the room."
+        )
+        return summary, ("MoveTo", f"{rel_door}"), next_reasoning
+
     def _try_deterministic_corridor_continuation(
         self,
         *,
@@ -4451,9 +4548,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         chain_count: int = 0,
     ) -> Optional[Tuple[str, Optional[Tuple[str, str]], str]]:
         if (
-            action != "MoveOff"
-            or not result.get("succeeded")
-            or result.get("reason") != "left_screen"
+            not result.get("succeeded")
             or chain_count >= self.MAX_DETERMINISTIC_CORRIDOR_CHAIN
             or self._out_of_calls()
             or max(0, self._max_steps - self._calls) < 1
@@ -4471,6 +4566,19 @@ class PokemonPlayThroughSupervisor(Supervisor):
         b_seg, b_pos = gmap.resolve(before_place[0], before_place[1])
         a_seg, a_pos = gmap.resolve(after_place[0], after_place[1])
         if b_seg != a_seg:
+            return None
+        if action == "MoveTo" and result.get("reason") == "arrived":
+            return self._try_deterministic_corridor_waypoint_door_continuation(
+                gmap=gmap,
+                subgoal=subgoal,
+                subgoal_index=subgoal_index,
+                task=task,
+                b_seg=b_seg,
+                b_pos=b_pos,
+                a_seg=a_seg,
+                a_pos=a_pos,
+            )
+        if action != "MoveOff" or result.get("reason") != "left_screen":
             return None
         notes_str = str(result.get("notes") or "")
         if "further movement" in notes_str.lower() and "blocked" in notes_str.lower():
@@ -4882,6 +4990,290 @@ class PokemonPlayThroughSupervisor(Supervisor):
         )
         return summary, ("MoveOff", mapped_next_arg), next_reasoning
 
+    @staticmethod
+    def _is_compact_room_exploration_subgoal(sg: Optional[str]) -> bool:
+        if not sg:
+            return False
+        if re.search(
+            r"\b(?:open(?:ed)?\s+the\s+(?:start\s+)?menu|teach|taught|learn(?:ed)?|use\s+a\s+potion"
+            r"|buy|purchase|sell|heal|nurse|pc|computer|trade|catch|capture)\b",
+            sg,
+            re.IGNORECASE,
+        ):
+            return False
+        return bool(
+            re.search(
+                r"\b(?:talk(?:ed|ing)?|speak(?:ing)?|spoke|interact(?:ed|ing)?|battle[ds]?|defeat(?:ed)?"
+                r"|person|people|occupants?|npcs?|trainers?|everyone|anyone|residents?"
+                r"|collect(?:ed|ing)?|pick(?:ed|ing)?\s+up|item(?:\s+ball)?|explore[ds]?)\b",
+                sg,
+                re.IGNORECASE,
+            )
+        )
+
+    @staticmethod
+    def _is_pure_item_collection_subgoal(sg: Optional[str]) -> bool:
+        if not sg:
+            return False
+        if re.search(
+            r"\b(?:talk(?:ed|ing)?|speak(?:ing)?|spoke|battle[ds]?|defeat(?:ed)?|person|people|occupants?|npcs?|trainers?|everyone|anyone|exit(?:ed)?|leave)\b",
+            sg,
+            re.IGNORECASE,
+        ):
+            return False
+        return bool(
+            re.search(
+                r"\b(?:collect(?:ed|ing)?|pick(?:ed|ing)?\s+up|obtain(?:ed)?|item(?:\s+ball)?|poke\s*ball)\b",
+                sg,
+                re.IGNORECASE,
+            )
+        )
+
+    def _try_deterministic_compact_room_continuation(
+        self,
+        *,
+        subgoal: str,
+        subgoal_index: int,
+        action: str,
+        task: str,
+        request: str,
+        result: Dict[str, Any],
+        before_place: Optional[Tuple[int, Tuple[int, int]]],
+        after_place: Optional[Tuple[int, Tuple[int, int]]],
+        from_interruption: bool = False,
+        interruption_state: Optional[str] = None,
+        chain_count: int = 0,
+    ) -> Optional[Tuple[str, Optional[Tuple[str, str]], str, int, bool]]:
+        if (
+            not result.get("succeeded")
+            or chain_count >= self.MAX_DETERMINISTIC_CORRIDOR_CHAIN
+            or self._out_of_calls()
+            or max(0, self._max_steps - self._calls) < 1
+        ):
+            return None
+        if action not in ("MoveTo", "Interact"):
+            return None
+        if self._agent_state() != AgentState.FREE_ROAM or self._is_in_dialogue():
+            return None
+        if self._last_seen_battle_hp is not None:
+            cur_hp, max_hp = self._last_seen_battle_hp
+            if max_hp > 0 and cur_hp * 2 <= max_hp and not self._healing_bag_empty:
+                return None
+        raw_context = f"{self._task or ''} {self._guidance or ''} {subgoal or ''}"
+        if re.search(
+            r"\b(?:buy|purchase|sell|shop|mart|heal|nurse|pc|computer|deposit|withdraw|trade|teach|taught|learn)\b",
+            raw_context,
+            re.IGNORECASE,
+        ):
+            return None
+        gmap = self._global_map()
+        if gmap is None or before_place is None or after_place is None or self._start_place is None:
+            return None
+        b_seg, b_pos = gmap.resolve(before_place[0], before_place[1])
+        a_seg, a_pos = gmap.resolve(after_place[0], after_place[1])
+        s_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
+        if a_seg == s_seg:
+            return None
+        if not hasattr(gmap, "is_compact_enclosed_room") or not gmap.is_compact_enclosed_room(a_seg):
+            return None
+        doors_here = list(gmap.reachable_door_list(a_seg) or [])
+        if len(doors_here) != 1 or not doors_here[0].get("cells"):
+            return None
+        sole_door = doors_here[0]
+        if sole_door.get("leads_to") is None:
+            return None
+        if gmap.resolve(sole_door["leads_to"], (0, 0))[0] != s_seg:
+            return None
+        if action == "MoveTo" and b_seg == a_seg:
+            return None
+        if action == "Interact" and b_seg != a_seg:
+            return None
+
+        after_frame = self._current_frame()
+        if self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
+            return None
+        self._perceive(after_frame)
+        after_identified = self._identified
+        after_people = self._last_perceived_people or {}
+        after_kinds = self._last_perceived_kinds or {}
+        diag_text = str(result.get("dialogue") or result.get("notes") or "")
+        if not from_interruption and re.search(
+            r"\b(?:received\s+(?:tm|hm)\d+|received\s+[a-z0-9]|obtained\s+(?:tm|hm)\d+|gave\s+(?:the\s+player\s+)?(?:tm|hm)\d+)\b",
+            diag_text,
+            re.IGNORECASE,
+        ):
+            return None
+
+        new_idx = subgoal_index
+        if action == "MoveTo" and b_seg != a_seg:
+            if not re.search(
+                r"\b(?:enter(?:ed|ing)?|step(?:ped|ping)?\s+(?:into|through|inside)|inside\s+the\s+(?:cabin|room|building|house)|door(?:way)?)\b",
+                subgoal or "",
+                re.IGNORECASE,
+            ):
+                return None
+            if not self.plan or subgoal_index + 1 >= len(self.plan):
+                return None
+            if not self._is_compact_room_exploration_subgoal(self.plan[subgoal_index + 1]):
+                return None
+            new_idx = subgoal_index + 1
+        else:
+            if not self._is_compact_room_exploration_subgoal(subgoal):
+                return None
+
+        item_candidates: List[Tuple[int, Tuple[int, int]]] = []
+        for (lx, ly), kind in after_kinds.items():
+            if kind != "item" or (lx, ly) == (0, 0) or not in_bounds((lx, ly)):
+                continue
+            item_goals = approach_cells(after_kinds, (lx, ly), identified=after_identified, people=after_people)
+            if not item_goals:
+                continue
+            if (0, 0) in item_goals:
+                item_candidates.append((0, (lx, ly)))
+            else:
+                sp = shortest_path(after_kinds, (0, 0), item_goals, people=after_people)
+                if sp is not None:
+                    item_candidates.append((len(sp), (lx, ly)))
+        item_candidates.sort(key=lambda item: (item[0], abs(item[1][0]) + abs(item[1][1])))
+
+        if (
+            not item_candidates
+            and self.plan
+            and new_idx < len(self.plan)
+            and self._is_pure_item_collection_subgoal(self.plan[new_idx])
+            and new_idx + 1 < len(self.plan)
+            and self._is_compact_room_exploration_subgoal(self.plan[new_idx + 1])
+        ):
+            new_idx += 1
+
+        interacted_here: set = set()
+        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
+            try:
+                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
+                if r_seg == a_seg:
+                    interacted_here.add(r_pos)
+            except Exception:  # noqa: BLE001
+                pass
+        npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
+        marks = []
+        if npc_reg is not None and hasattr(npc_reg, "map_people"):
+            try:
+                marks = list(npc_reg.map_people(gmap, a_seg))
+            except Exception:  # noqa: BLE001
+                marks = []
+        talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"} | interacted_here
+        for m in marks:
+            if getattr(m, "talked", "no") != "no":
+                for esq in (getattr(m, "earlier", None) or ()):
+                    talked_squares.add(esq)
+
+        untalked_on_screen: List[Tuple[int, Tuple[int, int]]] = []
+        for p_cell, p_label in after_people.items():
+            if p_cell == (0, 0) or not in_bounds(p_cell) or str(p_label or "").startswith("sign:"):
+                continue
+            lower_lbl = str(p_label or "").lower()
+            if "talked to here" in lower_lbl and "not talked to here" not in lower_lbl:
+                continue
+            abs_sq = (a_pos[0] + p_cell[0], a_pos[1] + p_cell[1])
+            if any(abs(abs_sq[0] - ts[0]) + abs(abs_sq[1] - ts[1]) <= 1 for ts in talked_squares):
+                continue
+            p_goals = approach_cells(after_kinds, p_cell, identified=after_identified, people=after_people)
+            if not p_goals:
+                continue
+            if (0, 0) in p_goals:
+                untalked_on_screen.append((0, p_cell))
+            else:
+                sp = shortest_path(after_kinds, (0, 0), p_goals, people=after_people)
+                if sp is not None:
+                    untalked_on_screen.append((len(sp), p_cell))
+        untalked_on_screen.sort(key=lambda item: (item[0], abs(item[1][0]) + abs(item[1][1])))
+
+        if action == "MoveTo" and b_seg != a_seg:
+            action_summary = f"The player stepped through the doorway into the compact room (area #{a_seg} at {a_pos})"
+        elif from_interruption:
+            action_summary = (
+                f"The player completed {request} and cleared the resulting {interruption_state or 'battle'} "
+                f"inside the compact room (now in free roam at {a_pos})"
+            )
+        else:
+            action_summary = f"The player completed {request} inside the compact room at {a_pos}"
+
+        if item_candidates:
+            _, rel_item = item_candidates[0]
+            summary = f"{action_summary}; an uncollected item ball is visible on screen at {rel_item}."
+            next_reasoning = (
+                f"Inside the compact room at {a_pos}, an item ball is visible and reachable at {rel_item}; "
+                f"interacting with it will pick it up."
+            )
+            return summary, ("Interact", f"item at {rel_item}"), next_reasoning, new_idx, False
+
+        if untalked_on_screen:
+            _, rel_person = untalked_on_screen[0]
+            summary = f"{action_summary}; the next untalked-to person in the room is visible at {rel_person}."
+            next_reasoning = (
+                f"Inside the compact room at {a_pos}, an untalked-to person is reachable on screen at {rel_person}; "
+                f"interacting with them will talk to or battle them."
+            )
+            return summary, ("Interact", f"person at {rel_person}"), next_reasoning, new_idx, False
+
+        untalked_n = (
+            gmap._unexplored_indoor_people_count(a_seg)
+            if hasattr(gmap, "_unexplored_indoor_people_count")
+            else 0
+        )
+        has_uninteracted_mark = any(
+            getattr(m, "talked", "no") == "no"
+            and not any(abs(m.square[0] - ts[0]) + abs(m.square[1] - ts[1]) <= 1 for ts in talked_squares)
+            for m in marks
+        )
+        frontiers = gmap.frontier(a_seg)
+        if untalked_n > 0 or has_uninteracted_mark or frontiers:
+            return None
+
+        exit_idx = None
+        if self.plan:
+            for idx_cand in range(new_idx + 1, len(self.plan)):
+                if self._is_returning_exit_subgoal(self.plan[idx_cand]):
+                    exit_idx = idx_cand
+                    break
+                if not self._is_compact_room_exploration_subgoal(self.plan[idx_cand]):
+                    break
+        if exit_idx is not None:
+            exit_cell = min(
+                sole_door["cells"],
+                key=lambda c: abs(c[0] - a_pos[0]) + abs(c[1] - a_pos[1]),
+            )
+            rel_exit = (exit_cell[0] - a_pos[0], exit_cell[1] - a_pos[1])
+            if (
+                rel_exit != (0, 0)
+                and in_bounds(rel_exit)
+                and after_kinds.get(rel_exit) == WALKABLE
+                and shortest_path(after_kinds, (0, 0), [rel_exit], people=after_people) is not None
+            ):
+                summary = (
+                    f"{action_summary}, finishing all occupants and items in this compact room "
+                    f"(0 untalked-to people, 0 items, and 0 unexplored edges remaining); "
+                    f"advancing to exit via the exit mat at {rel_exit}."
+                )
+                next_reasoning = (
+                    f"All occupants and items in this compact room have been handled and the sole exit mat "
+                    f"is visible on screen at {rel_exit} with an unobstructed path."
+                )
+                return summary, ("MoveTo", f"exit mat at {rel_exit}"), next_reasoning, exit_idx, False
+            return (
+                f"{action_summary}, finishing all occupants and items in this compact room.",
+                None,
+                "",
+                exit_idx - 1,
+                True,
+            )
+
+        summary = (
+            f"{action_summary}, completing the exploration of this compact room "
+            f"(0 untalked-to people, 0 items, and 0 unexplored edges remaining)."
+        )
+        return summary, None, "", new_idx, True
+
     def _pursue(self, subgoal: str, subgoal_index: int = 0) -> Tuple[str, List[str], int]:
         self._active_subgoal = subgoal
         attempts: List[str] = []
@@ -5203,6 +5595,52 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if self._env_done():
                     return "env_done", attempts, subgoal_index
                 if handled.get("succeeded"):
+                    if action == "Interact" and (result.get("dialogue") or handled.get("dialogue") or handled.get("succeeded")):
+                        interacted_places = getattr(self, "_interacted_places", None)
+                        if interacted_places is None:
+                            interacted_places = set()
+                            self._interacted_places = interacted_places
+                        for pl in (before_place, after_place):
+                            if pl is not None:
+                                interacted_places.add(pl)
+                        if before_place is not None:
+                            for dx, dy in parse_all_cells(task or ""):
+                                interacted_places.add((before_place[0], (before_place[1][0] + dx, before_place[1][1] + dy)))
+                    compact_cont = (
+                        self._try_deterministic_compact_room_continuation(
+                            subgoal=subgoal,
+                            subgoal_index=subgoal_index,
+                            action=action,
+                            task=task,
+                            request=request,
+                            result=handled,
+                            before_place=before_place,
+                            after_place=after_place,
+                            from_interruption=True,
+                            interruption_state=state,
+                            chain_count=det_chain_count,
+                        )
+                        if action == "Interact"
+                        else None
+                    )
+                    if compact_cont is not None:
+                        det_chain_count += 1
+                        summary, next_decision, next_reasoning, new_idx, room_complete = compact_cont
+                        if new_idx != subgoal_index and self.plan and 0 <= new_idx < len(self.plan):
+                            subgoal_index = new_idx
+                            subgoal = self.plan[subgoal_index]
+                            self._active_subgoal = subgoal
+                        if move_tag and move_tag not in summary:
+                            summary = f"{move_tag} {summary}"
+                        self._note(summary)
+                        attempts.append(f"{request}: {summary}")
+                        if after_place is not None and (not subgoal_places or subgoal_places[-1] != after_place):
+                            subgoal_places.append(after_place)
+                        if room_complete:
+                            return "complete", attempts, subgoal_index
+                        if next_decision is not None:
+                            queued_decision = (next_decision, next_reasoning)
+                        continue
                     complete, summary, reached, replan_needed = self._judge(
                         subgoal, f"{request} (cleared {state})", handled, subgoal_index,
                         move_tag=move_tag, decision_reasoning=decision_reasoning)
@@ -5293,6 +5731,40 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 continue
 
             made_progress = is_move_action and self._made_new_subgoal_progress(before_place, after_place, subgoal_places)
+            compact_cont = (
+                self._try_deterministic_compact_room_continuation(
+                    subgoal=subgoal,
+                    subgoal_index=subgoal_index,
+                    action=action,
+                    task=task,
+                    request=request,
+                    result=result,
+                    before_place=before_place,
+                    after_place=after_place,
+                    from_interruption=False,
+                    chain_count=det_chain_count,
+                )
+                if action in ("MoveTo", "Interact")
+                else None
+            )
+            if compact_cont is not None:
+                det_chain_count += 1
+                summary, next_decision, next_reasoning, new_idx, room_complete = compact_cont
+                if new_idx != subgoal_index and self.plan and 0 <= new_idx < len(self.plan):
+                    subgoal_index = new_idx
+                    subgoal = self.plan[subgoal_index]
+                    self._active_subgoal = subgoal
+                if move_tag and move_tag not in summary:
+                    summary = f"{move_tag} {summary}"
+                self._note(summary)
+                attempts.append(f"{request}: {summary}")
+                if after_place is not None and (not subgoal_places or subgoal_places[-1] != after_place):
+                    subgoal_places.append(after_place)
+                if room_complete:
+                    return "complete", attempts, subgoal_index
+                if next_decision is not None:
+                    queued_decision = (next_decision, next_reasoning)
+                continue
             det_cont = (
                 self._try_deterministic_corridor_continuation(
                     subgoal=subgoal,
@@ -5313,6 +5785,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if det_cont is not None:
                 det_chain_count += 1
                 summary, next_decision, next_reasoning = det_cont
+                if action == "MoveTo" and self.plan and subgoal_index + 1 < len(self.plan):
+                    subgoal_index += 1
+                    subgoal = self.plan[subgoal_index]
+                    self._active_subgoal = subgoal
                 if move_tag and move_tag not in summary:
                     summary = f"{move_tag} {summary}"
                 self._note(summary)

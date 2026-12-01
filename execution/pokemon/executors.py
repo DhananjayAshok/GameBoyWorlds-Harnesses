@@ -321,7 +321,7 @@ def settle_overworld_free_roam(
 
     while state == AgentState.FREE_ROAM and not is_done_fn() and waited < max_cutscene_wait:
         frame = get_frame_fn()
-        if stop_on_overlay and waited > 0 and (_is_overlay(frame) or is_battle_screen(frame)):
+        if stop_on_overlay and (is_battle_screen(frame) or (waited > 0 and _is_overlay(frame))):
             break
         fade_open = is_blank_or_fade_frame(frame)
         if fade_open:
@@ -501,6 +501,7 @@ class InteractionExecutor(PolicyExecutor):
         records: List[EnvironmentStepRecord],
         settle_wait: int = INTERACT_SETTLE_WAIT,
         ignore_localized_motion: bool = False,
+        respect_last_settled: bool = False,
     ):
         state, _, _ = settle_overworld_free_roam(
             env=self._env,
@@ -514,6 +515,7 @@ class InteractionExecutor(PolicyExecutor):
             post_warp_banner_wait=INTERACT_POST_WARP_BANNER_WAIT,
             stop_on_overlay=True,
             record_dialogue_settled=True,
+            respect_last_settled=respect_last_settled,
             ignore_localized_motion=ignore_localized_motion,
         )
         return state
@@ -751,21 +753,34 @@ class InteractionExecutor(PolicyExecutor):
                 state = self._wait_for_interaction(records, settle_wait=INTERACT_POST_DIALOGUE_SETTLE_WAIT)
         return state
 
-    def _settle_after_interaction_dialogue_step(self, records: List[EnvironmentStepRecord]) -> AgentState:
+    def _settle_after_interaction_dialogue_step(
+        self,
+        records: List[EnvironmentStepRecord],
+        *,
+        respect_last_settled: bool = False,
+    ) -> AgentState:
         state = self._agent_state()
         if state == AgentState.FREE_ROAM:
+            cur_frame = self._current_frame()
+            if is_battle_screen(cur_frame):
+                return AgentState.IN_BATTLE
             may_battle = self._task_may_trigger_battle()
             wait_ticks = INTERACT_POST_DIALOGUE_SETTLE_WAIT if may_battle else INTERACT_SETTLE_WAIT
             self._wait_for_interaction(
                 records,
                 settle_wait=wait_ticks,
                 ignore_localized_motion=not may_battle,
+                respect_last_settled=respect_last_settled,
             )
+            if self._agent_state() == AgentState.FREE_ROAM and is_battle_screen(self._current_frame()):
+                return AgentState.IN_BATTLE
             if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
                 self._advance_interaction_overlay(records)
             if self._agent_state() == AgentState.IN_MENU:
                 self._settle_interaction_menu_state(records)
         elif state == AgentState.IN_MENU:
+            if is_battle_screen(self._current_frame()):
+                return AgentState.IN_BATTLE
             self._settle_interaction_menu_state(records)
         return self._agent_state()
 
@@ -1631,15 +1646,22 @@ class InteractionExecutor(PolicyExecutor):
             if self._last_terminated or self._last_truncated:
                 break
             state = self._agent_state()
+            cur_frame = self._current_frame()
+            if state == AgentState.IN_BATTLE or is_battle_screen(cur_frame):
+                break
             if state == AgentState.IN_DIALOGUE:
                 self._clear_interaction_dialogue(records)
                 if self._last_terminated or self._last_truncated:
                     break
-                if self._agent_state() == AgentState.FREE_ROAM and not self._has_interaction_overlay():
-                    self._settle_after_interaction_dialogue_step(records)
+                if (
+                    self._agent_state() == AgentState.FREE_ROAM
+                    and not self._has_interaction_overlay()
+                    and not is_battle_screen(self._current_frame())
+                ):
+                    self._settle_after_interaction_dialogue_step(records, respect_last_settled=True)
             elif state == AgentState.FREE_ROAM and self._has_interaction_overlay():
                 self._advance_interaction_overlay(records)
-            elif state == AgentState.IN_MENU and is_overworld_confirmation_subbox(self._current_frame()):
+            elif state == AgentState.IN_MENU and is_overworld_confirmation_subbox(cur_frame):
                 self._settle_interaction_menu_state(records)
             else:
                 break
