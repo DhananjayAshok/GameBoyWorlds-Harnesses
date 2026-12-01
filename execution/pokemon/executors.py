@@ -5537,10 +5537,10 @@ Press: <one of up, down, left, right, confirm, back>
             not self._bag_scrolled_in_opening
             and cursor_idx == 0
             and bool(items)
+            and has_more
             and (
                 not self._seen_bag_items
-                or items[0] not in self._seen_bag_items
-                or self._seen_bag_items.index(items[0]) == 0
+                or (items[0] in self._seen_bag_items and self._seen_bag_items.index(items[0]) == 0)
             )
         ):
             self._saw_bag_top = True
