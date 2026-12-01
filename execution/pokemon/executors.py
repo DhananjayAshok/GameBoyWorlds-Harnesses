@@ -7370,6 +7370,20 @@ Press: <one of up, down, left, right, confirm, back>
         "WHIRLPOOL",
     )
 
+    def _move_forget_priority_key(self, idx: int, mv: str, text_pos: int = 9999) -> Tuple[int, int, int, int, int]:
+        bp, mtype = CombatExecutor.lookup_move_info(mv)
+        is_non_damaging = 0 if mv in self.NON_DAMAGING_REPLACEABLE_MOVES else 1
+        eff_bp = bp if bp > 0 else (35 if mv in self.WEAK_EARLY_NORMAL_MOVES else 999)
+        if mv in self.WEAK_EARLY_NORMAL_MOVES:
+            tier = 0
+        elif mtype == "NORMAL" and mv not in ("QUICK ATTACK", "QUICK AT", "EXTREMESPEED", "EXTREMES"):
+            tier = 1
+        elif mv in ("QUICK ATTACK", "QUICK AT", "MACH PUNCH", "MACH PUN", "EXTREMESPEED", "EXTREMES"):
+            tier = 2
+        else:
+            tier = 3
+        return (is_non_damaging, eff_bp, tier, text_pos, idx)
+
     def _select_move_to_forget(self, moves: List[str]) -> Optional[Tuple[int, str]]:
         if not moves:
             return None
@@ -7383,7 +7397,7 @@ Press: <one of up, down, left, right, confirm, back>
             for mv in moves:
                 if mv and len(mv) >= 3 and re.search(r"\b" + re.escape(mv) + r"\b", seg):
                     keep_clause_moves.add(mv)
-        replace_clause_moves: List[Tuple[int, str]] = []
+        replace_clause_moves: List[Tuple[Tuple[int, int, int, int, int], int, str]] = []
         for m_rep in re.finditer(
             r"\b(?:REPLACE|REPLACING|OVERWRITE|OVERWRITING|FORGET|FORGETTING|DELETE|DELETING)\b([^.;]*)",
             up_task,
@@ -7394,39 +7408,27 @@ Press: <one of up, down, left, right, confirm, back>
                     mv
                     and len(mv) >= 3
                     and mv not in keep_clause_moves
-                    and re.search(r"\b" + re.escape(mv) + r"\b", seg)
+                    and mv not in self.PROTECTED_HM_MOVES
                 ):
-                    replace_clause_moves.append((idx, mv))
+                    m_pos = re.search(r"\b" + re.escape(mv) + r"\b", seg)
+                    if m_pos:
+                        replace_clause_moves.append(
+                            (self._move_forget_priority_key(idx, mv, m_pos.start()), idx, mv)
+                        )
         if replace_clause_moves:
-            return replace_clause_moves[0]
+            replace_clause_moves.sort(key=lambda item: item[0])
+            _, best_idx, best_mv = replace_clause_moves[0]
+            return (best_idx, best_mv)
         for idx, mv in enumerate(moves):
             if mv in self.NON_DAMAGING_REPLACEABLE_MOVES and mv not in keep_clause_moves:
                 return (idx, mv)
-        for idx, mv in enumerate(moves):
-            if (
-                mv
-                and len(mv) >= 3
-                and mv not in keep_clause_moves
-                and mv not in self.PROTECTED_HM_MOVES
-                and re.search(r"\b" + re.escape(mv) + r"\b", up_task)
-            ):
-                return (idx, mv)
-        candidates: List[Tuple[Tuple[int, int, int, int], int, str]] = []
+        candidates: List[Tuple[Tuple[int, int, int, int, int], int, str]] = []
         for idx, mv in enumerate(moves):
             if mv in self.PROTECTED_HM_MOVES or mv in keep_clause_moves:
                 continue
-            bp, mtype = CombatExecutor.lookup_move_info(mv)
-            is_non_damaging = 0 if mv in self.NON_DAMAGING_REPLACEABLE_MOVES else 1
-            eff_bp = bp if bp > 0 else (35 if mv in self.WEAK_EARLY_NORMAL_MOVES else 999)
-            if mv in self.WEAK_EARLY_NORMAL_MOVES:
-                tier = 0
-            elif mtype == "NORMAL" and mv not in ("QUICK ATTACK", "QUICK AT", "EXTREMESPEED", "EXTREMES"):
-                tier = 1
-            elif mv in ("QUICK ATTACK", "QUICK AT", "MACH PUNCH", "MACH PUN", "EXTREMESPEED", "EXTREMES"):
-                tier = 2
-            else:
-                tier = 3
-            candidates.append(((is_non_damaging, eff_bp, tier, idx), idx, mv))
+            m_pos = re.search(r"\b" + re.escape(mv) + r"\b", up_task) if (mv and len(mv) >= 3) else None
+            t_pos = m_pos.start() if m_pos else 9999
+            candidates.append((self._move_forget_priority_key(idx, mv, t_pos), idx, mv))
         if candidates:
             candidates.sort(key=lambda item: item[0])
             _, best_idx, best_mv = candidates[0]
