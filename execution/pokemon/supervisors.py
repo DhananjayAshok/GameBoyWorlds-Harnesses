@@ -1882,14 +1882,19 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if len(legs) >= 2:
             cur = (0, 0)
             prefix_ok = True
-            for d_leg, n_leg in legs[:-1]:
+            first_leg_reached_edge = False
+            for leg_idx, (d_leg, n_leg) in enumerate(legs[:-1]):
                 dx_l, dy_l = DIRECTIONS[d_leg]
                 for _ in range(n_leg):
+                    if leg_idx == 0 and is_on_edge(cur, d_leg):
+                        first_leg_reached_edge = True
                     nxt = (cur[0] + dx_l, cur[1] + dy_l)
                     if not in_bounds(nxt) or local_kinds.get(nxt) != WALKABLE or nxt in warps:
                         prefix_ok = False
                         break
                     cur = nxt
+                    if leg_idx == 0 and is_on_edge(cur, d_leg):
+                        first_leg_reached_edge = True
                 if not prefix_ok:
                     break
             if prefix_ok:
@@ -1921,10 +1926,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if exact_ok and exact_end != (0, 0):
                     if shortest_path(local_kinds, (0, 0), [exact_end], avoid_cells=warps, people=people) is not None:
                         return "MoveTo", f"{exact_end}"
-            for d_leg, _ in legs:
-                target = self._best_open_edge_target(d_leg, local_kinds)
+            if prefix_ok or first_leg_reached_edge:
+                d_first = legs[0][0]
+                target = self._best_open_edge_target(d_first, local_kinds)
                 if target is not None:
-                    return "MoveOff", f"{d_leg} via {target}"
+                    return "MoveOff", f"{d_first} via {target}"
         elif len(legs) == 1 and legs[0][1] >= 4:
             target = self._best_open_edge_target(legs[0][0], local_kinds)
             if target is not None:
