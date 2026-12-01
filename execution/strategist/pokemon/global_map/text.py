@@ -884,11 +884,11 @@ def door_lines(
         )
         cues = _unentered_door_cues(gmap, door["cells"], ctx=ctx) if leads_to is None else ""
         tier = _door_priority_tier(gmap, leads_to, door["cells"], cues, ctx, gmap.segment)
-        doors.append((tier, abs(dx) + abs(dy), dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, door["cells"]))
+        doors.append((tier, abs(dx) + abs(dy), dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, door["cells"], goal_cell))
     if not doors:
         return []
     lines = ["Doors and stairs in this area (x = steps to the right, y = steps up, measured from you):"]
-    for _tier, steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, d_cells in sorted(doors, key=lambda d: d[:4])[:MAX_DOOR_LINES]:
+    for _tier, steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, d_cells, goal_cell in sorted(doors, key=lambda d: d[:4])[:MAX_DOOR_LINES]:
         behind = (_leads_to_description(gmap, leads_to, door_cells=d_cells)
                   if leads_to is not None else f"NOT entered yet{cues}")
         leg_note = f" [next on-screen leg: {next_leg}]" if next_leg else ""
@@ -920,7 +920,7 @@ def door_lines(
             route_suffix = " (separated by obstacle barrier on current screen — no direct mapped path yet)"
         else:
             route_suffix = ""
-        lines.append(f"- ({dx}, {dy}), {steps} steps {sector(dx, dy) if steps else 'here'}: {behind}{route_suffix}")
+        lines.append(f"- ({dx}, {dy}) [area ({goal_cell[0]}, {goal_cell[1]})], {steps} steps {sector(dx, dy) if steps else 'here'}: {behind}{route_suffix}")
     return lines
 
 

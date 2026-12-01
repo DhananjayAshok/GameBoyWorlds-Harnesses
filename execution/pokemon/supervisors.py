@@ -3970,17 +3970,27 @@ class PokemonPlayThroughSupervisor(Supervisor):
             for cell, cell_q in quarter_tags.items():
                 if cell == (0, 0) or not in_bounds(cell) or cell in seating_floor_cells:
                     continue
-                for q, tag in cell_q.items():
-                    if cell in player_overhang_cells and q in ("bottom_left", "bottom_right") and tag in OVERHANG_TOP_TAGS:
-                        continue
-                    if tag == "item":
-                        out.add(cell)
-                        break
+                valid_q_tags = [
+                    tag
+                    for q, tag in cell_q.items()
+                    if not (cell in player_overhang_cells and q in ("bottom_left", "bottom_right") and tag in OVERHANG_TOP_TAGS)
+                ]
+                if "item" in valid_q_tags and "npc" not in valid_q_tags:
+                    out.add(cell)
         if gmap is not None and seg is not None and pos is not None and 0 <= seg < len(gmap.segments):
             seg_cells = gmap.segments[seg]
+            tile_lookup = getattr(gmap, "_tile_lookup", None) or {}
             for (gx, gy), mc in seg_cells.items():
                 if "item" not in (getattr(mc, "tags", None) or ()):
                     continue
+                if tile_lookup and getattr(mc, "hashes", None):
+                    q_tags = [
+                        gmap._normalized_tile_tag(h, tile_lookup.get(h))
+                        for h in mc.hashes
+                        if h is not None
+                    ]
+                    if "npc" in q_tags:
+                        continue
                 rel = (gx - pos[0], gy - pos[1])
                 if rel != (0, 0) and in_bounds(rel):
                     out.add(rel)
@@ -5659,8 +5669,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 c for c in sole_door["cells"]
                 if (mc := seg_cells.get(c)) is not None and bool(set(mc.tags or ()) & {"entrance", "staircase", "elevator"})
             ]
+            cand_exit_cells = [c for c in (door_warp_cells or sole_door["cells"]) if c != a_pos] or [
+                c for c in sole_door["cells"] if c != a_pos
+            ] or (door_warp_cells or sole_door["cells"])
             exit_cell = min(
-                door_warp_cells or sole_door["cells"],
+                cand_exit_cells,
                 key=lambda c: abs(c[0] - a_pos[0]) + abs(c[1] - a_pos[1]),
             )
             rel_exit = (exit_cell[0] - a_pos[0], exit_cell[1] - a_pos[1])

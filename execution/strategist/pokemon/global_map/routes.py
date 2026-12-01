@@ -200,9 +200,22 @@ def _exits(gmap: GlobalMap) -> Dict[int, List[Dict[str, Any]]]:
             continue
         if not any(e["depart"] == pa and e["to"] == b for e in exits[a]):
             exits[a].append({"from": a, "depart": pa, "direction": direction, "to": b, "arrive": pb})
-    reverse = [{"from": e["to"], "depart": e["arrive"], "direction": OPPOSITE.get(e["direction"]), "to": a,
-                "arrive": e["depart"]}
-               for a, out in exits.items() for e in out if not any(x["to"] == a for x in exits.get(e["to"], []))]
+    reverse = [
+        {
+            "from": e["to"],
+            "depart": e["arrive"],
+            "direction": OPPOSITE.get(e["direction"]),
+            "to": a,
+            "arrive": e["depart"],
+        }
+        for a, out in exits.items()
+        for e in out
+        if not any(x["to"] == a for x in exits.get(e["to"], []))
+        and not (
+            hasattr(gmap, "_is_phantom_interior_ground_warp_endpoint")
+            and gmap._is_phantom_interior_ground_warp_endpoint(e["to"], gmap._door_at(e["to"], e["arrive"]))
+        )
+    ]
     for e in reverse:
         exits[e["from"]].append(e)
     return exits

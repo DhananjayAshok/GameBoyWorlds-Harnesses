@@ -5853,7 +5853,8 @@ class GlobalMap(StrategistArtifact):
                 if other_doors_a:
                     da = min(other_doors_a, key=lambda g: (abs(g[0] - rpa[0]) + abs(g[1] - rpa[1]), g))
             labels[(ra, da)] = rb
-            labels[(rb, db)] = ra
+            if not self._is_phantom_interior_ground_warp_endpoint(rb, db):
+                labels[(rb, db)] = ra
         for i in range(len(self.trail) - 1):
             _, s1, p1 = self.trail[i]
             _, s2, p2 = self.trail[i + 1]
@@ -6917,6 +6918,124 @@ class GlobalMap(StrategistArtifact):
                 return 0
         return untalked_n
 
+    def _is_phantom_interior_ground_warp_endpoint(self, segment: int, dpos: Cell) -> bool:
+        if dpos == (0, 0) or self.info(segment).kind == OUTDOORS:
+            return False
+        seg = self.segments[segment] if 0 <= segment < len(self.segments) else {}
+        mc = seg.get(dpos)
+        if mc is None or mc.kind != WALKABLE or is_door(mc) or mc.tags != ("ground",):
+            return False
+        has_depart_warp = any(
+            self.resolve(wa, wpa)[0] == segment
+            and self.resolve(wb, wpb)[0] != segment
+            and max(abs(self.resolve(wa, wpa)[1][0] - dpos[0]), abs(self.resolve(wa, wpa)[1][1] - dpos[1])) <= DOOR_REACH
+            for _, wa, wpa, wb, wpb in self.warps
+        )
+        if has_depart_warp:
+            return False
+        rec_set = set(self.recessed_south_wall_doorways(segment))
+        if dpos in rec_set:
+            return False
+        if any(dpos in dw["road_cells"] or dpos in dw["wall_cells"] for dw in self.side_gatehouse_doorways(segment)):
+            return False
+        for ox in (-1, 0, 1):
+            for oy in (-1, 0, 1):
+                nb = (dpos[0] + ox, dpos[1] + oy)
+                if nb in rec_set or (nb in seg and is_door(seg[nb])):
+                    return False
+        for (dx1, dy1), (dx2, dy2) in (((0, 1), (0, -1)), ((1, 0), (-1, 0))):
+            c1 = seg.get((dpos[0] + dx1, dpos[1] + dy1))
+            c2 = seg.get((dpos[0] + dx2, dpos[1] + dy2))
+            if (
+                c1 is not None
+                and c2 is not None
+                and c1.kind == WALKABLE
+                and c2.kind == WALKABLE
+                and not is_door(c1)
+                and not is_door(c2)
+                and c1.hashes == mc.hashes == c2.hashes
+                and None not in (mc.hashes or (None,))
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _is_indoor_corridor_turn_pocket(
+        seg: Dict[Cell, MapCell],
+        g: Cell,
+        dx: int,
+        dy: int,
+        void_cells: set,
+        w_xmin: int,
+        w_xmax: int,
+        w_ymin: int,
+        w_ymax: int,
+    ) -> bool:
+        w_width = w_xmax - w_xmin + 1
+        w_height = w_ymax - w_ymin + 1
+        if max(w_width, w_height) <= 14:
+            return False
+        px, py = (0, 1) if dx != 0 else (1, 0)
+        span_cells = [g]
+        left_bound = None
+        right_bound = None
+        for s in range(1, 5):
+            p = (g[0] - s * px, g[1] - s * py)
+            mc = seg.get(p)
+            if mc is not None and mc.kind == WALKABLE and p not in void_cells:
+                span_cells.append(p)
+            else:
+                left_bound = (p, mc)
+                break
+        for s in range(1, 5):
+            p = (g[0] + s * px, g[1] + s * py)
+            mc = seg.get(p)
+            if mc is not None and mc.kind == WALKABLE and p not in void_cells:
+                span_cells.append(p)
+            else:
+                right_bound = (p, mc)
+                break
+        if not (1 <= len(span_cells) <= 3):
+            return False
+        span_perp = {c[1] if dx != 0 else c[0] for c in span_cells}
+        if dx > 0 and g[0] == w_xmax and any(vx > w_xmax and vy in span_perp for vx, vy in void_cells):
+            return False
+        if dx < 0 and g[0] == w_xmin and any(vx < w_xmin and vy in span_perp for vx, vy in void_cells):
+            return False
+        if dy > 0 and g[1] == w_ymax and any(vy > w_ymax and vx in span_perp for vx, vy in void_cells):
+            return False
+        if dy < 0 and g[1] == w_ymin and any(vy < w_ymin and vx in span_perp for vx, vy in void_cells):
+            return False
+        if (
+            left_bound is None
+            or left_bound[1] is None
+            or left_bound[1].kind != BLOCKED
+            or left_bound[0] in void_cells
+            or right_bound is None
+            or right_bound[1] is None
+            or right_bound[1].kind != BLOCKED
+            or right_bound[0] in void_cells
+        ):
+            return False
+        has_perp_void_behind_wall = any(
+            (left_bound[0][0] - k * px, left_bound[0][1] - k * py) in void_cells
+            or (right_bound[0][0] + k * px, right_bound[0][1] + k * py) in void_cells
+            for k in (1, 2)
+        )
+        if not has_perp_void_behind_wall:
+            return False
+        behind = (g[0] - dx, g[1] - dy)
+        mc_behind = seg.get(behind)
+        if mc_behind is None or mc_behind.kind != WALKABLE or behind in void_cells:
+            return False
+        for sx, sy in span_cells:
+            for depth in range(0, 6):
+                p = (sx - depth * dx, sy - depth * dy)
+                mc_p = seg.get(p)
+                if mc_p is not None and is_door(mc_p):
+                    return False
+        return True
+
     def _uncollected_indoor_items_count(
         self,
         segment: int,
@@ -6944,9 +7063,28 @@ class GlobalMap(StrategistArtifact):
                     raise
                 except Exception:  # noqa: BLE001
                     pass
+        tile_lookup = getattr(self, "_tile_lookup", None) or {}
+        compact_exited = (
+            self.is_compact_enclosed_room(segment)
+            and self._unexplored_indoor_people_count(segment) == 0
+            and any(
+                self.resolve(wa, wpa)[0] == segment and self.resolve(wb, wpb)[0] != segment
+                for _, wa, wpa, wb, wpb in self.warps
+            )
+        )
         count = 0
         for pos, mc in seg.items():
             if "item" not in (mc.tags or ()) or pos in inspected_signs:
+                continue
+            if tile_lookup and mc.hashes:
+                q_tags = [
+                    self._normalized_tile_tag(h, tile_lookup.get(h))
+                    for h in mc.hashes
+                    if h is not None
+                ]
+                if "npc" in q_tags or q_tags.count("item") < 3:
+                    continue
+            if compact_exited and "ground" in (mc.tags or ()):
                 continue
             if any((pos[0] + dx, pos[1] + dy) in reach for dx, dy in ((0, 1), (0, -1), (-1, 0), (1, 0))):
                 count += 1
@@ -7154,7 +7292,9 @@ class GlobalMap(StrategistArtifact):
                             or (has_north_void and has_south_void and w_width <= 10 and (v_yspan >= 2 or len(visits) >= 4))
                             or (w_width <= 8 and w_height <= 7 and v_yspan >= 4 and len(visits) >= 4)
                         )
-                        if side_bounded:
+                        if side_bounded and not self._is_indoor_corridor_turn_pocket(
+                            seg, g, dx, dy, void_cells, w_xmin, w_xmax, w_ymin, w_ymax
+                        ):
                             continue
                     if dy != 0 and (g[1] in void_rows or u[1] in void_rows):
                         side_bounded = (
@@ -7162,7 +7302,9 @@ class GlobalMap(StrategistArtifact):
                             or (has_west_void and has_east_void and w_height <= 8 and (v_xspan >= 2 or v_yspan >= 1) and len(visits) >= 3)
                             or (w_width <= 8 and w_height <= 7 and v_xspan >= 4 and len(visits) >= 4)
                         )
-                        if side_bounded:
+                        if side_bounded and not self._is_indoor_corridor_turn_pocket(
+                            seg, g, dx, dy, void_cells, w_xmin, w_xmax, w_ymin, w_ymax
+                        ):
                             continue
                 if cave_void_cells and visits.get(g, 0) == 0:
                     f_void = sum(

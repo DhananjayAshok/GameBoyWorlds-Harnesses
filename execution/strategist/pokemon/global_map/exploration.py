@@ -116,8 +116,8 @@ def explore_text(
             )
             cues = _unentered_door_cues(gmap, door["cells"], ctx=ctx)
             tier = _door_priority_tier(gmap, None, door["cells"], cues, ctx, gmap.segment)
-            unentered_items.append((tier, steps, dx, dy, cues, p_steps, p_moves, next_leg, detour_info))
-        for _tier, steps, dx, dy, cues, p_steps, p_moves, next_leg, detour_info in sorted(unentered_items, key=lambda x: x[:4])[:8]:
+            unentered_items.append((tier, steps, dx, dy, cues, p_steps, p_moves, next_leg, detour_info, goal_cell))
+        for _tier, steps, dx, dy, cues, p_steps, p_moves, next_leg, detour_info, goal_cell in sorted(unentered_items, key=lambda x: x[:4])[:8]:
             leg_note = f" [next on-screen leg: {next_leg}]" if next_leg else ""
             if p_moves:
                 route_note = f" (mapped route, {p_steps} moves: {p_moves}{leg_note})"
@@ -135,7 +135,7 @@ def explore_text(
             else:
                 route_note = ""
             lines.append(
-                f"  - unentered door/stairs at ({dx}, {dy}), {steps} steps {sector(dx, dy) if steps else 'here'}: "
+                f"  - unentered door/stairs at ({dx}, {dy}) [area ({goal_cell[0]}, {goal_cell[1]})], {steps} steps {sector(dx, dy) if steps else 'here'}: "
                 f"NOT entered yet{cues}{route_note}"
             )
     for door in doors:
