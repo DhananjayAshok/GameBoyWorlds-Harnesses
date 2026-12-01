@@ -249,11 +249,10 @@ class PartyInventoryState(StrategistArtifact):
         is_new = norm_move not in self.learned_moves
         if is_new:
             self.learned_moves.append(norm_move)
-        if getattr(self, "last_defeat_episode", None) is not None and (
-            (is_new and (episode_number is None or episode_number >= self.last_defeat_episode))
-            or (episode_number is not None and episode_number > self.last_defeat_episode)
-        ):
-            self.learned_move_since_defeat = True
+            if getattr(self, "last_defeat_episode", None) is not None and (
+                episode_number is None or episode_number >= self.last_defeat_episode
+            ):
+                self.learned_move_since_defeat = True
         if norm_poke:
             self.learned_move_holders[norm_move] = norm_poke
         self._reconcile_active_move_slots()
@@ -874,18 +873,12 @@ class PartyInventoryState(StrategistArtifact):
                     self.last_written = episode_number
 
     def record_defeat(self, episode_number: Optional[int] = None) -> None:
-        same_defeat_ep = (
-            episode_number is not None
-            and self.last_defeat_episode is not None
-            and int(episode_number) == self.last_defeat_episode
-        )
         if episode_number is not None:
             self.last_defeat_episode = int(episode_number)
             self.last_written = int(episode_number)
         self.last_defeat_party_level = self.active_pokemon_level
         self.last_defeat_healing_bag_empty = bool(self.healing_bag_empty)
-        if not same_defeat_ep:
-            self.learned_move_since_defeat = False
+        self.learned_move_since_defeat = False
 
     def record_tried_or_incompatible_tm(
         self,
