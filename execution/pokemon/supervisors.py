@@ -1648,6 +1648,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 "initial_lead_player_revived_on_bench": bool(
                     getattr(ex, "_lead_player_revived_on_bench", False)
                 ),
+                "initial_lead_player_hp": getattr(ex, "_lead_player_hp", None),
                 "initial_cannot_escape_battle": bool(getattr(ex, "_cannot_escape_battle", False)),
                 "initial_lead_player_pokemon_name": getattr(ex, "_lead_player_pokemon_name", None),
                 "initial_active_player_pokemon_name": getattr(ex, "_active_player_pokemon_name", None),

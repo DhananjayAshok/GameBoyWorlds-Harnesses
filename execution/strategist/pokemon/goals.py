@@ -475,6 +475,8 @@ def check_goals(goals: GoalTree, digest: str, notepad: str, vlm_caller: VLMCalle
                     "train",
                     "level",
                     "explore the facility",
+                    "explore its remaining interior",
+                    "before re-challenging the gym leader",
                     "teach",
                     "tm",
                 )

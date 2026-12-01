@@ -2070,9 +2070,19 @@ class PokemonStrategist:
         if not self.party.needs_post_defeat_preparation():
             return False
         has_gym_defeat = any(
-            "gym" in (gmap.info(gmap.resolve(d["segment"], d["pos"])[0]).name or "").lower()
+            "gym" in (
+                (gmap.area_label(gmap.resolve(d["segment"], d["pos"])[0]) or "")
+                + " "
+                + (gmap.info(gmap.resolve(d["segment"], d["pos"])[0]).name or "")
+            ).lower()
             for d in getattr(gmap, "defeats", ())
         )
+        if not has_gym_defeat and getattr(gmap, "defeats", ()):
+            sub = self.goals.frontier()
+            if sub is not None:
+                path_text = " ".join(self.goals.path_to(sub) or ()).lower()
+                if any(kw in path_text for kw in ("gym", "leader")):
+                    has_gym_defeat = True
         return has_gym_defeat
 
     def _sync_party_tms_from_knowledge(self) -> None:
@@ -2140,7 +2150,7 @@ class PokemonStrategist:
         from execution.strategist.pokemon.global_map.text import frontier_targets, project_route_next_leg, sector
 
         gmap = self.global_map
-        if not self._needs_post_gym_defeat_preparation() or not self._healing_bag_empty:
+        if not self._needs_post_gym_defeat_preparation():
             return None
         cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
         if gmap.info(cur_seg).kind == "building":
@@ -2155,6 +2165,7 @@ class PokemonStrategist:
         seg = gmap.segments[cur_seg]
         if not seg:
             return None
+        needs_shop_restock = bool(self._healing_bag_empty)
         doors_here = gmap.reachable_door_list(cur_seg)
         pc_cells: List[Tuple[int, int]] = []
         gym_cells: List[Tuple[int, int]] = []
@@ -2185,11 +2196,47 @@ class PokemonStrategist:
         for d in doors_here:
             leads_to = d.get("leads_to")
             shop_name: Optional[str] = None
+            landmark_name: Optional[str] = None
+            landmark_rem: str = ""
             if leads_to is not None:
                 dest_seg = gmap.resolve(leads_to, (0, 0))[0]
+                if dest_seg == cur_seg:
+                    continue
                 dest_label = (gmap.area_label(dest_seg) or gmap.info(dest_seg).name or "").strip()
-                if re.search(r"\b(?:mart|shop|department\s+store|bazaar|pharmacy)\b", dest_label, re.IGNORECASE):
-                    shop_name = dest_label
+                is_shop_dest = bool(
+                    re.search(r"\b(?:mart|shop|department\s+store|bazaar|pharmacy)\b", dest_label, re.IGNORECASE)
+                )
+                is_gym_or_pc = bool(
+                    re.search(r"\b(?:gym|pok[eé]mon\s+center)\b", dest_label, re.IGNORECASE)
+                )
+                if is_shop_dest:
+                    if needs_shop_restock:
+                        shop_name = dest_label
+                    else:
+                        continue
+                elif not is_gym_or_pc:
+                    br = gmap.branch_exploration(cur_seg, dest_seg)
+                    if not br.get("exhausted", False) and not br.get("connector", False):
+                        u_d = int(br.get("unentered_doors", 0) or 0)
+                        u_f = int(br.get("frontiers", 0) or 0)
+                        u_p = int(br.get("untalked_people", 0) or 0)
+                        u_i = int(br.get("uncollected_items", 0) or 0)
+                        if u_d > 0 or u_f >= 4 or u_p > 0 or u_i > 0:
+                            landmark_name = dest_label or f"area #{dest_seg}"
+                            rem_parts: List[str] = []
+                            if u_d > 0:
+                                rem_parts.append(f"{u_d} unentered interior door{'s' if u_d != 1 else ''}/stairs")
+                            if u_f > 0:
+                                rem_parts.append(f"{u_f} unexplored edge square{'s' if u_f != 1 else ''}")
+                            if u_p > 0:
+                                rem_parts.append(f"{u_p} untalked-to {'person' if u_p == 1 else 'people'}")
+                            if u_i > 0:
+                                rem_parts.append(f"{u_i} uncollected item{'s' if u_i != 1 else ''}")
+                            landmark_rem = ", ".join(rem_parts)
+                        else:
+                            continue
+                    else:
+                        continue
                 else:
                     continue
             cells = d.get("cells") or []
@@ -2211,7 +2258,7 @@ class PokemonStrategist:
                                 if hasattr(gmap, "cell_facility_sign_label")
                                 else None
                             )
-                            if label == "Poké Mart sign":
+                            if label == "Poké Mart sign" and needs_shop_restock:
                                 is_mart = True
                                 break
                     if is_mart:
@@ -2230,6 +2277,8 @@ class PokemonStrategist:
                     min_gym_y = min(c[1] for c in gym_cells)
                     if min_gym_y >= min_pc_y and goal_cell[1] < min_pc_y - 8:
                         in_town_hub = False
+            if leads_to is None and not in_town_hub and not is_mart:
+                continue
             snapped = _snap(gmap, cur_seg, goal_cell, walked)
             found = (
                 path_in_segment(gmap, cur_seg, (px, py), snapped, walked, blocked_moves=seg_blocked)
@@ -2243,9 +2292,17 @@ class PokemonStrategist:
                 if (found is not None and found[1])
                 else None
             )
+            if shop_name is not None:
+                c_kind = "known_shop"
+            elif landmark_name is not None:
+                c_kind = "partial_landmark"
+            else:
+                c_kind = "door"
             candidates.append({
-                "kind": "known_shop" if shop_name is not None else "door",
+                "kind": c_kind,
                 "shop_name": shop_name,
+                "landmark_name": landmark_name,
+                "landmark_rem": landmark_rem,
                 "is_mart": is_mart,
                 "in_town_hub": in_town_hub,
                 "dx": dx,
@@ -2262,6 +2319,7 @@ class PokemonStrategist:
                 key=lambda c: (
                     c["kind"] != "known_shop",
                     not c["is_mart"],
+                    c["kind"] != "partial_landmark",
                     not c["in_town_hub"],
                     c["path_steps"] is None,
                     c["path_steps"] or c["steps"],
@@ -2269,8 +2327,10 @@ class PokemonStrategist:
                 )
             )
             best = candidates[0]
-            if best["in_town_hub"] or best["is_mart"]:
+            if best["in_town_hub"] or best["is_mart"] or best["kind"] == "partial_landmark":
                 return best
+        if not needs_shop_restock:
+            return None
         targets, _ = frontier_targets(gmap, local, blocked_moves=seg_blocked)
         if targets:
             t0 = targets[0]
@@ -2948,12 +3008,21 @@ class PokemonStrategist:
                     self.goals.set_frontier(new_path, n, episode_number=n)
             return
 
-        if subtree.root.source == "excursion" and "restock Potions" in (subtree.root.description or ""):
-            if not self._needs_post_gym_defeat_preparation() or not self._healing_bag_empty:
+        post_defeat_door = self._post_gym_defeat_unvisited_door_in_area()
+        is_post_defeat_door_excursion = bool(
+            subtree.root.source == "excursion"
+            and (
+                "restock Potions" in (subtree.root.description or "")
+                or "before re-challenging the Gym Leader" in (subtree.root.description or "")
+            )
+            and "teach a compatible TM" not in (subtree.root.description or "")
+        )
+        if is_post_defeat_door_excursion:
+            if not self._needs_post_gym_defeat_preparation() or post_defeat_door is None:
                 self.goals.set_status(
                     path,
                     "complete",
-                    "Restocked healing items or improved party readiness after the Gym defeat.",
+                    "Restocked healing items or completed town facility preparation after the Gym defeat.",
                     episode_number=n,
                 )
                 next_sub = self.goals.frontier()
@@ -2967,8 +3036,8 @@ class PokemonStrategist:
                 path = self.goals.path_to(subtree)
                 if path is None:
                     return
+                is_post_defeat_door_excursion = False
 
-        post_defeat_door = self._post_gym_defeat_unvisited_door_in_area()
         if post_defeat_door is not None:
             sdx, sdy = post_defeat_door["dx"], post_defeat_door["dy"]
             ssteps, ssec = post_defeat_door["steps"], post_defeat_door["sector"]
@@ -2989,6 +3058,21 @@ class PokemonStrategist:
                     f"Walk to ({sdx}, {sdy}), enter {sname}, buy as many Potions or Super Potions as you can afford "
                     f"from the clerk behind the counter, and exit back outside before returning to the battle."
                 )
+            elif post_defeat_door.get("kind") == "partial_landmark":
+                lname = post_defeat_door.get("landmark_name") or "the town facility"
+                lrem = post_defeat_door.get("landmark_rem") or "unexplored interior squares"
+                shop_desc = (
+                    f"Walk to {lname} at ({sdx}, {sdy}), enter the doorway, and explore its remaining interior "
+                    f"to battle trainers or obtain rewards before re-challenging the Gym Leader"
+                )
+                shop_details = (
+                    f"Your party lost the Gym battle at Lv. {self.party.last_defeat_party_level or self.party.active_pokemon_level or '?'} "
+                    f"and has not yet gained a level or learned a new move since that defeat, while {lname} in this town "
+                    f"at relative ({sdx}, {sdy}) ({ssteps} steps {ssec} from current position {cur_pos}){sroute} is "
+                    f"not fully explored ({lrem} inside). Walk to ({sdx}, {sdy}), enter {lname}, reveal the remaining "
+                    f"interior squares, and talk to or battle the people inside to gain experience and rewards before "
+                    f"returning to the Gym."
+                )
             elif post_defeat_door.get("kind") == "frontier":
                 shop_desc = (
                     f"Explore the unmapped town street at ({sdx}, {sdy}) to uncover town shop or facility "
@@ -3006,13 +3090,13 @@ class PokemonStrategist:
                     f"and restock Potions or supplies before re-challenging the Gym Leader"
                 )
                 shop_details = (
-                    f"Your bag has 0 healing items (`healing_bag_empty`) after losing a Gym battle, and there is an "
+                    f"Your party lost the Gym battle without gaining a level since that defeat, and there is an "
                     f"unentered building doorway in this town at relative ({sdx}, {sdy}) ({ssteps} steps {ssec} from "
                     f"current position {cur_pos}, `NOT entered yet`){sroute}. Walk to and enter ({sdx}, {sdy}) to "
-                    f"check if it is a Poké Mart or Department Store where you can buy Potions (or obtain an item/clue) "
+                    f"explore the building, talk to the people inside, and buy Potions or obtain supplies/experience "
                     f"before returning to the Gym."
                 )
-            if subtree.root.source == "excursion" and "restock Potions" in (subtree.root.description or ""):
+            if is_post_defeat_door_excursion:
                 if subtree.root.description != shop_desc or subtree.root.details != shop_details:
                     self.goals.edit(
                         path,
@@ -3022,14 +3106,14 @@ class PokemonStrategist:
                         episode_number=n,
                     )
                 return
-            if "restock Potions" not in (subtree.root.description or ""):
+            if not is_post_defeat_door_excursion:
                 self.goals.add_under(
                     path,
                     GoalNode(
                         description=shop_desc,
                         details=shop_details,
                         source="excursion",
-                        source_description="Restock healing items or explore unvisited town buildings after Gym defeat with empty bag",
+                        source_description="Restock healing items or explore unexhausted town buildings after Gym defeat",
                         achievable_without_subgoals=n,
                         frontier_since=n,
                     ),
@@ -3345,6 +3429,18 @@ class PokemonStrategist:
                             f"{post_defeat_door['sector']}){s_route}. Walk to and enter {sname} at ({sdx}, {sdy}), buy as "
                             f"many Potions or Super Potions as you can afford from the clerk behind the counter, and exit "
                             f"back outside BEFORE returning to the battle."
+                        )
+                    elif post_defeat_door.get("kind") == "partial_landmark":
+                        lname = post_defeat_door.get("landmark_name") or "the town facility"
+                        lrem = post_defeat_door.get("landmark_rem") or "unexplored interior squares"
+                        shop_note = (
+                            f"- Post-defeat preparation priority: Your party lost in the Gym at Lv. "
+                            f"{self.party.last_defeat_party_level or self.party.active_pokemon_level or '?'} and has NOT "
+                            f"gained a level since that defeat, while {lname} at ({sdx}, {sdy}) ({post_defeat_door['steps']} "
+                            f"steps {post_defeat_door['sector']}){s_route} is not fully explored ({lrem} inside). Do NOT "
+                            f"walk straight back into the Gym yet (even if an older Immediate plan above says to enter the "
+                            f"Gym): walk to and enter {lname} at ({sdx}, {sdy}) to explore its remaining interior, battle "
+                            f"any trainers inside for experience, and obtain rewards BEFORE returning to the Gym."
                         )
                     elif post_defeat_door.get("kind") == "frontier":
                         shop_note = (
@@ -3875,17 +3971,17 @@ class PokemonStrategist:
                     0,
                     f"Open the Start menu and teach a compatible TM from your bag ({tm_list_str}) to strengthen your active Pokémon's moveset before re-challenging the Gym Leader.",
                 )
-        if is_gym_defeat and self._healing_bag_empty:
+        if is_gym_defeat and (self._healing_bag_empty or self._post_gym_defeat_unvisited_door_in_area() is not None):
             has_restock_or_train = any(
                 any(
                     kw in p.lower()
-                    for kw in ("potion", "restock", "shop", "mart", "department", "train", "level")
+                    for kw in ("potion", "restock", "shop", "mart", "department", "train", "level", "explore", "theater", "tower", "facility")
                 )
                 for p in prepares
             )
             if not has_restock_or_train:
                 prepares.append(
-                    "Explore unentered town buildings and shops to restock Potions or train your party to a higher level before re-challenging the Gym Leader."
+                    "Explore unentered or partially explored town buildings and shops to restock Potions, battle trainers for experience, or obtain rewards before re-challenging the Gym Leader."
                 )
         if prepares:
             frontier = self.goals.frontier()
