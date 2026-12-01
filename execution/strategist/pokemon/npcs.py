@@ -2541,6 +2541,40 @@ class NPCRegistry(StrategistArtifact):
                 a, b = self.last_seen(gmap, older), self.last_seen(gmap, newer)
                 if a and b and a[0] == b[0] and _manhattan(a[1], b[1]) <= NEAR:
                     self.merge_npcs(older, newer)
+        if gmap is not None:
+            self._consolidate_wandering_duplicates(gmap)
+
+    def _consolidate_wandering_duplicates(self, gmap: GlobalMap) -> None:
+        people = sorted(self.live_npcs(), key=lambda n: n.created)
+        for i, older in enumerate(people):
+            if older.merged_into is not None or self.look_of(older).kind_hint == "object":
+                continue
+            for newer in people[i + 1:]:
+                if newer.merged_into is not None or self.look_of(newer).kind_hint == "object":
+                    continue
+                older_talked = bool(older.conversations)
+                newer_talked = bool(newer.conversations)
+                if older_talked == newer_talked:
+                    continue
+                if not self.can_merge_npcs(older, newer, gmap, max_same_segment_dist=1):
+                    continue
+                older_segs = {self.place(gmap, s)[0] for s in older.sightings}
+                newer_segs = {self.place(gmap, s)[0] for s in newer.sightings}
+                shared_segs = older_segs & newer_segs
+                if not shared_segs:
+                    continue
+                min_d = min(
+                    _manhattan(a, b)
+                    for seg in shared_segs
+                    for a in self.squares_in(gmap, older, seg)
+                    for b in self.squares_in(gmap, newer, seg)
+                )
+                cand_link = (older.id in newer.candidates) or (newer.id in older.candidates)
+                if min_d <= 1 and (cand_link or min_d == 0):
+                    keep, drop = (older, newer) if older_talked else (newer, older)
+                    self._merge_look_and_npc(keep, drop, max_same_segment_dist=1)
+                    if older.merged_into is not None:
+                        break
 
     def prepare_episode_summaries(self, gmap: GlobalMap,
                                   vlm_caller: Optional[Callable[[str], Callable[..., Any]]] = None) -> None:
@@ -2773,9 +2807,34 @@ class NPCRegistry(StrategistArtifact):
     def people_block(self, gmap: GlobalMap, max_people: int = 8, max_chars: int = 1800, where: str = "here") -> str:
         # where: "here" when the current screen was placed, else a key of npc_map.WHERE_NOTES.
         rseg = gmap.resolve(gmap.segment, gmap.pos)[0]
-        here = [(npc, square) for npc, square in self.people_here(gmap)
-                if self._episode - self.last_seen(gmap, npc)[2].episode <= STALE_EPISODES
-                and self.look_of(npc).kind_hint != "object"]
+        raw_here = [(npc, square) for npc, square in self.people_here(gmap)
+                    if self._episode - self.last_seen(gmap, npc)[2].episode <= STALE_EPISODES
+                    and self.look_of(npc).kind_hint != "object"]
+        talked_here = [
+            (npc, set(self.squares_in(gmap, npc, rseg)) | {square})
+            for npc, square in raw_here
+            if bool(self._talks_in(gmap, npc, rseg))
+        ]
+        if talked_here:
+            here = []
+            for npc, square in raw_here:
+                if not self._talks_in(gmap, npc, rseg):
+                    npc_sqs = set(self.squares_in(gmap, npc, rseg)) | {square}
+                    is_dup = False
+                    for t_npc, t_sqs in talked_here:
+                        if frozenset((npc.id, t_npc.id)) in self.covisible:
+                            continue
+                        cand_linked = (t_npc.id in (npc.candidates or ())) or (npc.id in (t_npc.candidates or ()))
+                        if any(_manhattan(a, b) <= 1 for a in npc_sqs for b in t_sqs) or (
+                            cand_linked and any(_manhattan(a, b) <= 2 for a in npc_sqs for b in t_sqs)
+                        ):
+                            is_dup = True
+                            break
+                    if is_dup:
+                        continue
+                here.append((npc, square))
+        else:
+            here = raw_here
         maybe = [] if where == "away" else self.unconfirmed(gmap, rseg)
         signs = [] if where == "away" else self.signs_here(gmap)
         if not here and not maybe and not signs:
@@ -3022,6 +3081,33 @@ class NPCRegistry(StrategistArtifact):
         if in_compact is None:
             in_compact = set()
             self._in_compact_room_check = in_compact
+        if filter_compact_props and len(marks) > 1:
+            talked_marks = [m for m in marks if m.talked != "no"]
+            if talked_marks:
+                deduped_marks: List[PersonMark] = []
+                for m in marks:
+                    if m.talked == "no":
+                        m_npc = self.npcs.get(m.npc_id)
+                        m_sqs = [m.square] + list(m.earlier or ())
+                        is_dup = False
+                        for tm in talked_marks:
+                            if frozenset((m.npc_id, tm.npc_id)) in self.covisible:
+                                continue
+                            tm_npc = self.npcs.get(tm.npc_id)
+                            tm_sqs = [tm.square] + list(tm.earlier or ())
+                            cand_linked = bool(
+                                (m_npc is not None and tm.npc_id in (m_npc.candidates or ()))
+                                or (tm_npc is not None and m.npc_id in (tm_npc.candidates or ()))
+                            )
+                            if any(_manhattan(a, b) <= 1 for a in m_sqs for b in tm_sqs) or (
+                                cand_linked and any(_manhattan(a, b) <= 2 for a in m_sqs for b in tm_sqs)
+                            ):
+                                is_dup = True
+                                break
+                        if is_dup:
+                            continue
+                    deduped_marks.append(m)
+                marks = deduped_marks
         if (
             filter_compact_props
             and segment not in in_compact

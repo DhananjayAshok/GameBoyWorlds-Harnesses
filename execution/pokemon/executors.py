@@ -491,8 +491,13 @@ class InteractionExecutor(PolicyExecutor):
                 or has_modal_preview_box(frame)
                 or (has_top_dialogue_box(frame) and not has_menu_cursor(frame)))
 
-    def _step_wait_record(self, records: List[EnvironmentStepRecord]) -> Tuple[np.ndarray, np.ndarray]:
-        wait_record = self._take_action(WaitAction)
+    def _step_wait_record(
+        self,
+        records: List[EnvironmentStepRecord],
+        *,
+        record_step: bool = False,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        wait_record = self._take_action(WaitAction, record_step=record_step)
         records.append(wait_record)
         return wait_record.frame_before, wait_record.frame_after
 

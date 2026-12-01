@@ -877,21 +877,34 @@ class TileRecognizer(StrategistArtifact):
         self._shade_aliases[tile_hash] = candidates[0]
         return candidates[0]
 
-    def _water_shift_match(self, piece: np.ndarray) -> Optional[Tile]:
+    def _water_shift_match(self, piece: np.ndarray, tile_hash: Optional[str] = None) -> Optional[Tile]:
         if piece is None or piece.size == 0 or not self.tiles:
             return None
+        if getattr(self, "_water_bank_size", None) != len(self.tiles):
+            water_list: List[Tuple[Tile, np.ndarray]] = []
+            for tile in self.tiles:
+                if tile.tag == "water" and tile.image is not None:
+                    warr = np.squeeze(np.asarray(tile.image))
+                    if warr.shape == (8, 8) and any(len(np.unique(warr[r, :])) >= 2 for r in range(8)):
+                        water_list.append((tile, warr))
+            self._water_bank = water_list
+            self._water_bank_size = len(self.tiles)
+            self._water_cache: Dict[str, Optional[Tile]] = {}
+        if not self._water_bank:
+            return None
+        if tile_hash is not None and tile_hash in self._water_cache:
+            return self._water_cache[tile_hash]
         arr = np.squeeze(np.asarray(piece))
         if arr.shape != (8, 8):
             return None
-        for tile in self.tiles:
-            if tile.tag != "water" or tile.image is None:
-                continue
-            warr = np.squeeze(np.asarray(tile.image))
-            if warr.shape != (8, 8) or not any(len(np.unique(warr[r, :])) >= 2 for r in range(8)):
-                continue
+        for tile, warr in self._water_bank:
             for shift in range(1, 8):
                 if np.array_equal(np.roll(warr, shift, axis=1), arr):
+                    if tile_hash is not None:
+                        self._water_cache[tile_hash] = tile
                     return tile
+        if tile_hash is not None:
+            self._water_cache[tile_hash] = None
         return None
 
     def _reconcile_water_shift_tiles(self) -> None:
@@ -930,7 +943,7 @@ class TileRecognizer(StrategistArtifact):
                 found[key] = tile
                 recoloured.add(tile_hash)
             else:
-                wtile = self._water_shift_match(piece)
+                wtile = self._water_shift_match(piece, tile_hash)
                 if wtile is not None:
                     found[key] = wtile
         if len(recoloured) >= self.SHADE_SCREEN_EVIDENCE:

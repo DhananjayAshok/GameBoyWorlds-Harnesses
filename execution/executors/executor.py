@@ -60,7 +60,13 @@ You are playing a GameBoy game. The current screen is shown in the image.
             return None
         return self._take_action(action_class, **(kwargs or {}))
 
-    def _take_action(self, action_class: Type[HighLevelAction], **kwargs) -> EnvironmentStepRecord:
+    def _take_action(
+        self,
+        action_class: Type[HighLevelAction],
+        *,
+        record_step: bool = True,
+        **kwargs,
+    ) -> EnvironmentStepRecord:
         before_info = self._env.get_info()
         frame_before = before_info["core"]["current_frame"]
         obs, reward, terminated, truncated, info = self._env.step_high_level_action(
@@ -83,7 +89,8 @@ You are playing a GameBoy game. The current screen is shown in the image.
             reward=reward,
             frame_changed=info["core"]["frame_changed"],
         )
-        self._record_step(record)
+        if record_step:
+            self._record_step(record)
         self._last_terminated = terminated
         self._last_truncated = truncated
         self._last_frame_changed = record.frame_changed

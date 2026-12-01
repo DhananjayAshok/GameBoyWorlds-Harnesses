@@ -120,15 +120,31 @@ def shade_candidates(bank: Tuple[np.ndarray, np.ndarray, np.ndarray], piece: np.
     # A single-shade piece is a recolouring of anything, so too few shades match nothing.
     if n_p < min_shades or len(pixels) == 0:
         return np.zeros(0, dtype=np.int64)
+    valid = n_shades >= min_shades
+    if not valid.any():
+        return np.zeros(0, dtype=np.int64)
+    v_idx = np.flatnonzero(valid)
     # piece = g(bank piece): each bank shade becomes one piece shade, in order
-    forward = _distinct_per_row(shade_index * 256 + p[None, :]) == n_shades
-    if ordered:
-        forward &= np.all(np.diff(p[np.argsort(pixels, axis=1, kind="stable")], axis=1) >= 0, axis=1)
+    forward = np.zeros(len(pixels), dtype=bool)
+    f_ok = _distinct_per_row(shade_index[v_idx] * 256 + p[None, :]) == n_shades[v_idx]
+    if ordered and f_ok.any():
+        f_sub = v_idx[f_ok]
+        f_ord = np.all(np.diff(p[np.argsort(pixels[f_sub], axis=1, kind="stable")], axis=1) >= 0, axis=1)
+        forward[f_sub] = f_ord
+    else:
+        forward[v_idx] = f_ok
     # bank piece = g(piece): each piece shade becomes one bank shade, in order
-    backward = _distinct_per_row(p_index[None, :] * 256 + pixels) == n_p
-    if ordered:
-        backward &= np.all(np.diff(pixels[:, np.argsort(p, kind="stable")], axis=1) >= 0, axis=1)
-    ok = (n_shades >= min_shades) & (forward | backward)
+    backward = np.zeros(len(pixels), dtype=bool)
+    b_idx = v_idx[~forward[v_idx]]
+    if len(b_idx):
+        b_ok = _distinct_per_row(p_index[None, :] * 256 + pixels[b_idx]) == n_p
+        if ordered and b_ok.any():
+            b_sub = b_idx[b_ok]
+            b_ord = np.all(np.diff(pixels[b_sub][:, np.argsort(p, kind="stable")], axis=1) >= 0, axis=1)
+            backward[b_sub] = b_ord
+        else:
+            backward[b_idx] = b_ok
+    ok = valid & (forward | backward)
     if not ok.any():
         return np.zeros(0, dtype=np.int64)
     kept = np.where(ok, np.minimum(n_shades, n_p), -1)
