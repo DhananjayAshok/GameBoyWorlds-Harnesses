@@ -887,21 +887,20 @@ def has_quantity_selector_box(frame: np.ndarray) -> bool:
                         continue
                     if int((inner < DARK_INK).sum()) < 15:
                         continue
-                    if top_ty >= 14:
-                        found_mult = False
-                        for ty in range(top_ty + 1, bot_ty):
-                            for tx in range(left_tx + 1, min(right_tx - 1, max_tx - 2)):
-                                if _tile_row_signature(tiles[ty][tx]) == MULTIPLY_SIGN_SIGNATURE:
-                                    if any(
-                                        _tile_row_signature(tiles[ty][dtx]) in HUD_DIGIT_TEMPLATES
-                                        for dtx in range(tx + 1, min(tx + 4, right_tx))
-                                    ):
-                                        found_mult = True
-                                        break
-                            if found_mult:
-                                break
-                        if not found_mult:
-                            continue
+                    found_mult = False
+                    for ty in range(top_ty + 1, bot_ty):
+                        for tx in range(left_tx + 1, min(right_tx - 1, max_tx - 2)):
+                            if _tile_row_signature(tiles[ty][tx]) == MULTIPLY_SIGN_SIGNATURE:
+                                if any(
+                                    _tile_row_signature(tiles[ty][dtx]) in HUD_DIGIT_TEMPLATES
+                                    for dtx in range(tx + 1, min(tx + 4, right_tx))
+                                ):
+                                    found_mult = True
+                                    break
+                        if found_mult:
+                            break
+                    if not found_mult:
+                        continue
                     return True
     return False
 
@@ -2321,10 +2320,6 @@ def read_quantity_selector_value(frame: np.ndarray) -> Optional[int]:
                                 val = read_tile_quantity(img, ty, tx + 1, min(tx + 4, right_tx))
                                 if val is not None and 1 <= val <= 99:
                                     return val
-                        if top_ty < 11:
-                            val = read_tile_quantity(img, ty, left_tx + 1, min(left_tx + 5, right_tx))
-                            if val is not None and 1 <= val <= 99:
-                                return val
     return None
 
 

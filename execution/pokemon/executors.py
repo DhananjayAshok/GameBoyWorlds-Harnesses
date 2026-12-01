@@ -8685,7 +8685,12 @@ Press: <one of up, down, left, right, confirm, back>
             state = self._effective_menu_state(frame)
             if state != AgentState.IN_MENU:
                 return
-            if not self._has_menu_bottom_box(frame) or has_menu_cursor(frame):
+            if (
+                not self._has_menu_bottom_box(frame)
+                or has_menu_cursor(frame)
+                or has_quantity_selector_box(frame)
+                or is_yes_no_confirmation_subbox_on_yes(frame)
+            ):
                 return
             if has_party_subbox(frame) or pack_action_box_height(frame) >= 4:
                 wait_rec = self._take_action(WaitAction)
@@ -8699,7 +8704,13 @@ Press: <one of up, down, left, right, confirm, back>
             self._scan_move_learning_frame(after_wait)
             self._update_shop_state(after_wait)
             state = self._effective_menu_state(after_wait)
-            if state != AgentState.IN_MENU or not self._has_menu_bottom_box(after_wait) or has_menu_cursor(after_wait):
+            if (
+                state != AgentState.IN_MENU
+                or not self._has_menu_bottom_box(after_wait)
+                or has_menu_cursor(after_wait)
+                or has_quantity_selector_box(after_wait)
+                or is_yes_no_confirmation_subbox_on_yes(after_wait)
+            ):
                 return
             if has_party_subbox(after_wait) or pack_action_box_height(after_wait) >= 4:
                 return
@@ -8716,7 +8727,13 @@ Press: <one of up, down, left, right, confirm, back>
             self._scan_move_learning_frame(after_dismiss)
             self._update_shop_state(after_dismiss)
             state = self._effective_menu_state(after_dismiss)
-            if state != AgentState.IN_MENU or not self._has_menu_bottom_box(after_dismiss) or has_menu_cursor(after_dismiss):
+            if (
+                state != AgentState.IN_MENU
+                or not self._has_menu_bottom_box(after_dismiss)
+                or has_menu_cursor(after_dismiss)
+                or has_quantity_selector_box(after_dismiss)
+                or is_yes_no_confirmation_subbox_on_yes(after_dismiss)
+            ):
                 return
             if has_party_subbox(after_dismiss) or pack_action_box_height(after_dismiss) >= 4:
                 wait_rec = self._take_action(WaitAction)
@@ -8810,12 +8827,23 @@ Press: <one of up, down, left, right, confirm, back>
         matched_items = [
             name
             for name in self._shop_item_prices
-            if re.search(rf"\b{re.escape(name)}S?\b", norm_task)
+            if re.search(rf"(?<![A-Z ])\b{re.escape(name)}S?\b", norm_task)
         ]
         target_items = matched_items if matched_items else list(self._shop_item_prices.keys())
+        is_or_healing_choice = bool(
+            re.search(
+                r"\b(?:SUPER\s+POTIONS?\s+OR\s+POTIONS?|POTIONS?\s+OR\s+SUPER\s+POTIONS?)\b",
+                norm_task,
+            )
+        ) and any(
+            is_healing_item_name(nm) and qty > 0
+            for nm, qty in self._shop_purchased_quantities.items()
+        )
         for name in target_items:
             price = self._shop_item_prices.get(name)
             if price is None or price <= 0 or money < price:
+                continue
+            if is_or_healing_choice and is_healing_item_name(name) and self._shop_purchased_quantities.get(name, 0) == 0:
                 continue
             exp_qty = self._explicit_target_quantity_for_item(name)
             if exp_qty is not None:
@@ -9324,6 +9352,20 @@ Press: <one of up, down, left, right, confirm, back>
                     self.press_outcomes[-1] = (
                         f"{press} (confirmed quantity and YES, purchased {last_qty}x {last_nm} for {last_cost}, and returned to shop item list with {rem_m} remaining)"
                     )
+                elif has_quantity_selector_box(after_settle):
+                    self._auto_adjust_quantity_selector()
+                    if self._last_terminated:
+                        return self._finish(MENU_TERMINATED, "terminated")
+                    if self._last_truncated:
+                        return self._finish(MENU_TRUNCATED, "truncated")
+                    after_settle = self._get_state()["core"]["current_frame"]
+                    self._update_shop_state(after_settle)
+                    q_now = read_quantity_selector_value(after_settle)
+                    if q_now is not None and not self.press_outcomes[-1].endswith(")"):
+                        item_label = f" for {self._active_menu_item}" if self._active_menu_item else ""
+                        self.press_outcomes[-1] = (
+                            f"{press} (opened quantity selector{item_label} at x{q_now:02d} — press confirm to accept x{q_now:02d})"
+                        )
                 else:
                     self.press_outcomes[-1] = f"{press} (settled menu dialogue)"
                 if self._completed_tm_hm_party_attempt and needs_menu_closed:
