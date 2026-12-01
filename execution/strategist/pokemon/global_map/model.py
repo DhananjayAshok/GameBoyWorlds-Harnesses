@@ -672,6 +672,88 @@ class GlobalMap(StrategistArtifact):
                 self.faded = False
                 self.fade_direction = None
 
+    def _sanitize_unplaced_post_warp_state(self) -> None:
+        from execution.perception.pokemon.battle import is_pokedex_or_fullscreen_card_screen
+
+        if (
+            self.trail
+            and self.pos is not None
+            and 0 <= self.segment < len(self.segments)
+            and self.segments[self.segment]
+        ):
+            last_t = int(self.trail[-1][0])
+            if self.step > last_t:
+                seg = self.segments[self.segment]
+                overwritten = [g for g, c in seg.items() if c.last_seen > last_t]
+                with_prior = [g for g in overwritten if getattr(seg[g], "prior", None) is not None]
+                if with_prior:
+                    for g in overwritten:
+                        c = seg.get(g)
+                        if c is None:
+                            continue
+                        pr = getattr(c, "prior", None)
+                        if pr is not None and len(pr) >= 6:
+                            seg[g] = MapCell(*pr[:6])
+                        elif c.first_seen > last_t:
+                            seg.pop(g, None)
+                        else:
+                            c.last_seen = last_t
+                    p_dir = self.pending[0] if (self.pending and self.pending[0] in DIRECTIONS) else None
+                    stepped_pos = (
+                        (self.pos[0] + DIRECTIONS[p_dir][0], self.pos[1] + DIRECTIONS[p_dir][1])
+                        if p_dir in DIRECTIONS
+                        else self.pos
+                    )
+                    d_here = self._door_at(self.segment, self.pos)
+                    d_step = self._door_at(self.segment, stepped_pos)
+                    if (
+                        (d_here in seg and is_door(seg[d_here]) and max(abs(d_here[0] - self.pos[0]), abs(d_here[1] - self.pos[1])) <= DOOR_REACH)
+                        or (d_step in seg and is_door(seg[d_step]) and max(abs(d_step[0] - stepped_pos[0]), abs(d_step[1] - stepped_pos[1])) <= DOOR_REACH)
+                    ):
+                        self.faded = True
+                        if p_dir in DIRECTIONS:
+                            self.fade_direction = p_dir
+                    self._invalidate_query_caches()
+        for si in range(len(self.segments)):
+            if si == 0 or si == self.segment or si in self.merged_into or not self.segments[si]:
+                continue
+            seg_si = self.segments[si]
+            if len(seg_si) > 95 or len(self.visits[si]) > 1:
+                continue
+            im = np.zeros((144, 160), dtype=np.uint8)
+            for (x, y), mc in seg_si.items():
+                r = 4 - y
+                c = x + 4
+                if 0 <= r < 9 and 0 <= c < 10 and mc.pixels is not None:
+                    im[r * 16:(r + 1) * 16, c * 16:(c + 1) * 16] = mc.pixels
+            if not is_pokedex_or_fullscreen_card_screen(np.stack([im] * 3, axis=-1)):
+                continue
+            si_steps = [t for t, s, _ in self.trail if s == si]
+            if not si_steps:
+                continue
+            t_min, t_max = min(si_steps), max(si_steps)
+            before = [(t, s, p) for t, s, p in self.trail if s != si and t < t_min]
+            after = [(t, s, p) for t, s, p in self.trail if s != si and t > t_max]
+            target_sp = (after[0][1], after[0][2]) if after else ((before[-1][1], before[-1][2]) if before else None)
+            if target_sp is None:
+                continue
+            target_seg, target_pos = self.resolve(*target_sp)
+            self.trail = [
+                (t, target_seg, target_pos) if s == si else (t, s, p)
+                for t, s, p in self.trail
+            ]
+            self.naming_queue = [e for e in self.naming_queue if e.get("segment") != si]
+            self.segment_info.pop(si, None)
+            self.merged_into[si] = (target_seg, target_pos)
+            self.segments[si] = {}
+            self.visits[si] = Counter()
+            if si < len(self.blocked_cells):
+                self.blocked_cells[si] = set()
+            if si < len(self.blocked_moves):
+                self.blocked_moves[si] = {}
+            self._clean_warps()
+            self._invalidate_query_caches()
+
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         self.__dict__.setdefault("defeats", [])
@@ -703,6 +785,7 @@ class GlobalMap(StrategistArtifact):
             self.blocked_moves.append({})
         self.__dict__.setdefault("healed_shifts", [])
         self._sanitize_post_defeat_state()
+        self._sanitize_unplaced_post_warp_state()
         self._heal_post_defeat_shifts()
         for si in range(len(self.segments)):
             self._heal_drift_swaths(si)
@@ -2090,7 +2173,9 @@ class GlobalMap(StrategistArtifact):
             self.faded = True
             if direction in DIRECTIONS:
                 self.fade_direction = direction
-        if not free_roam:
+        from execution.perception.pokemon.battle import is_pokedex_or_fullscreen_card_screen
+
+        if not free_roam or is_pokedex_or_fullscreen_card_screen(frame):
             # remember a move under way so the next free-roam frame is placed relative to the last good one
             if was_free_roam and direction in DIRECTIONS:
                 self.pending = (direction, max_steps, reported)
@@ -2315,10 +2400,36 @@ class GlobalMap(StrategistArtifact):
                 exp_steps = int(reported if (reported is not None and reported > 0) else (max_steps if max_steps > 0 else 1))
                 dx_e, dy_e = DIRECTIONS[direction]
                 expected_pos = (self.pos[0] + dx_e * exp_steps, self.pos[1] + dy_e * exp_steps)
+            if not self.faded and not was_in_battle:
+                cur_seg_res, cur_pos_res = self.resolve(self.segment, self.pos) if self.pos is not None else (self.segment, (0, 0))
+                cur_doors = self.door_list(cur_seg_res) if 0 <= cur_seg_res < len(self.segments) else []
+                depart_pos_res = self._warp_departure_pos(direction, max_steps, reported) if self.pos is not None else cur_pos_res
+                near_cur_door = bool(
+                    cur_doors
+                    and any(
+                        max(abs(p_chk[0] - c[0]), abs(p_chk[1] - c[1])) <= DOOR_REACH
+                        for p_chk in (cur_pos_res, depart_pos_res)
+                        if p_chk is not None
+                        for d in cur_doors
+                        for c in d["cells"]
+                    )
+                )
+                cur_is_outdoors = self.info(cur_seg_res).kind == OUTDOORS
+                fallback_allow_fn = lambda si, q: (
+                    (
+                        si == self.segment
+                        or near_cur_door
+                        or (warp_targets and (si, q) in warp_targets)
+                        or (cur_is_outdoors and self.info(si).kind == OUTDOORS)
+                    )
+                    and allow_fn(si, q)
+                )
+            else:
+                fallback_allow_fn = allow_fn
             found = self.relocalise(
                 frame,
                 shift=shift,
-                allowed=allow_fn,
+                allowed=fallback_allow_fn,
                 warp_targets=warp_targets,
                 expected_pos=expected_pos,
             )
@@ -3234,12 +3345,14 @@ class GlobalMap(StrategistArtifact):
             t_min, t_max = min(si_steps), max(si_steps)
             before = [(t, s, p) for t, s, p in self.trail if s != si and t < t_min]
             after = [(t, s, p) for t, s, p in self.trail if s != si and t > t_max]
+            has_enter_warp = any(self.resolve(w[3], w[4])[0] == si for w in self.warps)
+            has_exit_warp = any(self.resolve(w[1], w[2])[0] == si for w in self.warps)
             unwarped_exit_after = bool(
                 after
                 and t_max - t_min <= 2
-                and not any(self.resolve(w[1], w[2])[0] == si for w in self.warps)
+                and not has_exit_warp
             )
-            if self._has_door_warp(si) and not unwarped_exit_after:
+            if (self._has_door_warp(si) or (has_enter_warp and has_exit_warp)) and not unwarped_exit_after:
                 continue
             target_sp = (after[0][1], after[0][2]) if after else ((before[-1][1], before[-1][2]) if before else None)
             if target_sp is None:
@@ -4451,6 +4564,7 @@ class GlobalMap(StrategistArtifact):
     def consolidate(self, judge: Optional[Callable[[int, int, Dict[str, Any]], Optional[bool]]] = None
                     ) -> List[Dict[str, Any]]:
         self._sanitize_post_defeat_state()
+        self._sanitize_unplaced_post_warp_state()
         self._heal_post_defeat_shifts()
         for si in range(len(self.segments)):
             self._heal_drift_swaths(si)
@@ -5017,6 +5131,18 @@ class GlobalMap(StrategistArtifact):
                 continue
             if self._is_scripted_cutscene_warp(a, pa, b, pb, m, source, target, offset):
                 continue
+            ra, rpa = self.resolve(a, pa)
+            rb, rpb = self.resolve(b, pb)
+            if {ra, rb} == {source, target}:
+                da = self._door_at(ra, rpa)
+                db = self._door_at(rb, rpb)
+                seg_a = self.segments[ra] if 0 <= ra < len(self.segments) else {}
+                seg_b = self.segments[rb] if 0 <= rb < len(self.segments) else {}
+                if (
+                    (da in seg_a and is_door(seg_a[da]))
+                    or (db in seg_b and is_door(seg_b[db]))
+                ):
+                    return True
             after.append((t, *moved(a, pa), *moved(b, pb)))
             after_moves.append(m)
             before_warps.append((t, a, pa, b, pb))
@@ -5036,6 +5162,7 @@ class GlobalMap(StrategistArtifact):
                 ov is not None
                 and ov["matches"] >= CONSOLIDATE_MIN_CELLS
                 and ov["agreement"] >= CONSOLIDATE_MIN_AGREEMENT
+                and not self.merge_breaks_doors(other1, other2, ov["offset"])
             ):
                 dq1 = self._door_at(other1, q1)
                 trans_q1 = (dq1[0] + ov["offset"][0], dq1[1] + ov["offset"][1])
@@ -5091,15 +5218,23 @@ class GlobalMap(StrategistArtifact):
             return False
         if self._is_scripted_cutscene_warp(self.segment, self.pos, segment, pos, move):
             return False
-        if (
-            cur_seg != dst_seg
-            and self._has_min_observations(cur_seg)
-            and self.info(dst_seg).kind != OUTDOORS
-        ):
+        if cur_seg != dst_seg and self.info(dst_seg).kind != OUTDOORS:
             doors = self.door_list(dst_seg)
             if doors and not any(
                 max(abs(dst_pos[0] - c[0]), abs(dst_pos[1] - c[1])) <= DOOR_REACH
                 for d in doors
+                for c in d["cells"]
+            ):
+                return True
+        if (
+            not self.faded
+            and cur_seg != dst_seg
+            and (self.info(cur_seg).kind != OUTDOORS or self.info(dst_seg).kind != OUTDOORS)
+        ):
+            cur_doors = self.door_list(cur_seg)
+            if not cur_doors or not any(
+                max(abs(cur_pos[0] - c[0]), abs(cur_pos[1] - c[1])) <= DOOR_REACH
+                for d in cur_doors
                 for c in d["cells"]
             ):
                 return True
@@ -5114,11 +5249,13 @@ class GlobalMap(StrategistArtifact):
             (
                 self.resolve(a, pa)[0] == cur_seg
                 and self.resolve(b, pb)[0] == dst_seg
+                and self._same_door(cur_seg, cur_pos, self.resolve(a, pa)[1])
                 and self._same_door(dst_seg, dst_pos, self.resolve(b, pb)[1])
             )
             or (
                 self.resolve(b, pb)[0] == cur_seg
                 and self.resolve(a, pa)[0] == dst_seg
+                and self._same_door(cur_seg, cur_pos, self.resolve(b, pb)[1])
                 and self._same_door(dst_seg, dst_pos, self.resolve(a, pa)[1])
             )
             for _, a, pa, b, pb in base_warps

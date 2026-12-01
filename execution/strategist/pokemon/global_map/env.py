@@ -102,6 +102,7 @@ class MappingEnvironment:
             is_battle_screen,
             is_blank_or_fade_frame,
             is_false_overworld_menu_state,
+            is_pokedex_or_fullscreen_card_screen,
         )
 
         before = self._env.get_info()
@@ -109,6 +110,8 @@ class MappingEnvironment:
         before_state = before.get("pokemon_core", {}).get("agent_state")
         if before_state == AgentState.IN_MENU and before_frame is not None and is_false_overworld_menu_state(before_frame):
             before_state = AgentState.FREE_ROAM
+        elif before_state == AgentState.FREE_ROAM and before_frame is not None and is_pokedex_or_fullscreen_card_screen(before_frame):
+            before_state = AgentState.IN_DIALOGUE
         was_free = before_state == AgentState.FREE_ROAM
         result = self._env.step_high_level_action(action, **kwargs)
         try:
@@ -122,6 +125,8 @@ class MappingEnvironment:
                 after_state = info.get("pokemon_core", {}).get("agent_state")
                 if after_state == AgentState.IN_MENU and is_false_overworld_menu_state(frame):
                     after_state = AgentState.FREE_ROAM
+                elif after_state == AgentState.FREE_ROAM and is_pokedex_or_fullscreen_card_screen(frame):
+                    after_state = AgentState.IN_DIALOGUE
                 free = after_state == AgentState.FREE_ROAM
                 in_battle = (
                     before_state == AgentState.IN_BATTLE

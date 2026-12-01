@@ -54,6 +54,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  read_party_menu_cursor_slot, read_party_menu_hp,
                                                  read_party_menu_level,
                                                  read_party_menu_members, read_party_menu_status,
+                                                 is_pokedex_or_fullscreen_card_screen,
                                                  is_pokemon_stats_screen,
                                                  read_move_learning_dialogue_status,
                                                  read_pack_pocket_kind,
@@ -245,6 +246,7 @@ def settle_overworld_menu_state(
             or is_battle_screen(frame)
             or (has_top_dialogue_box(frame) and not has_menu_cursor(frame))
             or has_top_dialogue_box(frame)
+            or is_pokedex_or_fullscreen_card_screen(frame)
             or is_false_overworld_menu_state(frame)
         )
         if (not require_waited_for_ready_check or waited > 0) and ready:
@@ -261,6 +263,7 @@ def settle_overworld_menu_state(
             has_menu_cursor(after_frame)
             or is_battle_screen(after_frame)
             or has_top_dialogue_box(after_frame)
+            or is_pokedex_or_fullscreen_card_screen(after_frame)
             or is_false_overworld_menu_state(after_frame)
         ):
             break
@@ -321,6 +324,7 @@ def settle_overworld_free_roam(
         return (
             has_bottom_dialogue_box(fr)
             or has_modal_preview_box(fr)
+            or is_pokedex_or_fullscreen_card_screen(fr)
             or (has_top_dialogue_box(fr) and not has_menu_cursor(fr))
         )
 
@@ -494,6 +498,7 @@ class InteractionExecutor(PolicyExecutor):
         frame = self._current_frame() if frame is None else frame
         return (has_bottom_dialogue_box(frame)
                 or has_modal_preview_box(frame)
+                or is_pokedex_or_fullscreen_card_screen(frame)
                 or (has_top_dialogue_box(frame) and not has_menu_cursor(frame)))
 
     def _step_wait_record(
@@ -697,6 +702,32 @@ class InteractionExecutor(PolicyExecutor):
         ):
             return state
         frame = self._current_frame()
+        if is_pokedex_or_fullscreen_card_screen(frame):
+            for _ in range(4):
+                if self._last_terminated or self._last_truncated or self._agent_state() != AgentState.IN_MENU:
+                    break
+                cur_frame = self._current_frame()
+                if not is_pokedex_or_fullscreen_card_screen(cur_frame):
+                    break
+                back_rec = self._take_action(MenuAction, menu_action="back")
+                records.append(back_rec)
+                if self._last_terminated or self._last_truncated:
+                    return self._agent_state()
+                for _ in range(2):
+                    if (
+                        self._last_terminated
+                        or self._last_truncated
+                        or self._agent_state() != AgentState.IN_MENU
+                        or not is_pokedex_or_fullscreen_card_screen(self._current_frame())
+                    ):
+                        break
+                    self._step_wait_record(records)
+            state = self._agent_state()
+            if state == AgentState.FREE_ROAM:
+                self._wait_for_interaction(records, settle_wait=INTERACT_POST_DIALOGUE_SETTLE_WAIT)
+                if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
+                    self._advance_interaction_overlay(records)
+            return self._agent_state()
         if (
             not has_bottom_dialogue_box(frame)
             or not has_menu_cursor(frame)
@@ -1757,7 +1788,10 @@ class InteractionExecutor(PolicyExecutor):
                     self._settle_after_interaction_dialogue_step(records, respect_last_settled=True)
             elif state == AgentState.FREE_ROAM and self._has_interaction_overlay():
                 self._advance_interaction_overlay(records)
-            elif state == AgentState.IN_MENU and is_overworld_confirmation_subbox(cur_frame):
+            elif state == AgentState.IN_MENU and (
+                is_overworld_confirmation_subbox(cur_frame)
+                or is_pokedex_or_fullscreen_card_screen(cur_frame)
+            ):
                 self._settle_interaction_menu_state(records)
             else:
                 break
@@ -3480,7 +3514,11 @@ def effective_agent_state(raw_state: AgentState, frame: np.ndarray) -> AgentStat
         if not has_menu_cursor(frame):
             if is_battle_screen(frame):
                 return AgentState.IN_BATTLE
-            if has_top_dialogue_box(frame) or is_evolution_screen(frame):
+            if (
+                has_top_dialogue_box(frame)
+                or is_evolution_screen(frame)
+                or is_pokedex_or_fullscreen_card_screen(frame)
+            ):
                 return AgentState.IN_DIALOGUE
             if is_false_overworld_menu_state(frame):
                 return AgentState.FREE_ROAM
@@ -3488,12 +3526,14 @@ def effective_agent_state(raw_state: AgentState, frame: np.ndarray) -> AgentStat
         if (
             (is_overworld_menu_or_ui_screen(frame) or is_tm_hm_startup_dialogue_frame(frame))
             and not is_battle_screen(frame)
+            and not is_pokedex_or_fullscreen_card_screen(frame)
             and not (has_top_dialogue_box(frame) and not has_menu_cursor(frame))
         ):
             return AgentState.IN_MENU
     elif raw_state == AgentState.FREE_ROAM:
         if (has_bottom_dialogue_box(frame)
                 or has_modal_preview_box(frame)
+                or is_pokedex_or_fullscreen_card_screen(frame)
                 or (has_top_dialogue_box(frame) and not has_menu_cursor(frame))):
             return AgentState.IN_DIALOGUE
     return raw_state
@@ -9583,7 +9623,7 @@ class _DialogueSettlingExecutor(PolicyExecutor):
 
     def _is_top_box_dialogue(self, frame=None) -> bool:
         frame = self._current_frame() if frame is None else frame
-        return has_top_dialogue_box(frame) and not has_menu_cursor(frame)
+        return (has_top_dialogue_box(frame) or is_pokedex_or_fullscreen_card_screen(frame)) and not has_menu_cursor(frame)
 
     def _effective_state(self, frame=None, raw_state=None) -> AgentState:
         raw = self._agent_state() if raw_state is None else raw_state

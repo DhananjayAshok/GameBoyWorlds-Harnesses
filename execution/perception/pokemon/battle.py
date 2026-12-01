@@ -2554,8 +2554,36 @@ def is_yes_no_confirmation_subbox_on_yes(frame: np.ndarray) -> bool:
     return False
 
 
+def is_pokedex_or_fullscreen_card_screen(frame: np.ndarray) -> bool:
+    """Return True if the screen displays a full-screen Pokedex entry or informational card layout (species header + HT/WT measurements)."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    ht_6 = read_tile_text(img, 6, 8, 13)
+    wt_8 = read_tile_text(img, 8, 8, 13)
+    if (ht_6 == "HT" or ht_6.startswith("HT ")) and (wt_8 == "WT" or wt_8.startswith("WT ")):
+        name_2 = read_tile_text(img, 2, 8, 19)
+        num_8 = read_tile_text(img, 8, 3, 8)
+        if len(name_2) >= 2 or (num_8.isdigit() and len(num_8) == 3):
+            return True
+    if float((img >= LIGHT_BACKGROUND).mean()) >= 0.65:
+        ht_rows: List[int] = []
+        wt_rows: List[int] = []
+        for ty in range(3, 12):
+            row_txt = read_tile_text(img, ty, 6, 16)
+            if row_txt == "HT" or row_txt.startswith("HT "):
+                ht_rows.append(ty)
+            if row_txt == "WT" or row_txt.startswith("WT "):
+                wt_rows.append(ty)
+        if ht_rows and wt_rows and any(1 <= w - h <= 3 for h in ht_rows for w in wt_rows):
+            return True
+    return False
+
+
 def is_overworld_menu_or_ui_screen(frame: np.ndarray) -> bool:
-    """Return True if the screen displays an overworld or full-screen menu/UI layout (party, Pack, Start menu, Gen 1 item list, shop menu, Pokemon stats summary, top box, or modal preview)."""
+    """Return True if the screen displays an overworld or full-screen menu/UI layout (party, Pack, Start menu, Gen 1 item list, shop menu, Pokemon stats summary, Pokedex entry card, top box, or modal preview)."""
     if frame is None:
         return False
     img = _grey_frame(frame)
@@ -2573,6 +2601,7 @@ def is_overworld_menu_or_ui_screen(frame: np.ndarray) -> bool:
         or is_shop_main_menu_screen(img)
         or is_shop_item_list_screen(img)
         or is_pokemon_stats_screen(img)
+        or is_pokedex_or_fullscreen_card_screen(img)
     )
 
 
