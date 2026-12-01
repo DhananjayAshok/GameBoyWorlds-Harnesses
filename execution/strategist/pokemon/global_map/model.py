@@ -2160,34 +2160,42 @@ class GlobalMap(StrategistArtifact):
             pos = (base_pos[0] + delta[0], base_pos[1] + delta[1])
             step_delta = (pos[0] - prev_pos[0], pos[1] - prev_pos[1])
             shift = tuple((-r) % GRID_SKIP for r in residual)
-            if self._blacks_out(frame, self.segment, pos, shift):
-                if direction in DIRECTIONS and self.pending is None:
-                    self.pending = (direction, max_steps, reported)
-                self.stats["blackout_frames"] += 1
-                return "blank"
-            was_off_grid = prev_residual != (0, 0) or residual != (0, 0)
-            if residual != (0, 0) and not structural and grid_offset(frame) == (0, 0):
-                residual = (0, 0)
-                shift = (0, 0)
-            self.pos, self.residual = pos, residual
-            if not structural and self.residual == (0, 0):
-                snapped = self._snap_within_segment(frame, identified, was_off_grid=was_off_grid)
-                if snapped is not None and snapped != self.pos:
-                    self.pos = snapped
-                    step_delta = (self.pos[0] - prev_pos[0], self.pos[1] - prev_pos[1])
             placement_rejected = False
-            if (
-                not structural
-                and self.residual == (0, 0)
-                and (was_in_battle or had_pending)
-                and not has_bottom_dialogue_box(frame)
-                and not has_modal_preview_box(frame)
-            ):
-                m_pl, ov_pl = self._placement_screen_agreement(frame, self.segment, self.pos, (0, 0))
-                if ov_pl >= 16 and m_pl < 0.40 * ov_pl:
-                    self.pos, self.residual = prev_pos, prev_residual
-                    placed = None
-                    placement_rejected = True
+            if self._blacks_out(frame, self.segment, pos, shift, anchor_delta=delta if delta != (0, 0) else None):
+                if self._wipe_closing(frame):
+                    if direction in DIRECTIONS and self.pending is None:
+                        self.pending = (direction, max_steps, reported)
+                    self.stats["blackout_frames"] += 1
+                    return "blank"
+                placed = None
+                placement_rejected = True
+                if not self.in_battle and self.since_battle_moved:
+                    self.faded = True
+                    if direction in DIRECTIONS:
+                        self.fade_direction = direction
+            was_off_grid = prev_residual != (0, 0) or residual != (0, 0)
+            if not placement_rejected:
+                if residual != (0, 0) and not structural and grid_offset(frame) == (0, 0):
+                    residual = (0, 0)
+                    shift = (0, 0)
+                self.pos, self.residual = pos, residual
+                if not structural and self.residual == (0, 0):
+                    snapped = self._snap_within_segment(frame, identified, was_off_grid=was_off_grid)
+                    if snapped is not None and snapped != self.pos:
+                        self.pos = snapped
+                        step_delta = (self.pos[0] - prev_pos[0], self.pos[1] - prev_pos[1])
+                if (
+                    not structural
+                    and self.residual == (0, 0)
+                    and (was_in_battle or had_pending)
+                    and not has_bottom_dialogue_box(frame)
+                    and not has_modal_preview_box(frame)
+                ):
+                    m_pl, ov_pl = self._placement_screen_agreement(frame, self.segment, self.pos, (0, 0))
+                    if ov_pl >= 16 and m_pl < 0.40 * ov_pl:
+                        self.pos, self.residual = prev_pos, prev_residual
+                        placed = None
+                        placement_rejected = True
             if not placement_rejected:
                 if not structural:
                     self._learn_ledges(base_pos, pos, direction)
@@ -2791,13 +2799,30 @@ class GlobalMap(StrategistArtifact):
         self.stats["within_segment_snaps"] += 1
         return best_pos
 
-    def _blacks_out(self, frame: np.ndarray, segment: int, pos: Cell, shift: Cell = (0, 0)) -> bool:
+    def _blacks_out(
+        self,
+        frame: np.ndarray,
+        segment: int,
+        pos: Cell,
+        shift: Cell = (0, 0),
+        anchor_delta: Optional[Cell] = None,
+    ) -> bool:
         seg = self.segments[segment]
+        anchor_cells = (
+            dict(_local_cells(self.anchor, (0, 0)))
+            if (anchor_delta is not None and self.anchor is not None and shift == (0, 0))
+            else None
+        )
         n = 0
         for (x, y), piece in _local_cells(_screen(frame), shift):
             old = seg.get((pos[0] + x, pos[1] + y))
             if old is not None and old.pixels is not None:
-                n += not _still_lit(piece, old.pixels).all()
+                if not _still_lit(piece, old.pixels).all():
+                    if anchor_cells is not None:
+                        anc_piece = anchor_cells.get((x + anchor_delta[0], y + anchor_delta[1]))
+                        if anc_piece is not None and not _still_lit(anc_piece, old.pixels).all():
+                            continue
+                    n += 1
         return n >= BLACKOUT_CELLS
 
     def _wipe_closing(self, frame: np.ndarray) -> bool:
@@ -2852,7 +2877,7 @@ class GlobalMap(StrategistArtifact):
                     black, white, darkened, compressed = b, w, d, c
                 if (same, -changed) > (best_same, -best_changed):
                     best_same, best_changed = same, changed
-        if black >= BLACKOUT_CELLS and best_same >= WIPE_SAME_RATIO * best_changed:
+        if black >= BLACKOUT_CELLS and best_changed <= 2 and best_same >= WIPE_SAME_RATIO * best_changed:
             return True
         if top_black >= 8 and bot_black >= 8 and left_black >= 7 and right_black >= 7 and black >= IRIS_WIPE_CELLS:
             return True
@@ -5039,13 +5064,13 @@ class GlobalMap(StrategistArtifact):
         return after_conflicts > before_conflicts
 
     def arrival_breaks_doors(self, segment: int, pos: Cell) -> bool:
-        if not self.faded:
-            return False
         if self.in_battle and self.battle_place is None:
             return False
         move = self.fade_direction if self.fade_direction in DIRECTIONS else None
         cur_seg, cur_pos = self.resolve(self.segment, self.pos)
         dst_seg, dst_pos = self.resolve(segment, pos)
+        if not self.faded and cur_seg == dst_seg:
+            return False
         if (cur_seg, cur_pos) == (dst_seg, dst_pos) and move is None:
             return False
         if (

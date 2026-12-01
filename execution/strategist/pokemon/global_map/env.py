@@ -98,7 +98,11 @@ class MappingEnvironment:
 
     def step_high_level_action(self, action, **kwargs):
         from execution.game_api import AgentState, MenuAction, OpenMenuAction
-        from execution.perception.pokemon.battle import is_battle_screen, is_false_overworld_menu_state
+        from execution.perception.pokemon.battle import (
+            is_battle_screen,
+            is_blank_or_fade_frame,
+            is_false_overworld_menu_state,
+        )
 
         before = self._env.get_info()
         before_frame = before.get("core", {}).get("current_frame")
@@ -135,7 +139,11 @@ class MappingEnvironment:
                 )
                 direction, max_steps, reported = _movement(action, kwargs, info, self._map)
                 passed = core.get("transition_passed_frames")
-                faded = not in_menu and passed is not None and any(not has_structure(f) for f in passed)
+                faded = (
+                    not in_menu
+                    and passed is not None
+                    and any(not has_structure(f) or is_blank_or_fade_frame(f) for f in passed)
+                )
                 identified = self._tiles.identify_tiles(frame) if free else {}
                 queued = len(self._map.naming_queue)
                 status = self._map.on_step(

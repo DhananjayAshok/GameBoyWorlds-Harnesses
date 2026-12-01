@@ -1723,6 +1723,9 @@ class PokemonStrategist:
             and self.global_map.pos is not None
             and getattr(self.global_map, "residual", (0, 0)) == (0, 0)
             and not getattr(self.global_map, "faded", False)
+            and getattr(self.global_map, "pending", None) is None
+            and int(getattr(self.global_map, "lost", 0) or 0) == 0
+            and (not getattr(self.global_map, "trail", None) or self.global_map.trail[-1][0] == getattr(self.global_map, "step", None))
         ):
             try:
                 self.global_map.observe(frame, self._identified, record_visit=False)
