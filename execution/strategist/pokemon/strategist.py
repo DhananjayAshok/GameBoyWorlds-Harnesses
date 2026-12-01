@@ -2134,7 +2134,7 @@ class PokemonStrategist:
             if leads_to is not None:
                 dest_seg = gmap.resolve(leads_to, (0, 0))[0]
                 dest_label = (gmap.area_label(dest_seg) or gmap.info(dest_seg).name or "").strip()
-                if re.search(r"(?:mart|shop|department\s+store|bazaar|pharmacy)", dest_label, re.IGNORECASE):
+                if re.search(r"\b(?:mart|shop|department\s+store|bazaar|pharmacy)\b", dest_label, re.IGNORECASE):
                     shop_name = dest_label
                 else:
                     continue
