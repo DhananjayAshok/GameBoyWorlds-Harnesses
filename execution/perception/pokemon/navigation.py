@@ -1143,8 +1143,14 @@ def cell_kinds(
                 if mc is not None and getattr(mc, "kind", None) == WALKABLE:
                     pattern = tuple(hashes.get(cell, {}).get(q) for q in QUARTERS)
                     mc_hashes = getattr(mc, "hashes", None)
+                    is_traversed_dark = (
+                        visits.get(abs_cell, 0) > 0
+                        and hasattr(global_map, "_is_traversed_dark_walkway_cell")
+                        and global_map._is_traversed_dark_walkway_cell(si, abs_cell, mc)
+                    )
                     if (
                         not cap_unknown_at_01
+                        and not is_traversed_dark
                         and mc_hashes
                         and len(pattern) == 4
                         and None not in pattern

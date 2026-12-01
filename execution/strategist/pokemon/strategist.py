@@ -472,7 +472,10 @@ def sanitize_stale_notepad_routes(
                             line = re.sub(r"\d+\s+steps", f"{abs(nx) + abs(ny)} steps", line, count=1)
             text = "\n".join(new_lines)
 
-    blocked_targets = blocked_target_cells(gmap, gmap.segment, blocked_moves)
+    cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
+    seg = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else gmap.current
+    visits_here = gmap.visits[cur_seg] if 0 <= cur_seg < len(getattr(gmap, "visits", ())) else {}
+    blocked_targets = blocked_target_cells(gmap, cur_seg, blocked_moves)
 
     def trace_is_blocked(seq_str: str) -> Tuple[bool, Tuple[int, int]]:
         cx, cy = px, py
@@ -488,7 +491,10 @@ def sanitize_stale_notepad_routes(
                     hit_blocked = True
                 nx, ny = cx + dx, cy + dy
                 c = seg.get((nx, ny))
-                if (nx, ny) in blocked_targets or (c is not None and c.kind in (BLOCKED, LEDGE, LEDGE_LEFT)):
+                is_visited_safe = visits_here.get((nx, ny), 0) > 0 and (nx, ny) not in blocked_targets
+                if (nx, ny) in blocked_targets or (
+                    not is_visited_safe and c is not None and c.kind in (BLOCKED, LEDGE, LEDGE_LEFT)
+                ):
                     hit_blocked = True
                 cx, cy = nx, ny
         return hit_blocked, (cx, cy)
@@ -501,13 +507,36 @@ def sanitize_stale_notepad_routes(
 
     def repl(m: re.Match) -> str:
         prefix, _old_count, mid, seq = m.group(1), m.group(2), m.group(3), m.group(4)
+        full_src = m.string
+        line_start = full_src.rfind("\n", 0, m.start()) + 1
+        line_end = full_src.find("\n", m.end())
+        if line_end == -1:
+            line_end = len(full_src)
+        line_str = full_src[line_start:line_end]
+        if prefix is None:
+            all_line_matches = list(pattern.finditer(line_str))
+            if len(all_line_matches) > 1:
+                return m.group(0)
+            m_from = re.search(r"\bfrom\s*(?:\((-?\d+),\s*(-?\d+)\)|`\((-?\d+),\s*(-?\d+)\)`)", line_str, re.IGNORECASE)
+            if m_from:
+                fx = int(m_from.group(1) if m_from.group(1) is not None else m_from.group(3))
+                fy = int(m_from.group(2) if m_from.group(2) is not None else m_from.group(4))
+                if (fx, fy) != (px, py) and (fx, fy) != (0, 0):
+                    return m.group(0)
+            elif re.search(r"\b(?:step\s+onto|from\s+north\s+of|from\s+south\s+of|from\s+east\s+of|from\s+west\s+of|zig-?zag)\b", line_str, re.IGNORECASE):
+                return m.group(0)
         is_blk, goal = trace_is_blocked(seq)
         if not is_blk:
             return m.group(0)
         goal_cell = seg.get(goal)
+        goal_ok = (
+            goal_cell is None
+            or goal_cell.kind not in (BLOCKED, LEDGE, LEDGE_LEFT)
+            or (visits_here.get(goal, 0) > 0 and goal not in blocked_targets)
+        )
         found = (
-            path_in_segment(gmap, gmap.segment, (px, py), goal, blocked_moves=blocked_moves)
-            if (goal_cell is None or goal_cell.kind not in (BLOCKED, LEDGE, LEDGE_LEFT))
+            path_in_segment(gmap, cur_seg, (px, py), goal, blocked_moves=blocked_moves)
+            if goal_ok
             else None
         )
         if found is not None and found[1]:
@@ -516,9 +545,7 @@ def sanitize_stale_notepad_routes(
             if prefix is not None:
                 return f"{prefix}{new_count}{mid}{new_seq}"
             return new_seq
-        return "route blocked by wall — use live mapped routes below"
-
-    cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
+        return "route blocked by wall — use live mapped routes below" 
     frontiers_here = gmap.frontier(cur_seg)
     cur_label = gmap.area_label(cur_seg)
     merged_into_cur = {

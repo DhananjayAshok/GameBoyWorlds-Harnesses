@@ -10902,6 +10902,108 @@ Press: <one of a, b, start, up, down, left, right>
         self.press_outcomes.append(outcome_label)
         return True
 
+    def _extract_counted_directional_legs(self) -> List[Tuple[str, int]]:
+        task_str = self._task or ""
+        if not self._is_directional_movement_task(task_str, self.termination):
+            return []
+        if re.search(
+            r"\b(?:up\s+and\s+down|down\s+and\s+up|left\s+and\s+right|right\s+and\s+left|back\s+and\s+forth|tall\s+grass|grind|level\s+up|wait)\b",
+            task_str,
+            re.IGNORECASE,
+        ):
+            return []
+        from execution.pokemon.supervisors import parse_free_directional_legs
+
+        return parse_free_directional_legs(task_str, counted_only=True)
+
+    def _execute_counted_directional_legs(self, legs: List[Tuple[str, int]]) -> int:
+        for d_leg, n_leg in legs:
+            dx, dy = DIRECTIONS[d_leg]
+            for _ in range(n_leg):
+                before_place = self._current_map_place()
+                record = self._take_action(MoveStepsAction, direction=d_leg, steps=1)
+                if record is None:
+                    return self._finish(FREE_OUT_OF_STEPS, "out_of_steps")
+                self.presses.append(d_leg)
+                drop_prefix_crops(captured_dialogue_crops([record]), self.dialogue_crops)
+                if self._last_terminated:
+                    self.press_outcomes.append(d_leg)
+                    return self._finish(FREE_TERMINATED, "terminated")
+                if self._last_truncated:
+                    self.press_outcomes.append(d_leg)
+                    return self._finish(FREE_TRUNCATED, "truncated")
+                action_return = (
+                    (record.transition_states[-1]["core"].get("action_return") or {})
+                    if record.transition_states
+                    else {}
+                )
+                taken = int(action_return.get("n_steps_taken", 0) or 0)
+                step_ev = getattr(self._env, "last_step_event", None)
+                step_status = getattr(step_ev, "status", None) if step_ev is not None else None
+                passed = (
+                    record.transition_states[-1]["core"].get("transition_passed_frames")
+                    if record.transition_states
+                    else (
+                        step_ev.info.get("core", {}).get("transition_passed_frames")
+                        if (step_ev is not None and step_ev.info)
+                        else None
+                    )
+                )
+                after_frame = self._get_state()["core"]["current_frame"]
+                if self._agent_state() == AgentState.FREE_ROAM:
+                    box_or_emote = (
+                        has_bottom_dialogue_box(after_frame)
+                        or self._is_top_box_dialogue(after_frame)
+                        or has_emote_bubble(after_frame)
+                    )
+                    if box_or_emote:
+                        self._settle_after_step(settle_wait=FREE_SETTLE_WAIT)
+                        if self._last_terminated:
+                            self.press_outcomes.append(d_leg)
+                            return self._finish(FREE_TERMINATED, "terminated")
+                        if self._last_truncated:
+                            self.press_outcomes.append(d_leg)
+                            return self._finish(FREE_TRUNCATED, "truncated")
+                        after_frame = self._get_state()["core"]["current_frame"]
+                after_place = self._current_map_place()
+                cur_ev = getattr(self._env, "last_step_event", None)
+                cur_status = getattr(cur_ev, "status", None) if cur_ev is not None else step_status
+                wipe_or_transition = self._is_wipe_or_transition_step(after_frame, passed, cur_status)
+                if before_place is not None and after_place is not None and after_place != before_place:
+                    self._clear_blocked_direction(before_place, d_leg)
+                    self.press_outcomes.append(f"{d_leg} (moved {before_place[1]} -> {after_place[1]})")
+                elif taken > 0 and before_place is not None:
+                    est_after = (before_place[1][0] + dx * taken, before_place[1][1] + dy * taken)
+                    self.press_outcomes.append(f"{d_leg} (moved {before_place[1]} -> {est_after})")
+                else:
+                    self.press_outcomes.append(d_leg)
+                if self._effective_state(after_frame) == AgentState.IN_BATTLE or is_battle_screen(after_frame):
+                    return self._finish(FREE_OK, "termination_met")
+                if self._is_dialogue_interruption_frame(after_frame):
+                    self._capture_current_frame_dialogue_crop(after_frame)
+                    return self._finish(FREE_INTERRUPTED, "move_interrupted")
+                if (
+                    before_place is not None
+                    and after_place is not None
+                    and after_place[0] != before_place[0]
+                ):
+                    return self._finish(FREE_OK, "termination_met")
+                if wipe_or_transition:
+                    return self._finish(FREE_OK, "termination_met")
+                if (
+                    before_place is not None
+                    and after_place is not None
+                    and after_place[0] == before_place[0]
+                ):
+                    actual_dx = after_place[1][0] - before_place[1][0]
+                    actual_dy = after_place[1][1] - before_place[1][1]
+                    if (actual_dx, actual_dy) == (0, 0) and taken == 0:
+                        self._record_blocked_direction(before_place, d_leg)
+                        return self._finish(FREE_OUT_OF_STEPS, "out_of_steps")
+                    if (actual_dx, actual_dy) not in ((0, 0), (dx, dy), (2 * dx, 2 * dy)):
+                        return self._finish(FREE_OK, "termination_met")
+        return self._finish(FREE_OK, "termination_met")
+
     def _execute(self) -> int:
         self._last_terminated = False
         self._last_truncated = False
@@ -10917,6 +11019,10 @@ Press: <one of a, b, start, up, down, left, right>
         is_directional_walk = started_in_free_roam and self._is_directional_movement_task(
             self._task or "", self.termination
         )
+        if is_directional_walk:
+            counted_legs = self._extract_counted_directional_legs()
+            if counted_legs:
+                return self._execute_counted_directional_legs(counted_legs)
         for _ in range(self._max_steps):
             frame = self._get_state()["core"]["current_frame"]
             if self.presses and (self._effective_state(frame) == AgentState.IN_BATTLE or is_battle_screen(frame)):

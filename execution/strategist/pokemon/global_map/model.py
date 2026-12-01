@@ -1188,6 +1188,28 @@ class GlobalMap(StrategistArtifact):
         self._invalidate_query_caches()
         return len(restored) + projected
 
+    def _is_traversed_dark_walkway_cell(self, si: int, pos: Cell, mc: Optional[MapCell] = None) -> bool:
+        if self.info(si).kind == OUTDOORS:
+            return False
+        seg = self.segments[si] if 0 <= si < len(self.segments) else None
+        if not seg:
+            return False
+        seg_blocked = self.blocked_cells[si] if si < len(self.blocked_cells) else set()
+        if pos in seg_blocked:
+            return False
+        c = seg.get(pos) if mc is None else mc
+        if c is None or is_door(c):
+            return False
+        if set(c.tags or ()) & {"sign", "interactable object", "pc", "water", "ledge", "right_ledge", "left_ledge", "item", "npc"}:
+            return False
+        if c.kind == WALKABLE:
+            return True
+        if c.pixels is None or getattr(c.pixels, "shape", None) != (16, 16):
+            return False
+        if int(c.pixels[:12, :].min()) != int(c.pixels[:12, :].max()):
+            return False
+        return "ground" in (c.tags or ()) or int(c.pixels[:12, :].max()) > 0
+
     def _heal_visited_ground(self, si: int) -> int:
         seg = self.segments[si] if 0 <= si < len(self.segments) else None
         if not seg or si >= len(self.visits):
@@ -1202,6 +1224,7 @@ class GlobalMap(StrategistArtifact):
                 mc.kind in (WALKABLE, UNKNOWN)
                 or "ground" in mc.tags
                 or self._can_learn_walkable(mc.tags, mc.hashes, mc.pixels)
+                or self._is_traversed_dark_walkway_cell(si, rp, mc)
             ):
                 self.visits[si][rp] = 1
         restored = 0
@@ -1366,6 +1389,56 @@ class GlobalMap(StrategistArtifact):
                     seg[south] = MapCell(WALKABLE, ("ground",), ref.hashes, cs.first_seen, cs.last_seen, ref.pixels)
                     self.visits[si][south] = max(1, self.visits[si].get(south, 0))
                     restored += 1
+        if self.info(si).kind != OUTDOORS and len(trail_list) >= 2:
+            warp_steps = {wt for wt, _, _, _, _ in getattr(self, "warps", ())}
+            defeat_steps = {int(d.get("step", 0)) for d in getattr(self, "defeats", ())}
+            res_trail = [(t, *self.resolve(s, p)) for t, s, p in trail_list]
+            for idx in range(1, len(res_trail)):
+                t0, rs0, rp0 = res_trail[idx - 1]
+                t1, rs1, rp1 = res_trail[idx]
+                if rs0 != si or rs1 != si or rp0 == rp1:
+                    continue
+                if any(t0 < wt <= t1 for wt in warp_steps) or any(t0 < dt <= t1 for dt in defeat_steps):
+                    continue
+                dx = rp1[0] - rp0[0]
+                dy = rp1[1] - rp0[1]
+                dist = abs(dx) + abs(dy)
+                if not (1 < dist <= 6):
+                    continue
+                if not (self._is_traversed_dark_walkway_cell(si, rp0) and self._is_traversed_dark_walkway_cell(si, rp1)):
+                    continue
+                sx = (dx > 0) - (dx < 0)
+                sy = (dy > 0) - (dy < 0)
+                chosen_span: List[Cell] = []
+                if dx == 0 or dy == 0:
+                    span = [(rp0[0] + sx * k, rp0[1] + sy * k) for k in range(dist + 1)]
+                    if all(self._is_traversed_dark_walkway_cell(si, m) for m in span):
+                        chosen_span = span
+                else:
+                    path_xy = (
+                        [(rp0[0] + sx * k, rp0[1]) for k in range(abs(dx) + 1)]
+                        + [(rp1[0], rp0[1] + sy * k) for k in range(1, abs(dy) + 1)]
+                    )
+                    path_yx = (
+                        [(rp0[0], rp0[1] + sy * k) for k in range(abs(dy) + 1)]
+                        + [(rp0[0] + sx * k, rp1[1]) for k in range(1, abs(dx) + 1)]
+                    )
+                    xy_ok = all(self._is_traversed_dark_walkway_cell(si, m) for m in path_xy)
+                    yx_ok = all(self._is_traversed_dark_walkway_cell(si, m) for m in path_yx)
+                    if xy_ok and not yx_ok:
+                        chosen_span = path_xy
+                    elif yx_ok and not xy_ok:
+                        chosen_span = path_yx
+                    elif xy_ok:
+                        chosen_span = path_xy
+                for mid in chosen_span:
+                    mc_mid = seg.get(mid)
+                    if mc_mid is not None and mc_mid.kind == BLOCKED:
+                        mc_mid.kind = WALKABLE
+                        mc_mid.tags = ("ground",)
+                        restored += 1
+                    if self.visits[si].get(mid, 0) == 0:
+                        self.visits[si][mid] = 1
         if not self.visits[si]:
             return restored
         for g, cnt in self.visits[si].items():
@@ -1376,9 +1449,14 @@ class GlobalMap(StrategistArtifact):
                 c is not None
                 and c.kind == BLOCKED
                 and not is_door(c)
-                and "ground" in c.tags
-                and "obstacle" not in c.tags
-                and self._can_learn_walkable(c.tags, c.hashes, c.pixels)
+                and (
+                    (
+                        "ground" in c.tags
+                        and "obstacle" not in c.tags
+                        and self._can_learn_walkable(c.tags, c.hashes, c.pixels)
+                    )
+                    or self._is_traversed_dark_walkway_cell(si, g, c)
+                )
                 and not (set(c.tags) & {"sign", "interactable object", "pc", "water", "ledge", "right_ledge", "left_ledge"})
             ):
                 c.kind = WALKABLE
@@ -2087,7 +2165,11 @@ class GlobalMap(StrategistArtifact):
                 and g not in seg_blocked
                 and kind == BLOCKED
                 and not bool(set(tags) & DOOR_TAGS)
-                and (cell_learnable or ("ground" in old.tags and (abs(x) >= 3 or abs(y) >= 3)))
+                and (
+                    cell_learnable
+                    or ("ground" in old.tags and (abs(x) >= 3 or abs(y) >= 3))
+                    or self._is_traversed_dark_walkway_cell(self.segment, g, old)
+                )
             ):
                 continue
             if (
@@ -2165,6 +2247,7 @@ class GlobalMap(StrategistArtifact):
                 and not cell_learnable
                 and "obstacle" in tags
                 and self.visits[self.segment].get(g, 0) > 0
+                and not self._is_traversed_dark_walkway_cell(self.segment, g, old)
             ):
                 self.visits[self.segment].pop(g, None)
             old.kind, old.tags, old.hashes, old.pixels = kind, tags, hashes, pixels
@@ -5935,8 +6018,17 @@ class GlobalMap(StrategistArtifact):
                     and new_kind in (BLOCKED, UNKNOWN)
                     and not is_door(c)
                     and not bool(set(new_tags) & DOOR_TAGS)
-                    and (learnable or (new_kind == UNKNOWN and "ground" in new_tags))
-                    and (c.kind == WALKABLE or "ground" in c.tags or "ground" in new_tags)
+                    and (
+                        learnable
+                        or (new_kind == UNKNOWN and "ground" in new_tags)
+                        or self._is_traversed_dark_walkway_cell(si, g, c)
+                    )
+                    and (
+                        c.kind == WALKABLE
+                        or "ground" in c.tags
+                        or "ground" in new_tags
+                        or self._is_traversed_dark_walkway_cell(si, g, c)
+                    )
                     and not (set(new_tags) & {"sign", "interactable object", "pc", "water", "ledge", "right_ledge", "left_ledge"})
                 ):
                     new_kind = WALKABLE
@@ -5948,6 +6040,7 @@ class GlobalMap(StrategistArtifact):
                     and new_kind == BLOCKED
                     and "obstacle" in new_tags
                     and not learnable
+                    and not self._is_traversed_dark_walkway_cell(si, g, c)
                 ):
                     self.visits[si].pop(g, None)
                 if (
@@ -5978,6 +6071,10 @@ class GlobalMap(StrategistArtifact):
             merged = self.consolidate(judge=None)
             if merged:
                 changed += len(merged)
+                for m_entry in merged:
+                    t_si = self.resolve(m_entry["target"], (0, 0))[0]
+                    if 0 <= t_si < len(self.segments) and self.segments[t_si]:
+                        changed += self._heal_visited_ground(t_si)
             self._consolidate_sig = (
                 tuple((si, len(seg)) for si, seg in enumerate(self.segments) if seg and si not in self.merged_into),
                 tuple(self.warps),

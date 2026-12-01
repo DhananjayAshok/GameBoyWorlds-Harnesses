@@ -115,8 +115,10 @@ def _parse_count_token(token: str) -> int:
     return _FREE_NUM_WORD_MAP.get(t, 1)
 
 
-def parse_free_directional_legs(instruction: str) -> List[Tuple[str, int]]:
+def parse_free_directional_legs(instruction: str, *, counted_only: bool = False) -> List[Tuple[str, int]]:
     legs: List[Tuple[str, int]] = []
+    last_end: Optional[int] = None
+    last_dc: Optional[Tuple[str, int]] = None
     for m in _FREE_COUNTED_DIR_PATTERN.finditer(instruction):
         d_raw = m.group("dir1") or m.group("dir2")
         c_raw = m.group("cnt1") or m.group("cnt2")
@@ -125,10 +127,19 @@ def parse_free_directional_legs(instruction: str) -> List[Tuple[str, int]]:
             c = _parse_count_token(c_raw)
             if c > 0:
                 if legs and legs[-1][0] == d:
+                    between = instruction[last_end:m.start()].strip().lower() if last_end is not None else ""
+                    if last_dc == (d, c) and re.match(
+                        r"^(?:to\s+(?:walk|move|step|go|head|reach)|in\s+order\s+to\b|\()",
+                        between,
+                    ):
+                        last_end = m.end()
+                        continue
                     legs[-1] = (d, legs[-1][1] + c)
                 else:
                     legs.append((d, c))
-    if legs:
+                last_end = m.end()
+                last_dc = (d, c)
+    if legs or counted_only:
         return legs
     for m in _FREE_CLAUSE_DIR_PATTERN.finditer(instruction):
         prefix = instruction[max(0, m.start() - 4):m.start()].lower()
