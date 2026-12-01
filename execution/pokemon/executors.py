@@ -11122,6 +11122,8 @@ Press: <one of a, b, start, up, down, left, right>
         return parse_free_directional_legs(task_str, counted_only=True)
 
     def _execute_counted_directional_legs(self, legs: List[Tuple[str, int]]) -> int:
+        if self._current_call is None:
+            self._begin_scripted("execute counted directional Free legs")
         for d_leg, n_leg in legs:
             dx, dy = DIRECTIONS[d_leg]
             for _ in range(n_leg):
