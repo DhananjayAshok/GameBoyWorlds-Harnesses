@@ -3522,6 +3522,10 @@ Press: <one of up, down, left, right, confirm, back>
                 else {}
             )
         )
+        self._lead_move_names: Dict[int, str] = dict(self._move_names)
+        self._lead_move_types: Dict[int, str] = dict(self._move_types)
+        self._lead_player_pokemon_name: Optional[str] = kwargs.pop("initial_lead_player_pokemon_name", None)
+        self._active_player_pokemon_name: Optional[str] = kwargs.pop("initial_active_player_pokemon_name", None)
         self._move_pp: Dict[int, Tuple[int, int]] = dict(kwargs.pop("initial_move_pp", None) or {})
         self._zero_pp_slots: Dict[int, str] = {}
         self._known_zero_pp_names: set = set()
@@ -3536,6 +3540,8 @@ Press: <one of up, down, left, right, confirm, back>
         self._immune_moves_for_opponent: Dict[int, str] = dict(
             kwargs.pop("initial_immune_moves_for_opponent", None) or {}
         )
+        self._inferred_opponent_types: set = set(kwargs.pop("initial_inferred_opponent_types", None) or ())
+        self._consecutive_fury_cutter_hits: int = int(kwargs.pop("initial_consecutive_fury_cutter_hits", 0) or 0)
         self._opponent_escalating_move: Optional[str] = kwargs.pop("initial_opponent_escalating_move", None)
         self._opponent_accuracy_lowered: int = int(kwargs.pop("initial_opponent_accuracy_lowered", 0) or 0)
         self._opponent_defense_boosted: int = int(kwargs.pop("initial_opponent_defense_boosted", 0) or 0)
@@ -3864,10 +3870,329 @@ Press: <one of up, down, left, right, confirm, back>
     )
 
     LOW_POWER_UTILITY_HM_MOVES = (
-        "CUT",
         "ROCK SMASH",
         "WHIRLPOOL",
     )
+
+    KNOWN_MOVE_INFO: Dict[str, Tuple[int, str]] = {
+        "TACKLE": (35, "NORMAL"),
+        "SCRATCH": (40, "NORMAL"),
+        "POUND": (40, "NORMAL"),
+        "QUICK ATTACK": (40, "NORMAL"),
+        "QUICK AT": (40, "NORMAL"),
+        "CUT": (50, "NORMAL"),
+        "VICEGRIP": (55, "NORMAL"),
+        "WRAP": (15, "NORMAL"),
+        "BIND": (15, "NORMAL"),
+        "FURY ATTACK": (30, "NORMAL"),
+        "FURY ATT": (30, "NORMAL"),
+        "FURY SWIPES": (36, "NORMAL"),
+        "FURY SWI": (36, "NORMAL"),
+        "DOUBLESLAP": (30, "NORMAL"),
+        "DOUBLESL": (30, "NORMAL"),
+        "COMET PUNCH": (36, "NORMAL"),
+        "COMET PU": (36, "NORMAL"),
+        "HORN ATTACK": (65, "NORMAL"),
+        "HORN ATT": (65, "NORMAL"),
+        "STOMP": (65, "NORMAL"),
+        "HEADBUTT": (70, "NORMAL"),
+        "SLASH": (70, "NORMAL"),
+        "DIZZY PUNCH": (70, "NORMAL"),
+        "DIZZY PU": (70, "NORMAL"),
+        "SWIFT": (60, "NORMAL"),
+        "BITE": (60, "DARK"),
+        "CRUNCH": (80, "DARK"),
+        "FAINT ATTACK": (60, "DARK"),
+        "FAINT AT": (60, "DARK"),
+        "PURSUIT": (40, "DARK"),
+        "THIEF": (40, "DARK"),
+        "SLAM": (80, "NORMAL"),
+        "STRENGTH": (80, "NORMAL"),
+        "MEGA PUNCH": (80, "NORMAL"),
+        "MEGA PUN": (80, "NORMAL"),
+        "HYPER FANG": (80, "NORMAL"),
+        "HYPER FA": (80, "NORMAL"),
+        "EXTREMESPEED": (80, "NORMAL"),
+        "EXTREMES": (80, "NORMAL"),
+        "BODY SLAM": (85, "NORMAL"),
+        "BODY SLA": (85, "NORMAL"),
+        "TAKE DOWN": (90, "NORMAL"),
+        "TAKE DOW": (90, "NORMAL"),
+        "RETURN": (80, "NORMAL"),
+        "TRI ATTACK": (80, "NORMAL"),
+        "TRI ATTA": (80, "NORMAL"),
+        "MEGA KICK": (120, "NORMAL"),
+        "MEGA KIC": (120, "NORMAL"),
+        "DOUBLE-EDGE": (120, "NORMAL"),
+        "DOUBLE-E": (120, "NORMAL"),
+        "HYPER BEAM": (150, "NORMAL"),
+        "HYPER BE": (150, "NORMAL"),
+        "EMBER": (40, "FIRE"),
+        "FIRE SPIN": (15, "FIRE"),
+        "FIRE SPI": (15, "FIRE"),
+        "FLAME WHEEL": (60, "FIRE"),
+        "FLAME WH": (60, "FIRE"),
+        "FIRE PUNCH": (75, "FIRE"),
+        "FIRE PUN": (75, "FIRE"),
+        "FLAMETHROWER": (95, "FIRE"),
+        "FLAMETHR": (95, "FIRE"),
+        "FIRE BLAST": (120, "FIRE"),
+        "FIRE BLA": (120, "FIRE"),
+        "SACRED FIRE": (100, "FIRE"),
+        "SACRED F": (100, "FIRE"),
+        "BUBBLE": (20, "WATER"),
+        "WHIRLPOOL": (15, "WATER"),
+        "WHIRLPOO": (15, "WATER"),
+        "CLAMP": (35, "WATER"),
+        "WATER GUN": (40, "WATER"),
+        "WATER GU": (40, "WATER"),
+        "BUBBLEBEAM": (65, "WATER"),
+        "BUBBLEBE": (65, "WATER"),
+        "OCTAZOOKA": (65, "WATER"),
+        "OCTAZOOK": (65, "WATER"),
+        "WATERFALL": (80, "WATER"),
+        "WATERFAL": (80, "WATER"),
+        "CRABHAMMER": (90, "WATER"),
+        "CRABHAMM": (90, "WATER"),
+        "SURF": (95, "WATER"),
+        "HYDRO PUMP": (120, "WATER"),
+        "HYDRO PU": (120, "WATER"),
+        "ABSORB": (20, "GRASS"),
+        "VINE WHIP": (35, "GRASS"),
+        "VINE WHI": (35, "GRASS"),
+        "MEGA DRAIN": (40, "GRASS"),
+        "MEGA DRA": (40, "GRASS"),
+        "RAZOR LEAF": (55, "GRASS"),
+        "RAZOR LE": (55, "GRASS"),
+        "GIGA DRAIN": (60, "GRASS"),
+        "GIGA DRA": (60, "GRASS"),
+        "PETAL DANCE": (70, "GRASS"),
+        "PETAL DA": (70, "GRASS"),
+        "SOLARBEAM": (120, "GRASS"),
+        "SOLARBEA": (120, "GRASS"),
+        "THUNDERSHOCK": (40, "ELECTRIC"),
+        "THUNDERS": (40, "ELECTRIC"),
+        "SPARK": (65, "ELECTRIC"),
+        "THUNDERPUNCH": (75, "ELECTRIC"),
+        "THUNDERP": (75, "ELECTRIC"),
+        "THUNDERBOLT": (95, "ELECTRIC"),
+        "THUNDERB": (95, "ELECTRIC"),
+        "THUNDER": (120, "ELECTRIC"),
+        "ZAP CANNON": (100, "ELECTRIC"),
+        "ZAP CANN": (100, "ELECTRIC"),
+        "POWDER SNOW": (40, "ICE"),
+        "POWDER S": (40, "ICE"),
+        "ICY WIND": (55, "ICE"),
+        "AURORA BEAM": (65, "ICE"),
+        "AURORA B": (65, "ICE"),
+        "ICE PUNCH": (75, "ICE"),
+        "ICE PUNC": (75, "ICE"),
+        "ICE BEAM": (95, "ICE"),
+        "BLIZZARD": (120, "ICE"),
+        "ROCK SMASH": (20, "FIGHTING"),
+        "ROCK SMA": (20, "FIGHTING"),
+        "KARATE CHOP": (50, "FIGHTING"),
+        "KARATE C": (50, "FIGHTING"),
+        "LOW KICK": (50, "FIGHTING"),
+        "DOUBLE KICK": (60, "FIGHTING"),
+        "DOUBLE K": (60, "FIGHTING"),
+        "MACH PUNCH": (40, "FIGHTING"),
+        "MACH PUN": (40, "FIGHTING"),
+        "VITAL THROW": (70, "FIGHTING"),
+        "VITAL TH": (70, "FIGHTING"),
+        "ROLLING KICK": (60, "FIGHTING"),
+        "ROLLING ": (60, "FIGHTING"),
+        "JUMP KICK": (70, "FIGHTING"),
+        "JUMP KIC": (70, "FIGHTING"),
+        "SUBMISSION": (80, "FIGHTING"),
+        "SUBMISSI": (80, "FIGHTING"),
+        "HIGH JUMP KICK": (85, "FIGHTING"),
+        "HI JUMP ": (85, "FIGHTING"),
+        "CROSS CHOP": (100, "FIGHTING"),
+        "CROSS CH": (100, "FIGHTING"),
+        "DYNAMICPUNCH": (100, "FIGHTING"),
+        "DYNAMICP": (100, "FIGHTING"),
+        "POISON STING": (15, "POISON"),
+        "POISON S": (15, "POISON"),
+        "SMOG": (20, "POISON"),
+        "ACID": (40, "POISON"),
+        "SLUDGE": (65, "POISON"),
+        "SLUDGE BOMB": (90, "POISON"),
+        "SLUDGE B": (90, "POISON"),
+        "MUD-SLAP": (20, "GROUND"),
+        "BONE CLUB": (65, "GROUND"),
+        "BONE CLU": (65, "GROUND"),
+        "BONEMERANG": (100, "GROUND"),
+        "BONEMERA": (100, "GROUND"),
+        "MAGNITUDE": (70, "GROUND"),
+        "MAGNITUD": (70, "GROUND"),
+        "DIG": (60, "GROUND"),
+        "EARTHQUAKE": (100, "GROUND"),
+        "EARTHQUA": (100, "GROUND"),
+        "PECK": (35, "FLYING"),
+        "GUST": (40, "FLYING"),
+        "WING ATTACK": (60, "FLYING"),
+        "WING ATT": (60, "FLYING"),
+        "FLY": (70, "FLYING"),
+        "DRILL PECK": (80, "FLYING"),
+        "DRILL PE": (80, "FLYING"),
+        "AEROBLAST": (100, "FLYING"),
+        "AEROBLAS": (100, "FLYING"),
+        "SKY ATTACK": (140, "FLYING"),
+        "SKY ATTA": (140, "FLYING"),
+        "CONFUSION": (50, "PSYCHIC"),
+        "CONFUSIO": (50, "PSYCHIC"),
+        "PSYBEAM": (65, "PSYCHIC"),
+        "PSYCHIC": (90, "PSYCHIC"),
+        "DREAM EATER": (100, "PSYCHIC"),
+        "DREAM EA": (100, "PSYCHIC"),
+        "FURY CUTTER": (10, "BUG"),
+        "FURY CUT": (10, "BUG"),
+        "LEECH LIFE": (20, "BUG"),
+        "LEECH LI": (20, "BUG"),
+        "PIN MISSILE": (35, "BUG"),
+        "PIN MISS": (35, "BUG"),
+        "TWINEEDLE": (50, "BUG"),
+        "TWINEEDL": (50, "BUG"),
+        "MEGAHORN": (120, "BUG"),
+        "ROLLOUT": (30, "ROCK"),
+        "ROCK THROW": (50, "ROCK"),
+        "ROCK THR": (50, "ROCK"),
+        "ANCIENTPOWER": (60, "ROCK"),
+        "ANCIENTP": (60, "ROCK"),
+        "ROCK SLIDE": (75, "ROCK"),
+        "ROCK SLI": (75, "ROCK"),
+        "LICK": (20, "GHOST"),
+        "NIGHT SHADE": (40, "GHOST"),
+        "NIGHT SH": (40, "GHOST"),
+        "SHADOW BALL": (80, "GHOST"),
+        "SHADOW B": (80, "GHOST"),
+        "DRAGON RAGE": (55, "DRAGON"),
+        "DRAGON R": (55, "DRAGON"),
+        "TWISTER": (40, "DRAGON"),
+        "DRAGONBREATH": (60, "DRAGON"),
+        "DRAGONBR": (60, "DRAGON"),
+        "OUTRAGE": (90, "DRAGON"),
+        "METAL CLAW": (50, "STEEL"),
+        "METAL CL": (50, "STEEL"),
+        "STEEL WING": (70, "STEEL"),
+        "STEEL WI": (70, "STEEL"),
+        "IRON TAIL": (100, "STEEL"),
+        "IRON TAI": (100, "STEEL"),
+    }
+
+    TYPE_EFFECTIVENESS_CHART: Dict[Tuple[str, str], float] = {
+        ("NORMAL", "ROCK"): 0.5,
+        ("NORMAL", "STEEL"): 0.5,
+        ("NORMAL", "GHOST"): 0.0,
+        ("FIRE", "FIRE"): 0.5,
+        ("FIRE", "WATER"): 0.5,
+        ("FIRE", "ROCK"): 0.5,
+        ("FIRE", "DRAGON"): 0.5,
+        ("FIRE", "GRASS"): 2.0,
+        ("FIRE", "ICE"): 2.0,
+        ("FIRE", "BUG"): 2.0,
+        ("FIRE", "STEEL"): 2.0,
+        ("WATER", "WATER"): 0.5,
+        ("WATER", "GRASS"): 0.5,
+        ("WATER", "DRAGON"): 0.5,
+        ("WATER", "FIRE"): 2.0,
+        ("WATER", "GROUND"): 2.0,
+        ("WATER", "ROCK"): 2.0,
+        ("ELECTRIC", "ELECTRIC"): 0.5,
+        ("ELECTRIC", "GRASS"): 0.5,
+        ("ELECTRIC", "DRAGON"): 0.5,
+        ("ELECTRIC", "GROUND"): 0.0,
+        ("ELECTRIC", "WATER"): 2.0,
+        ("ELECTRIC", "FLYING"): 2.0,
+        ("GRASS", "FIRE"): 0.5,
+        ("GRASS", "GRASS"): 0.5,
+        ("GRASS", "POISON"): 0.5,
+        ("GRASS", "FLYING"): 0.5,
+        ("GRASS", "BUG"): 0.5,
+        ("GRASS", "DRAGON"): 0.5,
+        ("GRASS", "STEEL"): 0.5,
+        ("GRASS", "WATER"): 2.0,
+        ("GRASS", "GROUND"): 2.0,
+        ("GRASS", "ROCK"): 2.0,
+        ("ICE", "FIRE"): 0.5,
+        ("ICE", "WATER"): 0.5,
+        ("ICE", "ICE"): 0.5,
+        ("ICE", "STEEL"): 0.5,
+        ("ICE", "GRASS"): 2.0,
+        ("ICE", "GROUND"): 2.0,
+        ("ICE", "FLYING"): 2.0,
+        ("ICE", "DRAGON"): 2.0,
+        ("FIGHTING", "POISON"): 0.5,
+        ("FIGHTING", "FLYING"): 0.5,
+        ("FIGHTING", "PSYCHIC"): 0.5,
+        ("FIGHTING", "BUG"): 0.5,
+        ("FIGHTING", "GHOST"): 0.0,
+        ("FIGHTING", "NORMAL"): 2.0,
+        ("FIGHTING", "ICE"): 2.0,
+        ("FIGHTING", "ROCK"): 2.0,
+        ("FIGHTING", "DARK"): 2.0,
+        ("FIGHTING", "STEEL"): 2.0,
+        ("POISON", "POISON"): 0.5,
+        ("POISON", "GROUND"): 0.5,
+        ("POISON", "ROCK"): 0.5,
+        ("POISON", "GHOST"): 0.5,
+        ("POISON", "STEEL"): 0.0,
+        ("POISON", "GRASS"): 2.0,
+        ("GROUND", "GRASS"): 0.5,
+        ("GROUND", "BUG"): 0.5,
+        ("GROUND", "FLYING"): 0.0,
+        ("GROUND", "FIRE"): 2.0,
+        ("GROUND", "ELECTRIC"): 2.0,
+        ("GROUND", "POISON"): 2.0,
+        ("GROUND", "ROCK"): 2.0,
+        ("GROUND", "STEEL"): 2.0,
+        ("FLYING", "ELECTRIC"): 0.5,
+        ("FLYING", "ROCK"): 0.5,
+        ("FLYING", "STEEL"): 0.5,
+        ("FLYING", "GRASS"): 2.0,
+        ("FLYING", "FIGHTING"): 2.0,
+        ("FLYING", "BUG"): 2.0,
+        ("PSYCHIC", "PSYCHIC"): 0.5,
+        ("PSYCHIC", "STEEL"): 0.5,
+        ("PSYCHIC", "DARK"): 0.0,
+        ("PSYCHIC", "FIGHTING"): 2.0,
+        ("PSYCHIC", "POISON"): 2.0,
+        ("BUG", "FIRE"): 0.5,
+        ("BUG", "FIGHTING"): 0.5,
+        ("BUG", "POISON"): 0.5,
+        ("BUG", "FLYING"): 0.5,
+        ("BUG", "GHOST"): 0.5,
+        ("BUG", "STEEL"): 0.5,
+        ("BUG", "GRASS"): 2.0,
+        ("BUG", "PSYCHIC"): 2.0,
+        ("BUG", "DARK"): 2.0,
+        ("ROCK", "FIGHTING"): 0.5,
+        ("ROCK", "GROUND"): 0.5,
+        ("ROCK", "STEEL"): 0.5,
+        ("ROCK", "FIRE"): 2.0,
+        ("ROCK", "ICE"): 2.0,
+        ("ROCK", "FLYING"): 2.0,
+        ("ROCK", "BUG"): 2.0,
+        ("GHOST", "DARK"): 0.5,
+        ("GHOST", "STEEL"): 0.5,
+        ("GHOST", "NORMAL"): 0.0,
+        ("GHOST", "PSYCHIC"): 2.0,
+        ("GHOST", "GHOST"): 2.0,
+        ("DRAGON", "STEEL"): 0.5,
+        ("DRAGON", "DRAGON"): 2.0,
+        ("DARK", "FIGHTING"): 0.5,
+        ("DARK", "DARK"): 0.5,
+        ("DARK", "STEEL"): 0.5,
+        ("DARK", "PSYCHIC"): 2.0,
+        ("DARK", "GHOST"): 2.0,
+        ("STEEL", "FIRE"): 0.5,
+        ("STEEL", "WATER"): 0.5,
+        ("STEEL", "ELECTRIC"): 0.5,
+        ("STEEL", "STEEL"): 0.5,
+        ("STEEL", "ICE"): 2.0,
+        ("STEEL", "ROCK"): 2.0,
+    }
 
     NON_DIRECT_DAMAGE_MOVE_NAMES = (
         "BIDE",
@@ -3912,11 +4237,55 @@ Press: <one of up, down, left, right, confirm, back>
         "WHIRLWIND",
         "TELEPORT",
         "SPLASH",
+        "CHARM",
+        "SCARY FACE",
+        "SCARY FA",
+        "SWEET SCENT",
+        "SWEET SC",
+        "SPITE",
+        "CURSE",
+        "MEAN LOOK",
+        "MEAN LOO",
+        "ATTRACT",
+        "ENCORE",
+        "DISABLE",
+        "CONFUSE RAY",
+        "CONFUSE ",
+        "SUPERSONIC",
+        "SUPERSON",
+        "THUNDER WAVE",
+        "THUNDER ",
+        "STUN SPORE",
+        "STUN SPO",
+        "POISONPOWDER",
+        "POISONPO",
+        "SLEEP POWDER",
+        "SLEEP PO",
+        "HYPNOSIS",
+        "SING",
+        "TOXIC",
+        "LEECH SEED",
+        "LEECH SE",
     )
+
+    @classmethod
+    def lookup_move_info(cls, move_name: Optional[str], move_type_hint: Optional[str] = None) -> Tuple[int, str]:
+        m_clean = " ".join(str(move_name or "").strip().upper().split())
+        t_hint = (move_type_hint or "").strip().upper()
+        if not m_clean:
+            return (40, t_hint or "NORMAL")
+        if m_clean in cls.KNOWN_MOVE_INFO:
+            bp, mt = cls.KNOWN_MOVE_INFO[m_clean]
+            return (bp, t_hint or mt)
+        for k, (bp, mt) in cls.KNOWN_MOVE_INFO.items():
+            if len(m_clean) >= 6 and (k.startswith(m_clean) or m_clean.startswith(k)):
+                return (bp, t_hint or mt)
+        return (40, t_hint or "NORMAL")
 
     def _reset_opponent_combat_stats(self) -> None:
         self._resisted_moves_for_opponent.clear()
         self._immune_moves_for_opponent.clear()
+        self._inferred_opponent_types.clear()
         self._opponent_escalating_move = None
         self._opponent_accuracy_lowered = 0
         self._opponent_defense_boosted = 0
@@ -4032,6 +4401,39 @@ Press: <one of up, down, left, right, confirm, back>
             return bide_slot
         return None
 
+    @staticmethod
+    def _find_move_position_in_text(move_name: str, text_upper: str) -> int:
+        if not move_name or not text_upper:
+            return -1
+        m_exact = re.search(rf"(?<![A-Z0-9-]){re.escape(move_name)}(?:[A-Z0-9 -]{{0,6}})?\b", text_upper)
+        if m_exact:
+            return m_exact.start()
+        if len(move_name) >= 6:
+            m_pref = re.search(rf"(?<![A-Z0-9-]){re.escape(move_name[:6])}[A-Z0-9 -]{{0,8}}\b", text_upper)
+            if m_pref:
+                return m_pref.start()
+        return -1
+
+    def _inferred_player_stab_types(self) -> set:
+        stab: set = set()
+        for s, m_name in self._move_names.items():
+            _, m_type = self.lookup_move_info(m_name, self._move_types.get(s))
+            if m_type in ("FIRE", "WATER", "GRASS", "ELECTRIC"):
+                stab.add(m_type)
+        return stab
+
+    def _estimated_move_type_multiplier(self, slot: int, move_type: str) -> float:
+        if slot in self._immune_moves_for_opponent:
+            return 0.0
+        if slot in self._resisted_moves_for_opponent:
+            return 0.5
+        if not move_type or not self._inferred_opponent_types:
+            return 1.0
+        mult = 1.0
+        for opp_t in self._inferred_opponent_types:
+            mult *= self.TYPE_EFFECTIVENESS_CHART.get((move_type, opp_t), 1.0)
+        return mult
+
     def _best_non_bide_attack_slot(self) -> Optional[int]:
         if not self._move_names:
             return None
@@ -4039,35 +4441,42 @@ Press: <one of up, down, left, right, confirm, back>
         non_direct = set(self.NON_DIRECT_DAMAGE_MOVE_NAMES)
         low_hm = set(self.LOW_POWER_UTILITY_HM_MOVES)
         primary_text = ((self._task or "").split("\nYour battle tips:", 1)[0]).upper()
-        candidates: List[Tuple[int, int, int, int, int]] = []
+        stab_types = self._inferred_player_stab_types()
+        candidates: List[Tuple[int, int, int, int, int, int]] = []
         for s in sorted(self._move_names):
             if s == bide_slot or s in self._zero_pp_slots or s in self._immune_moves_for_opponent:
                 continue
             m_name = (self._move_names.get(s) or "").strip().upper()
             if not m_name or m_name in non_direct:
                 continue
-            is_resisted = 1 if s in self._resisted_moves_for_opponent else 0
+            base_power, m_type = self.lookup_move_info(m_name, self._move_types.get(s))
+            if m_name in ("FURY CUTTER", "FURY CUT"):
+                base_power = 10 * (2 ** min(self._consecutive_fury_cutter_hits, 4))
+            type_mult = self._estimated_move_type_multiplier(s, m_type)
+            if type_mult <= 0.0:
+                continue
+            is_resisted = 1 if (s in self._resisted_moves_for_opponent or type_mult < 1.0) else 0
             # If opponent has stacked multiple Defense boosts (>= 2), special moves (like EMBER/WATER GUN/THUNDERSHOCK)
             # ignore physical Defense boosts in Gen 1/2 even when resisted, so do not penalize a non-Normal special move
             # behind a heavily Defense-walled physical Normal move.
-            m_type = (self._move_types.get(s) or "").strip().upper()
             is_special_vs_boosted_def = (
                 self._opponent_defense_boosted >= 2
-                and (m_type in ("FIRE", "WATER", "GRASS", "ELECTRIC", "ICE", "PSYCHIC", "DRAGON", "DARK")
-                     or m_name in ("EMBER", "FLAMETHROWER", "FIRE SPIN", "FIRE BLAST", "WATER GUN", "BUBBLE", "BUBBLEBEAM", "SURF", "THUNDERSHOCK", "THUNDERBOLT", "CONFUSION", "PSYBEAM", "PSYCHIC", "GUST"))
+                and m_type in ("FIRE", "WATER", "GRASS", "ELECTRIC", "ICE", "PSYCHIC", "DRAGON", "DARK")
             )
             if is_special_vs_boosted_def:
                 eff_rank = 0
             else:
                 eff_rank = is_resisted
-            pos = primary_text.find(m_name)
-            task_rank = pos if (pos != -1 and not is_resisted) else 9999
+            stab_mult = 1.5 if (m_type in stab_types and m_type != "NORMAL") else 1.0
+            eff_power = int(round(base_power * stab_mult * (1.0 if is_special_vs_boosted_def else type_mult)))
+            is_weak_start_move = 1 if eff_power < 35 else 0
+            pos = self._find_move_position_in_text(m_name, primary_text)
+            task_rank = pos if (pos != -1 and not is_resisted and not is_weak_start_move) else 9999
             is_hm = 1 if m_name in low_hm else 0
-            is_basic = 1 if m_name in ("SCRATCH", "TACKLE", "POUND") else 0
-            candidates.append((eff_rank, task_rank, is_hm, is_basic, s))
+            candidates.append((eff_rank, is_weak_start_move, -eff_power, task_rank, is_hm, s))
         if candidates:
             candidates.sort()
-            return candidates[0][4]
+            return candidates[0][5]
         for s in sorted(self._move_names):
             if s != bide_slot and s not in self._zero_pp_slots and s not in self._immune_moves_for_opponent:
                 return s
@@ -4095,6 +4504,24 @@ Press: <one of up, down, left, right, confirm, back>
             joined = "\n".join(texts)
             if re.search(r"\b(?:sent\s+out|fainted!|about\s+to\s+use)\b", joined, re.IGNORECASE):
                 self._reset_opponent_combat_stats()
+            for m_opp_move in re.finditer(
+                r"\b(?:Enemy|Wild|Foe)\s+[A-Z0-9♀♂.'-]+\s+used\s+([A-Z][A-Z0-9 -]{1,15}?)(?:!|$|\n)",
+                joined,
+                re.IGNORECASE,
+            ):
+                opp_mv = " ".join(m_opp_move.group(1).upper().split())
+                if opp_mv in ("WATER GUN", "WATER GU", "BUBBLE", "BUBBLEBEAM", "BUBBLEBE", "SURF", "HYDRO PUMP", "HYDRO PU", "WHIRLPOOL", "WATERFALL", "CLAMP", "CRABHAMMER", "OCTAZOOKA"):
+                    self._inferred_opponent_types.add("WATER")
+                elif opp_mv in ("EMBER", "FLAME WHEEL", "FLAME WH", "FIRE SPIN", "FLAMETHROWER", "FIRE BLAST", "SACRED FIRE"):
+                    self._inferred_opponent_types.add("FIRE")
+                elif opp_mv in ("VINE WHIP", "VINE WHI", "RAZOR LEAF", "RAZOR LE", "ABSORB", "MEGA DRAIN", "GIGA DRAIN", "SOLARBEAM", "PETAL DANCE", "LEECH SEED"):
+                    self._inferred_opponent_types.add("GRASS")
+                elif opp_mv in ("THUNDERSHOCK", "THUNDERS", "SPARK", "THUNDERBOLT", "THUNDER", "THUNDER WAVE"):
+                    self._inferred_opponent_types.add("ELECTRIC")
+                elif opp_mv in ("ROCK THROW", "ROCK THR", "ROCK SLIDE", "ROLLOUT"):
+                    self._inferred_opponent_types.add("ROCK")
+                elif opp_mv in ("LICK", "NIGHT SHADE", "SHADOW BALL", "SPITE"):
+                    self._inferred_opponent_types.add("GHOST")
             m_esc = re.search(
                 r"\b(?:Enemy|Wild|Foe)\s+[A-Z0-9♀♂.'-]+\s+used\s+(ROLLOUT|FURY\s+CUTTER|RAGE|BIDE)!",
                 joined,
@@ -4128,7 +4555,7 @@ Press: <one of up, down, left, right, confirm, back>
             ):
                 if re.search(r"\btrainer\b", joined, re.IGNORECASE):
                     self._cannot_escape_battle = True
-            if re.search(r"\bsuper\s+effective\b", joined, re.IGNORECASE):
+            if re.search(r"\bsuper[-\s]+effective\b", joined, re.IGNORECASE):
                 self._opponent_used_super_effective = True
             if re.search(
                 r"(?:^|\n)\s*(?!Enemy\b|Wild\b|Foe\b)[A-Z0-9♀♂.'-]+\s+(?:used\s+BIDE!|unleashed\s+energy!)",
@@ -4152,8 +4579,25 @@ Press: <one of up, down, left, right, confirm, back>
             lvl = read_battle_hud_level(frame) or read_party_menu_level(frame)
             if lvl is not None:
                 self._active_player_level = lvl
-                if self._party_state is not None:
+                if self._party_state is not None and (
+                    self._lead_player_pokemon_name is None
+                    or self._active_player_pokemon_name == self._lead_player_pokemon_name
+                ):
                     self._party_state.record_active_level(lvl)
+            if read_battle_hud_hp(frame) is not None:
+                p_hud_name = read_tile_text(frame, 7, 8, 19)
+                if len(p_hud_name) >= 2 and p_hud_name not in ("LEVEL", "HP"):
+                    if self._lead_player_pokemon_name is None:
+                        self._lead_player_pokemon_name = p_hud_name
+                    if self._active_player_pokemon_name and p_hud_name != self._active_player_pokemon_name:
+                        self._move_names.clear()
+                        self._move_types.clear()
+                        self._move_pp.clear()
+                        self._zero_pp_slots.clear()
+                        self._resisted_moves_for_opponent.clear()
+                        self._immune_moves_for_opponent.clear()
+                        self._consecutive_fury_cutter_hits = 0
+                    self._active_player_pokemon_name = p_hud_name
             opp_lvl = read_battle_opponent_hud_level(frame)
             if opp_lvl is not None:
                 self._current_opponent_level = opp_lvl
@@ -4453,18 +4897,104 @@ Press: <one of up, down, left, right, confirm, back>
                 self._last_opponent_damage = dmg
                 self._max_opponent_damage = max(self._max_opponent_damage, dmg)
 
-    def _record_move_effectiveness(self, move_slot: Optional[int], texts: List[str]) -> str:
-        if move_slot is None or not texts:
+    def _record_move_effectiveness(
+        self,
+        move_slot: Optional[int],
+        texts: List[str],
+        turn_records: Optional[List[EnvironmentStepRecord]] = None,
+    ) -> str:
+        if move_slot is None:
             return ""
-        joined = "\n".join(texts)
-        move_name = self._move_names.get(move_slot, f"Move {move_slot}")
-        if re.search(r"\b(?:doesn['’]t\s+affect|it\s+had\s+no\s+effect)\b", joined, re.IGNORECASE):
+        move_name = (self._move_names.get(move_slot) or f"Move {move_slot}").strip().upper()
+        joined = "\n".join(texts or ())
+        player_section = joined
+        enemy_match = re.search(
+            r"\b(?:Enemy|Wild|Foe)\s+[A-Z0-9♀♂.'-]+\s+used\s+[A-Z0-9 -]+",
+            joined,
+            re.IGNORECASE,
+        )
+        player_match = re.search(
+            r"(?:^|\n)\s*(?!Enemy\b|Wild\b|Foe\b)[A-Z0-9♀♂.'-]+\s+used\s+[A-Z0-9 -]+",
+            joined,
+            re.IGNORECASE,
+        )
+        if enemy_match and player_match:
+            if player_match.start() < enemy_match.start():
+                player_section = joined[player_match.start():enemy_match.start()]
+            else:
+                player_section = joined[player_match.start():]
+        elif enemy_match and not player_match:
+            player_section = ""
+
+        player_immune = bool(
+            re.search(r"\b(?:doesn['’]t\s+affect|it\s+had\s+no\s+effect)\b", player_section, re.IGNORECASE)
+        )
+        player_resisted = bool(
+            re.search(r"\bnot\s+very\s+effective\b", player_section, re.IGNORECASE)
+        )
+        player_super = bool(
+            re.search(r"\bsuper[-\s]+effective\b", player_section, re.IGNORECASE)
+        )
+        player_missed = bool(
+            re.search(r"\b(?:attack\s+missed|But,\s+it\s+failed)\b", player_section, re.IGNORECASE)
+        )
+
+        if turn_records:
+            cur_actor: Optional[str] = None
+            for rec in turn_records:
+                for fr in (rec.frame_before, rec.frame_after):
+                    if fr is None or not has_bottom_dialogue_box(fr):
+                        continue
+                    l1, l2 = read_dialogue_box_lines(fr)
+                    if not (l1 or l2):
+                        continue
+                    box_txt = f"{l1} {l2}".strip()
+                    low_box = box_txt.lower()
+                    if re.match(r"^(?:enemy|wild|foe)\b", low_box) and "used" in low_box:
+                        cur_actor = "enemy"
+                    elif "used " in low_box and not re.match(r"^(?:enemy|wild|foe)\b", low_box):
+                        cur_actor = "player"
+                    elif cur_actor in ("player", None):
+                        if "doesn't affect" in low_box or "doesnt affect" in low_box or "no effect" in low_box:
+                            player_immune = True
+                        elif "not very" in low_box and "effective" in low_box:
+                            player_resisted = True
+                        elif "super-" in low_box and "effective" in low_box and cur_actor == "player":
+                            player_super = True
+                        elif ("missed" in low_box or "it failed" in low_box) and cur_actor == "player":
+                            player_missed = True
+                    if cur_actor == "enemy":
+                        m_em = re.search(r"\bused\s+([A-Z][A-Z -]{2,14})", box_txt)
+                        if m_em:
+                            em_prefix = " ".join(m_em.group(1).upper().split())
+                            if em_prefix.startswith(("WATER GU", "BUBBLE", "SURF", "HYDRO PU", "WHIRLPOO", "WATERFAL")):
+                                self._inferred_opponent_types.add("WATER")
+                            elif em_prefix.startswith(("EMBER", "FLAME WH", "FIRE SPI", "FLAMETHR", "FIRE BLA")):
+                                self._inferred_opponent_types.add("FIRE")
+                            elif em_prefix.startswith(("VINE WHI", "RAZOR LE", "ABSORB", "MEGA DRA", "GIGA DRA", "SOLARBEA")):
+                                self._inferred_opponent_types.add("GRASS")
+                            elif em_prefix.startswith(("THUNDERS", "SPARK", "THUNDERB", "THUNDER")):
+                                self._inferred_opponent_types.add("ELECTRIC")
+                            elif em_prefix.startswith(("ROCK THR", "ROCK SLI", "ROLLOUT")):
+                                self._inferred_opponent_types.add("ROCK")
+                            elif em_prefix.startswith(("LICK", "NIGHT SH", "SHADOW B", "SPITE")):
+                                self._inferred_opponent_types.add("GHOST")
+
+        if move_name in ("FURY CUTTER", "FURY CUT"):
+            if player_missed or player_immune:
+                self._consecutive_fury_cutter_hits = 0
+            else:
+                self._consecutive_fury_cutter_hits += 1
+        else:
+            self._consecutive_fury_cutter_hits = 0
+
+        if player_immune:
             self._immune_moves_for_opponent[move_slot] = move_name
             return " (had NO EFFECT on the current opponent — switch to a different move)"
-        if re.search(r"\bnot\s+very\s+effective\b", joined, re.IGNORECASE):
+        if player_resisted:
             self._resisted_moves_for_opponent[move_slot] = move_name
             return " (was NOT VERY EFFECTIVE against the current opponent — prefer another damaging move if available)"
-        if re.search(r"\bsuper\s+effective\b", joined, re.IGNORECASE):
+        if player_super and not player_resisted and not player_immune:
             self._resisted_moves_for_opponent.pop(move_slot, None)
             self._immune_moves_for_opponent.pop(move_slot, None)
         return ""
@@ -4473,24 +5003,42 @@ Press: <one of up, down, left, right, confirm, back>
         if frame is None:
             return
         self._update_opponent_tracking(frame=frame)
+        is_lead_pokemon = (
+            self._lead_player_pokemon_name is None
+            or self._active_player_pokemon_name is None
+            or self._active_player_pokemon_name == self._lead_player_pokemon_name
+        )
         names = read_move_menu_names(frame)
         if names:
+            for extra_s in [s for s in list(self._move_names) if s not in names]:
+                self._move_names.pop(extra_s, None)
+                self._move_types.pop(extra_s, None)
+                self._move_pp.pop(extra_s, None)
+                self._zero_pp_slots.pop(extra_s, None)
             for slot, name in names.items():
                 self._move_names[slot] = name
-                if self._party_state is not None:
-                    self._party_state.active_move_names[slot] = name
+                if is_lead_pokemon:
+                    self._lead_move_names[slot] = name
+                    if self._party_state is not None:
+                        self._party_state.active_move_names[slot] = name
                 if slot in self._zero_pp_slots and not self._zero_pp_slots[slot]:
                     self._zero_pp_slots[slot] = name
                 for known_name in list(self._known_zero_pp_names):
                     if name == known_name or name.startswith(known_name) or known_name.startswith(name):
                         self._zero_pp_slots[slot] = name
+            if is_lead_pokemon and self._party_state is not None:
+                for extra_s in [s for s in list(self._party_state.active_move_names) if s not in names]:
+                    self._party_state.active_move_names.pop(extra_s, None)
+                    self._party_state.active_move_types.pop(extra_s, None)
         slot = read_move_menu_cursor_slot(frame)
         pp = read_move_menu_pp(frame)
         mtype = read_move_menu_type(frame)
         if slot is not None and mtype:
             self._move_types[slot] = mtype
-            if self._party_state is not None:
-                self._party_state.active_move_types[slot] = mtype
+            if is_lead_pokemon:
+                self._lead_move_types[slot] = mtype
+                if self._party_state is not None:
+                    self._party_state.active_move_types[slot] = mtype
         if slot is not None and pp is not None:
             self._move_pp[slot] = pp
             if pp[0] == 0:
@@ -4513,6 +5061,7 @@ Press: <one of up, down, left, right, confirm, back>
         if passed is not None:
             for fr in passed:
                 self._scan_move_menu_frame(fr)
+
 
     def _mark_zero_pp_slot(self, slot: int) -> None:
         name = self._move_names.get(slot, "")
@@ -5491,6 +6040,9 @@ Press: <one of up, down, left, right, confirm, back>
             if self._party_state is not None:
                 self._party_state.record_active_level(last_lvl)
             notes_lines.append(f"[Active Pokemon level seen in battle: {last_lvl}]")
+        if self._party_state is not None and self._lead_move_names:
+            self._party_state.active_move_names = dict(self._lead_move_names)
+            self._party_state.active_move_types = dict(self._lead_move_types)
         if reason == "battle_lost":
             if self._party_state is not None:
                 self._party_state.record_defeat()
@@ -6204,12 +6756,13 @@ Press: <one of up, down, left, right, confirm, back>
                 self.dialogue_text.extend(texts)
             else:
                 texts = self._read_new_text(turn_records, new_turn=(option != "progress"))
-            if texts:
-                eff_note = self._record_move_effectiveness(used_move_slot, texts)
+            if texts or used_move_slot is not None:
+                eff_note = self._record_move_effectiveness(used_move_slot, texts, turn_records=turn_records)
                 if eff_note:
                     entry += eff_note
                 self._update_opponent_tracking(frame=self._current_frame(), texts=texts)
-                entry += "\n  text on screen: " + " / ".join(texts)
+                if texts:
+                    entry += "\n  text on screen: " + " / ".join(texts)
             else:
                 self._update_opponent_tracking(frame=self._current_frame())
             if not self._in_bag_menu and not self._in_pokemon_menu:

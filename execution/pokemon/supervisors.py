@@ -1581,6 +1581,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 "initial_opponent_level": getattr(ex, "_current_opponent_level", None),
                 "initial_resisted_moves_for_opponent": dict(getattr(ex, "_resisted_moves_for_opponent", None) or {}),
                 "initial_immune_moves_for_opponent": dict(getattr(ex, "_immune_moves_for_opponent", None) or {}),
+                "initial_inferred_opponent_types": set(getattr(ex, "_inferred_opponent_types", None) or ()),
+                "initial_consecutive_fury_cutter_hits": int(getattr(ex, "_consecutive_fury_cutter_hits", 0) or 0),
+                "initial_lead_player_pokemon_name": getattr(ex, "_lead_player_pokemon_name", None),
+                "initial_active_player_pokemon_name": getattr(ex, "_active_player_pokemon_name", None),
                 "initial_opponent_escalating_move": getattr(ex, "_opponent_escalating_move", None),
                 "initial_opponent_accuracy_lowered": int(getattr(ex, "_opponent_accuracy_lowered", 0) or 0),
                 "initial_opponent_defense_boosted": int(getattr(ex, "_opponent_defense_boosted", 0) or 0),
@@ -2806,21 +2810,54 @@ class PokemonPlayThroughSupervisor(Supervisor):
 
     def _tips_text(self, *, for_combat_instructions: Optional[str] = None) -> str:
         tips = list(self._battle_tips)
-        if for_combat_instructions is not None:
-            if not re.search(r"\bbide\b", for_combat_instructions, re.IGNORECASE):
-                tips = [t for t in tips if not re.search(r"\bbide\b", t, re.IGNORECASE)]
-            bad_moves: set = set()
-            if self._ongoing_combat_state:
-                for d_key in ("initial_resisted_moves_for_opponent", "initial_immune_moves_for_opponent"):
-                    for m_val in (self._ongoing_combat_state.get(d_key) or {}).values():
-                        if m_val:
-                            bad_moves.add(str(m_val).strip().upper())
-            has_strong_heal = any(
-                is_healing_item_name(it) and (healing_item_restore_amount(it, 999) or 20) > 20
-                for it in (self._known_bag_items or ())
+        active_moves_dict = getattr(self.party_state, "active_move_names", None) or {}
+        active_move_set = {
+            str(m).strip().upper()
+            for m in active_moves_dict.values()
+            if m and str(m).strip()
+        }
+        forgotten_move_set = {
+            str(m).strip().upper()
+            for m in (getattr(self.party_state, "forgotten_moves", None) or ())
+            if m and str(m).strip()
+        }
+        forgotten_only = {
+            fm
+            for fm in forgotten_move_set
+            if not any(am == fm or am.startswith(fm) or fm.startswith(am) for am in active_move_set)
+        }
+        bad_moves: set = set()
+        if self._ongoing_combat_state:
+            for d_key in ("initial_resisted_moves_for_opponent", "initial_immune_moves_for_opponent"):
+                for m_val in (self._ongoing_combat_state.get(d_key) or {}).values():
+                    if m_val:
+                        bad_moves.add(str(m_val).strip().upper())
+        has_strong_heal = any(
+            is_healing_item_name(it) and (healing_item_restore_amount(it, 999) or 20) > 20
+            for it in (self._known_bag_items or ())
+        )
+        if for_combat_instructions is not None and not re.search(r"\bbide\b", for_combat_instructions, re.IGNORECASE):
+            tips = [t for t in tips if not re.search(r"\bbide\b", t, re.IGNORECASE)]
+
+        filtered_tips: List[str] = []
+        for tip in tips:
+            if forgotten_only and any(
+                re.search(rf"\b{re.escape(fm)}\b", tip, re.IGNORECASE)
+                for fm in forgotten_only
+            ):
+                continue
+            m_main = re.search(
+                r"\buse\s+([A-Z][A-Za-z0-9 -]{2,14}?)\s+as\s+[A-Za-z0-9'’ -]+?\s+main\s+attack\b",
+                tip,
+                re.IGNORECASE,
             )
-            filtered_tips: List[str] = []
-            for tip in tips:
+            if m_main:
+                main_mv = m_main.group(1).strip().upper()
+                if any(main_mv == bm or main_mv.startswith(bm) or bm.startswith(main_mv) for bm in (bad_moves | forgotten_only)):
+                    continue
+                if not re.search(r"\b(?:water|resist|not\s+very\s+effective)\b", tip, re.IGNORECASE):
+                    continue
+            if for_combat_instructions is not None:
                 m_pref = re.search(
                     r"\bprefer\s+([A-Z][A-Za-z0-9 -]{2,14}?)\s+over\s+([A-Z][A-Za-z0-9 -]{2,14}?)\b",
                     tip,
@@ -2847,9 +2884,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     re.IGNORECASE,
                 ):
                     continue
-                filtered_tips.append(tip)
-            tips = filtered_tips
-        return "\n".join(f"- {tip}" for tip in tips)
+            filtered_tips.append(tip)
+        return "\n".join(f"- {tip}" for tip in filtered_tips)
 
     MAX_BATTLE_INTRO_SETTLE_TICKS = 16
 
@@ -2892,7 +2928,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if part
         )
         if re.search(
-            r"\b(?:gym\s+leader|leader|rival|champion|elite\s+four|executive|boss|captain|elder|master|catch|capture)\b",
+            r"\b(?:gym\s+leader|leader|champion|elite\s+four|executive|boss|captain|elder|master|catch|capture)\b",
             combined_text,
             re.IGNORECASE,
         ):
@@ -2912,7 +2948,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 zero_slots.add(int(m_slot.group(1)))
             if name_val:
                 zero_names.add(name_val)
-        non_direct_moves = set(PartyInventoryState.NON_DAMAGING_TM_MOVES) | {
+        non_direct_moves = set(PartyInventoryState.NON_DAMAGING_TM_MOVES) | set(CombatExecutor.NON_DIRECT_DAMAGE_MOVE_NAMES) | {
             "BIDE",
             "METRONOME",
             "COUNTER",
@@ -2973,7 +3009,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
         }
         low_power_hm = set(CombatExecutor.LOW_POWER_UTILITY_HM_MOVES)
         move_types = getattr(self.party_state, "active_move_types", None) or {}
-        primary_moves: List[Tuple[int, int, str]] = []
+        stab_types: set = set()
+        for slot, raw_m in active_moves.items():
+            _, mt = CombatExecutor.lookup_move_info(raw_m, move_types.get(slot))
+            if mt in ("FIRE", "WATER", "GRASS", "ELECTRIC"):
+                stab_types.add(mt)
+        primary_moves: List[Tuple[int, int, int, str]] = []
         fallback_moves: List[Tuple[int, str]] = []
         for slot in sorted(active_moves):
             m_name = (active_moves.get(slot) or "").strip().upper()
@@ -2986,12 +3027,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if m_name in low_power_hm:
                 fallback_moves.append((slot, m_name))
                 continue
-            m_type = (move_types.get(slot) or "").strip().upper()
-            is_non_normal = 0 if (m_type and m_type != "NORMAL") else 1
-            is_basic = 1 if m_name in ("SCRATCH", "TACKLE", "POUND") else 0
-            primary_moves.append((is_non_normal + is_basic, slot, m_name))
+            bp, m_type = CombatExecutor.lookup_move_info(m_name, move_types.get(slot))
+            stab_mult = 1.5 if (m_type in stab_types and m_type != "NORMAL") else 1.0
+            eff_power = int(round(bp * stab_mult))
+            is_weak_start = 1 if eff_power < 35 else 0
+            primary_moves.append((is_weak_start, -eff_power, slot, m_name))
         primary_moves.sort()
-        ordered_names = [m_name for _, _, m_name in primary_moves] + [m_name for _, m_name in fallback_moves]
+        ordered_names = [m_name for _, _, _, m_name in primary_moves] + [m_name for _, m_name in fallback_moves]
         if not ordered_names:
             return None
         best_move = ordered_names[0]
