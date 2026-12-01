@@ -3826,6 +3826,12 @@ class GlobalMap(StrategistArtifact):
                      judge: Optional[Callable[[int, int, Dict[str, Any]], Optional[bool]]]) -> bool:
         if not self.names_differ(source, target):
             return True
+        raw_na = (self.info(source).name or "").lower().split("&")[0]
+        raw_nb = (self.info(target).name or "").lower().split("&")[0]
+        floors_a = set(re.findall(r"\b(?:b\d+f|\d+f)\b", raw_na))
+        floors_b = set(re.findall(r"\b(?:b\d+f|\d+f)\b", raw_nb))
+        if floors_a and floors_b and floors_a.isdisjoint(floors_b):
+            return False
         if overlap.get("matches", 0) >= 50 and overlap.get("agreement", 0.0) >= 0.9:
             def base_name(name: Optional[str]) -> Optional[str]:
                 if not name:
@@ -5312,12 +5318,20 @@ class GlobalMap(StrategistArtifact):
             p_far_non_door = (
                 cp is not None
                 and not is_door(cp)
-                and max(abs(dp[0] - p[0]), abs(dp[1] - p[1])) > DOOR_REACH
+                and (
+                    dp not in seg
+                    or not is_door(seg[dp])
+                    or max(abs(dp[0] - p[0]), abs(dp[1] - p[1])) > DOOR_REACH
+                )
             )
             q_far_non_door = (
                 cq is not None
                 and not is_door(cq)
-                and max(abs(dq[0] - q[0]), abs(dq[1] - q[1])) > DOOR_REACH
+                and (
+                    dq not in seg
+                    or not is_door(seg[dq])
+                    or max(abs(dq[0] - q[0]), abs(dq[1] - q[1])) > DOOR_REACH
+                )
             )
             if p_far_non_door or q_far_non_door:
                 if self.info(segment).kind == OUTDOORS and max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_REACH:
@@ -5650,12 +5664,13 @@ class GlobalMap(StrategistArtifact):
                 continue
             ends += [(a, pa, b, pb), (b, pb, a, pa)]
         for i, (s, p, other, q) in enumerate(ends):
-            before_conflicts += any(
-                s == s2
+            before_conflicts += sum(
+                1
+                for s2, p2, other2, q2 in ends[i + 1:]
+                if s == s2
                 and self._same_door(s, p, p2)
                 and {other, other2} != {source, target}
                 and not coupled_same(other, q, other2, q2)
-                for s2, p2, other2, q2 in ends[i + 1:]
             )
         after_conflicts, after_ends = 0, []
         for _, a, pa, b, pb in after:
@@ -5664,11 +5679,12 @@ class GlobalMap(StrategistArtifact):
                 continue
             after_ends += [(a, pa, b, pb), (b, pb, a, pa)]
         for i, (s, p, other, q) in enumerate(after_ends):
-            after_conflicts += any(
-                s == s2
+            after_conflicts += sum(
+                1
+                for s2, p2, other2, q2 in after_ends[i + 1:]
+                if s == s2
                 and self._same_door(s, p, p2)
                 and not coupled_same(other, q, other2, q2)
-                for s2, p2, other2, q2 in after_ends[i + 1:]
             )
         return after_conflicts > before_conflicts
 
