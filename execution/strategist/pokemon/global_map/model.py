@@ -2346,11 +2346,8 @@ class GlobalMap(StrategistArtifact):
                 or self._blacks_out(frame, self.segment, self.pos, (0, 0))
             )
         ):
-            if self._wipe_closing(frame):
-                self.stats["blackout_frames"] += 1
-                return "blank"
-            if not self.in_battle and self.since_battle_moved:
-                self.faded = True
+            self.stats["blackout_frames"] += 1
+            return "blank"
         placed = None if self.faded else register(
             self.anchor,
             frame,
@@ -2456,20 +2453,6 @@ class GlobalMap(StrategistArtifact):
                     self.stats["off_grid_frames"] += 1
                 return "moved" if step_delta != (0, 0) else "stayed"
         shift = self._grid_shift(frame)
-        if (
-            not self.faded
-            and not was_in_battle
-            and not self.in_battle
-            and self.since_battle_moved
-            and self.pos is not None
-            and 0 <= self.segment < len(self.segments)
-            and self.segments[self.segment]
-            and self._blacks_out(frame, self.segment, self.pos, shift)
-            and not self._wipe_closing(frame)
-        ):
-            self.faded = True
-            if direction in DIRECTIONS:
-                self.fade_direction = direction
         warp_targets = self._known_warp_targets(direction, max_steps, reported) if self.faded else None
         allow_fn = lambda si, q: not self.arrival_breaks_doors(si, q)
         found = None
@@ -2690,37 +2673,31 @@ class GlobalMap(StrategistArtifact):
                     ):
                         break
                     adv_pos = nxt
-            m_pl, ov_pl = self._placement_screen_agreement(frame, self.segment, adv_pos, shift)
-            if not self._blacks_out(frame, self.segment, adv_pos, shift) and not (ov_pl >= 16 and m_pl < 0.40 * ov_pl):
-                if adv_pos != self.pos and direction in DIRECTIONS:
-                    dx_e, dy_e = DIRECTIONS[direction]
+                if adv_pos != self.pos:
                     cur_step = self.pos
                     while cur_step != adv_pos:
                         cur_step = (cur_step[0] + dx_e, cur_step[1] + dy_e)
                         self.visits[self.segment][cur_step] += 1
-                self.pos = adv_pos
-                self.residual, self.pending, self.lost, self.anchor = grid_residual(shift), None, 0, _screen(frame)
-                self._anchor_place = (self.segment, self.pos)
-                self._anchor_pending = None
-                self.in_battle = False
-                self.stats["relocalised"] += 1
-                self.observe(frame, identified, shift)
-                return "relocalised"
-            if not self.in_battle and self.since_battle_moved:
-                self.faded = True
-                if direction in DIRECTIONS:
-                    self.fade_direction = direction
+            self.pos = adv_pos
+            self.residual, self.pending, self.lost, self.anchor = grid_residual(shift), None, 0, _screen(frame)
+            self._anchor_place = (self.segment, self.pos)
+            self._anchor_pending = None
+            self.in_battle = False
+            self.stats["relocalised"] += 1
+            self.observe(frame, identified, shift)
+            return "relocalised"
         prev_segment = self.segment
-        dep_pos = self._warp_departure_pos(direction, max_steps, reported)
-        was_faded = self.faded
-        was_fade_dir = self.fade_direction
-        new_seg = len(self.segments)
         self.segments.append({})
         self.visits.append(Counter())
         self.blocked_cells.append(set())
         self.blocked_moves.append({})
-        self.segment_info[new_seg] = SegmentInfo()
-        self.segment, self.pos = new_seg, (0, 0)
+        self.segment_info[len(self.segments) - 1] = SegmentInfo()
+        self._link(
+            len(self.segments) - 1,
+            (0, 0),
+            departure_pos=self._warp_departure_pos(direction, max_steps, reported),
+        )
+        self.segment, self.pos = len(self.segments) - 1, (0, 0)
         self.residual, self.pending, self.lost, self.anchor = grid_residual(shift), None, 0, _screen(frame)
         self._anchor_place = (self.segment, self.pos)
         self._anchor_pending = None
@@ -2730,14 +2707,7 @@ class GlobalMap(StrategistArtifact):
         self.segment_born_id = self.segment
         self.stats["new_segment"] += 1
         self.observe(frame, identified, shift)
-        if prev_segment != new_seg:
-            cur_pos_saved = self.pos
-            self.segment = prev_segment
-            self.faded = was_faded
-            self.fade_direction = was_fade_dir
-            self._link(new_seg, (0, 0), departure_pos=dep_pos)
-            self.segment, self.pos = new_seg, cur_pos_saved
-            self.faded = False
+        if prev_segment != self.segment:
             self.prune_transient_segments()
         return "new_segment"
 
@@ -2838,23 +2808,6 @@ class GlobalMap(StrategistArtifact):
             return d
         return pos
 
-    def _has_doorway_within_reach(self, segment: int, pos: Cell, reach: int = DOOR_REACH) -> bool:
-        seg = self.segments[segment] if 0 <= segment < len(self.segments) else {}
-        if not seg:
-            return False
-        d = self._door_at(segment, pos)
-        c = seg.get(d)
-        if c is not None and is_door(c) and max(abs(d[0] - pos[0]), abs(d[1] - pos[1])) <= reach:
-            return True
-        for r_door in self.recessed_south_wall_doorways(segment):
-            if max(abs(r_door[0] - pos[0]), abs(r_door[1] - pos[1])) <= reach:
-                return True
-        for dw in self.side_gatehouse_doorways(segment):
-            for cell in dw["road_cells"] + dw["wall_cells"]:
-                if max(abs(cell[0] - pos[0]), abs(cell[1] - pos[1])) <= reach:
-                    return True
-        return False
-
     def _link(self, segment: int, pos: Cell, departure_pos: Optional[Cell] = None) -> None:
         if not self.faded or self.in_battle or not self.since_battle_moved or segment == self.segment:
             return
@@ -2870,8 +2823,8 @@ class GlobalMap(StrategistArtifact):
             db = self._door_at(segment, pos)
             ca = seg_a.get(da)
             cb = seg_b.get(db)
-            has_door_a = self._has_doorway_within_reach(self.segment, dep)
-            has_door_b = self._has_doorway_within_reach(segment, pos)
+            has_door_a = ca is not None and is_door(ca) and max(abs(da[0] - dep[0]), abs(da[1] - dep[1])) <= DOOR_REACH
+            has_door_b = cb is not None and is_door(cb) and max(abs(db[0] - pos[0]), abs(db[1] - pos[1])) <= DOOR_REACH
             if (
                 not has_door_a
                 and not has_door_b
@@ -3238,11 +3191,7 @@ class GlobalMap(StrategistArtifact):
             and int(piece.min()) < int(piece.max())
             and (int(piece.min()) > BLACK_LEVEL or np.any((piece > BLACK_LEVEL) & (piece < WHITE_LEVEL)))
         )
-        structured = sum(
-            1 for piece in cells_by_xy.values()
-            if int(piece.max()) > BLACK_LEVEL and int(piece.min()) < int(piece.max())
-        )
-        if cells_by_xy and mid_tone < MIN_MID_TONE_CELLS and not (best_same == 0 and structured >= 15 and mid_tone >= 8):
+        if cells_by_xy and mid_tone < MIN_MID_TONE_CELLS:
             return True
         if self.anchor is not None and is_wavy_scanline_wipe_against(self.anchor, a):
             return True
@@ -3493,24 +3442,6 @@ class GlobalMap(StrategistArtifact):
                 rpb = self._snap_warp_door_endpoint(rb, rpb, move=m, is_departure=False)
             new_warps.append((t, ra, rpa, rb, rpb))
             new_moves.append(m)
-        warp_steps = {w[0] for w in new_warps}
-        for i in range(len(trail_list) - 1):
-            t1, s1, p1 = trail_list[i]
-            t2, s2, p2 = trail_list[i + 1]
-            if s1 != s2 and p2 == (0, 0) and 0 < t2 - t1 <= 6:
-                if not any(tk in warp_steps for tk in range(t1, t2 + 1)):
-                    rs1, rp1 = self.resolve(s1, p1)
-                    rs2, rp2 = self.resolve(s2, p2)
-                    if (
-                        rs1 != rs2
-                        and self._has_doorway_within_reach(rs1, rp1)
-                        and self._has_doorway_within_reach(rs2, rp2)
-                    ):
-                        rpa = self._snap_warp_door_endpoint(rs1, rp1, move=None, is_departure=True)
-                        rpb = self._snap_warp_door_endpoint(rs2, rp2, move=None, is_departure=False)
-                        new_warps.append((t2, rs1, rpa, rs2, rpb))
-                        new_moves.append(None)
-                        warp_steps.add(t2)
         self.warps, self.warp_moves = new_warps, new_moves
 
     @staticmethod
@@ -4140,11 +4071,7 @@ class GlobalMap(StrategistArtifact):
                 continue
             ra, rpa = self.resolve(a, pa)
             rb, rpb = self.resolve(b, pb)
-            if (
-                ra == rb
-                or self._is_phantom_interior_ground_warp_endpoint(ra, rpa)
-                or self._is_phantom_interior_ground_warp_endpoint(rb, rpb)
-            ):
+            if ra == rb:
                 continue
             da = self._door_at(ra, rpa)
             db = self._door_at(rb, rpb)
@@ -4179,17 +4106,15 @@ class GlobalMap(StrategistArtifact):
             if True:
                 matches = shared = core_matches = core_shared = 0
                 for (x, y), c in src_seg.items():
-                    if c.kind == OCCUPIED:
+                    if c.kind == OCCUPIED or (c.pixels is not None and int(c.pixels.min()) == int(c.pixels.max())):
                         continue
                     cd = dst_seg.get((x + offset[0], y + offset[1]))
-                    if cd is None or cd.kind == OCCUPIED:
-                        continue
-                    u_src = c.pixels is not None and int(c.pixels.min()) == int(c.pixels.max())
-                    u_dst = cd.pixels is not None and int(cd.pixels.min()) == int(cd.pixels.max())
-                    if u_src and u_dst:
+                    if cd is None or cd.kind == OCCUPIED or (
+                        cd.pixels is not None and int(cd.pixels.min()) == int(cd.pixels.max())
+                    ):
                         continue
                     shared += 1
-                    matched = (not u_src and not u_dst and _cells_match(c.hashes, c.pixels, cd))
+                    matched = _cells_match(c.hashes, c.pixels, cd)
                     if matched:
                         matches += 1
                     if max(abs(x - src_entry[0]), abs(y - src_entry[1])) <= RELOCALISE_WARP_CORE_RADIUS:
@@ -5537,53 +5462,9 @@ class GlobalMap(StrategistArtifact):
                 continue
             g_dst = (g[0] + offset[0], g[1] + offset[1])
             c_dst = dst_seg.get(g_dst)
-            if (
-                c_dst is not None
-                and c_dst.kind not in (OCCUPIED, UNKNOWN)
-                and "unknown" not in (c_dst.tags or ())
-                and not (g_dst == (0, 0) and c_dst.tags == ("player",))
-                and not is_door(c_dst)
-            ):
+            if c_dst is not None and c_dst.kind != OCCUPIED and not is_door(c_dst):
                 snapped = self._door_at(target, g_dst)
-                if (
-                    snapped not in dst_seg
-                    or not is_door(dst_seg[snapped])
-                    or max(abs(snapped[0] - g_dst[0]), abs(snapped[1] - g_dst[1])) > DOOR_REACH
-                ):
-                    return True
-        for g_dst, c_dst in dst_seg.items():
-            if not is_door(c_dst):
-                continue
-            g_src = (g_dst[0] - offset[0], g_dst[1] - offset[1])
-            c_src = src_seg.get(g_src)
-            if (
-                c_src is not None
-                and c_src.kind not in (OCCUPIED, UNKNOWN)
-                and "unknown" not in (c_src.tags or ())
-                and not (g_src == (0, 0) and c_src.tags == ("player",))
-                and not is_door(c_src)
-            ):
-                snapped = self._door_at(source, g_src)
-                if (
-                    snapped not in src_seg
-                    or not is_door(src_seg[snapped])
-                    or max(abs(snapped[0] - g_src[0]), abs(snapped[1] - g_src[1])) > DOOR_REACH
-                ):
-                    return True
-        if self.info(source).kind != OUTDOORS and self.info(target).kind != OUTDOORS:
-            v_src = self.visits[source] if 0 <= source < len(self.visits) else {}
-            v_dst = self.visits[target] if 0 <= target < len(self.visits) else {}
-            visited_blocked = 0
-            for g, c_src in src_seg.items():
-                g_dst = (g[0] + offset[0], g[1] + offset[1])
-                c_dst = dst_seg.get(g_dst)
-                if c_dst is None:
-                    continue
-                if c_src.kind == WALKABLE and v_src.get(g, 0) > 0 and c_dst.kind == BLOCKED and not is_door(c_dst):
-                    visited_blocked += 1
-                elif c_dst.kind == WALKABLE and v_dst.get(g_dst, 0) > 0 and c_src.kind == BLOCKED and not is_door(c_src):
-                    visited_blocked += 1
-                if visited_blocked >= 2:
+                if snapped != g_dst and max(abs(snapped[0] - g_dst[0]), abs(snapped[1] - g_dst[1])) > DOOR_REACH:
                     return True
 
         after: List[Tuple[int, int, Cell, int, Cell]] = []
@@ -5598,11 +5479,6 @@ class GlobalMap(StrategistArtifact):
                 continue
             ra, rpa = self.resolve(a, pa)
             rb, rpb = self.resolve(b, pb)
-            if (
-                self._is_phantom_interior_ground_warp_endpoint(ra, rpa)
-                or self._is_phantom_interior_ground_warp_endpoint(rb, rpb)
-            ):
-                continue
             if {ra, rb} == {source, target}:
                 da = self._door_at(ra, rpa)
                 db = self._door_at(rb, rpb)
@@ -5695,18 +5571,10 @@ class GlobalMap(StrategistArtifact):
             return False
         if cur_seg != dst_seg and self.info(dst_seg).kind != OUTDOORS:
             doors = self.door_list(dst_seg)
-            rec_doors_dst = self.recessed_south_wall_doorways(dst_seg)
-            if (
-                doors
-                and not any(
-                    max(abs(dst_pos[0] - c[0]), abs(dst_pos[1] - c[1])) <= DOOR_REACH
-                    for d in doors
-                    for c in d["cells"]
-                )
-                and not any(
-                    max(abs(dst_pos[0] - rc[0]), abs(dst_pos[1] - rc[1])) <= DOOR_REACH
-                    for rc in rec_doors_dst
-                )
+            if doors and not any(
+                max(abs(dst_pos[0] - c[0]), abs(dst_pos[1] - c[1])) <= DOOR_REACH
+                for d in doors
+                for c in d["cells"]
             ):
                 return True
         if (
@@ -5715,33 +5583,16 @@ class GlobalMap(StrategistArtifact):
             and (self.info(cur_seg).kind != OUTDOORS or self.info(dst_seg).kind != OUTDOORS)
         ):
             cur_doors = self.door_list(cur_seg)
-            rec_doors_cur = self.recessed_south_wall_doorways(cur_seg)
-            if (
-                (not cur_doors and not rec_doors_cur)
-                or (
-                    not any(
-                        max(abs(cur_pos[0] - c[0]), abs(cur_pos[1] - c[1])) <= DOOR_REACH
-                        for d in cur_doors
-                        for c in d["cells"]
-                    )
-                    and not any(
-                        max(abs(cur_pos[0] - rc[0]), abs(cur_pos[1] - rc[1])) <= DOOR_REACH
-                        for rc in rec_doors_cur
-                    )
-                )
+            if not cur_doors or not any(
+                max(abs(cur_pos[0] - c[0]), abs(cur_pos[1] - c[1])) <= DOOR_REACH
+                for d in cur_doors
+                for c in d["cells"]
             ):
                 return True
         base_warps: List[Tuple[int, int, Cell, int, Cell]] = []
         base_moves: List[Optional[str]] = []
         for (t, a, pa, b, pb), m in zip(self.warps, self.warp_moves):
             if self._is_scripted_cutscene_warp(a, pa, b, pb, m):
-                continue
-            ra, rpa = self.resolve(a, pa)
-            rb, rpb = self.resolve(b, pb)
-            if (
-                self._is_phantom_interior_ground_warp_endpoint(ra, rpa)
-                or self._is_phantom_interior_ground_warp_endpoint(rb, rpb)
-            ):
                 continue
             base_warps.append((t, a, pa, b, pb))
             base_moves.append(m)
@@ -7489,12 +7340,7 @@ class GlobalMap(StrategistArtifact):
     ) -> bool:
         w_width = w_xmax - w_xmin + 1
         w_height = w_ymax - w_ymin + 1
-        has_interior_l_void = (
-            min(w_width, w_height) >= 5
-            and max(w_width, w_height) >= 8
-            and any(w_xmin <= vx <= w_xmax and w_ymin <= vy <= w_ymax for vx, vy in void_cells)
-        )
-        if max(w_width, w_height) <= 14 and not has_interior_l_void:
+        if max(w_width, w_height) <= 14:
             return False
         px, py = (0, 1) if dx != 0 else (1, 0)
         span_cells = [g]
@@ -7550,7 +7396,7 @@ class GlobalMap(StrategistArtifact):
         if mc_behind is None or mc_behind.kind != WALKABLE or behind in void_cells:
             return False
         for sx, sy in span_cells:
-            for depth in range(0, 4):
+            for depth in range(0, 6):
                 p = (sx - depth * dx, sy - depth * dy)
                 mc_p = seg.get(p)
                 if mc_p is not None and is_door(mc_p):

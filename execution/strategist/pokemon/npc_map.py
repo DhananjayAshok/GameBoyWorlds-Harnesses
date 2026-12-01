@@ -263,7 +263,7 @@ def people_lines(gmap: GlobalMap, ordered: List[Any], where: str = "here", maybe
                     f"talk to the untalked-to {'person' if untalked_n == 1 else 'people'} or counter clerk inside first "
                     f"(and do not combine talking to people inside with exiting the building in the same task)."
                 )
-        elif (is_compact_here or edge_here == 0) and unentered_here == 1 and len(doors_here) == 2 and untalked_n <= 2 and edge_here <= 10:
+        elif unentered_here == 1 and len(doors_here) == 2 and untalked_n <= 2 and edge_here <= 10:
             lines.append(
                 f"Important: There {'is' if untalked_n == 1 else 'are'} {untalked_n} untalked-to "
                 f"{'person' if untalked_n == 1 else 'people'} and 1 unentered outgoing doorway in this small room/gatehouse. "
