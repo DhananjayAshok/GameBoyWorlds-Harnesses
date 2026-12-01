@@ -847,8 +847,13 @@ def has_modal_preview_box(frame: np.ndarray) -> bool:
     return bool(find_modal_preview_boxes(frame))
 
 
+def _tile_row_signature(tile_2d: np.ndarray) -> Tuple[int, ...]:
+    dark = (tile_2d < DARK_INK).astype(np.uint8)
+    return tuple(int(v) for v in (dark @ _ROW_BIT_WEIGHTS))
+
+
 def has_quantity_selector_box(frame: np.ndarray) -> bool:
-    """Return True if an enclosed quantity/price selector sub-box is open above the bottom dialogue box."""
+    """Return True if an enclosed quantity/price selector sub-box is open above or overlapping the bottom dialogue box."""
     if frame is None:
         return False
     img = _grey_frame(frame)
@@ -862,11 +867,12 @@ def has_quantity_selector_box(frame: np.ndarray) -> bool:
               for tx in range(max_tx)] for ty in range(max_ty)]
     h_border = [[is_horizontal_border_tile(tiles[ty][tx]) for tx in range(max_tx)] for ty in range(max_ty)]
     v_border = [[is_vertical_border_tile(tiles[ty][tx]) for tx in range(max_tx)] for ty in range(max_ty)]
-    for top_ty in range(6, 11):
-        for bot_ty in range(top_ty + 2, min(top_ty + 5, 13)):
-            for left_tx in range(5, 14):
-                for right_tx in range(max(left_tx + 5, 15), 20):
-                    check_end = min(right_tx, 13)
+    for top_ty in (6, 7, 8, 9, 10, 14, 15):
+        max_bot = 13 if top_ty < 11 else 18
+        for bot_ty in range(top_ty + 2, min(top_ty + 5, max_bot)):
+            for left_tx in range(5, 16):
+                for right_tx in range(max(left_tx + 4, 15), 20):
+                    check_end = min(right_tx, 13) if left_tx <= 10 else right_tx
                     if check_end <= left_tx + 2:
                         continue
                     if not all(h_border[top_ty][tx] and h_border[bot_ty][tx]
@@ -881,6 +887,21 @@ def has_quantity_selector_box(frame: np.ndarray) -> bool:
                         continue
                     if int((inner < DARK_INK).sum()) < 15:
                         continue
+                    if top_ty >= 14:
+                        found_mult = False
+                        for ty in range(top_ty + 1, bot_ty):
+                            for tx in range(left_tx + 1, min(right_tx - 1, max_tx - 2)):
+                                if _tile_row_signature(tiles[ty][tx]) == MULTIPLY_SIGN_SIGNATURE:
+                                    if any(
+                                        _tile_row_signature(tiles[ty][dtx]) in HUD_DIGIT_TEMPLATES
+                                        for dtx in range(tx + 1, min(tx + 4, right_tx))
+                                    ):
+                                        found_mult = True
+                                        break
+                            if found_mult:
+                                break
+                        if not found_mult:
+                            continue
                     return True
     return False
 
@@ -1092,11 +1113,6 @@ def has_player_pokemon_fainted_text(texts: Iterable[str]) -> bool:
         if text and PLAYER_FAINT_PATTERN.search(str(text)) is not None:
             return True
     return False
-
-
-def _tile_row_signature(tile_2d: np.ndarray) -> Tuple[int, ...]:
-    dark = (tile_2d < DARK_INK).astype(np.uint8)
-    return tuple(int(v) for v in (dark @ _ROW_BIT_WEIGHTS))
 
 
 def is_party_cursor_tile(raw_tile: np.ndarray) -> bool:
@@ -2050,7 +2066,7 @@ def read_tile_quantity(img: np.ndarray, ty: int, tx_start: int, tx_end: int) -> 
         sig = _tile_row_signature(tile)
         if sig in HUD_DIGIT_TEMPLATES:
             digits.append(str(HUD_DIGIT_TEMPLATES[sig]))
-        elif ty == 11 and sig[:6] in HUD_DIGIT_TOP6_TEMPLATES and sig[6] == 0 and sig[7] in (0, 3):
+        elif ty == 11 and sig[:6] in HUD_DIGIT_TOP6_TEMPLATES and sig[6] == 0 and sig[7] in (0, 2, 3):
             digits.append(str(HUD_DIGIT_TOP6_TEMPLATES[sig[:6]]))
         elif digits:
             break
@@ -2285,11 +2301,12 @@ def read_quantity_selector_value(frame: np.ndarray) -> Optional[int]:
               for tx in range(max_tx)] for ty in range(max_ty)]
     h_border = [[is_horizontal_border_tile(tiles[ty][tx]) for tx in range(max_tx)] for ty in range(max_ty)]
     v_border = [[is_vertical_border_tile(tiles[ty][tx]) for tx in range(max_tx)] for ty in range(max_ty)]
-    for top_ty in range(6, 11):
-        for bot_ty in range(top_ty + 2, min(top_ty + 5, 13)):
-            for left_tx in range(5, 14):
-                for right_tx in range(max(left_tx + 5, 15), 20):
-                    check_end = min(right_tx, 13)
+    for top_ty in (6, 7, 8, 9, 10, 14, 15):
+        max_bot = 13 if top_ty < 11 else 18
+        for bot_ty in range(top_ty + 2, min(top_ty + 5, max_bot)):
+            for left_tx in range(5, 16):
+                for right_tx in range(max(left_tx + 4, 15), 20):
+                    check_end = min(right_tx, 13) if left_tx <= 10 else right_tx
                     if check_end <= left_tx + 2:
                         continue
                     if not all(h_border[top_ty][tx] and h_border[bot_ty][tx]
@@ -2304,9 +2321,10 @@ def read_quantity_selector_value(frame: np.ndarray) -> Optional[int]:
                                 val = read_tile_quantity(img, ty, tx + 1, min(tx + 4, right_tx))
                                 if val is not None and 1 <= val <= 99:
                                     return val
-                        val = read_tile_quantity(img, ty, left_tx + 1, min(left_tx + 5, right_tx))
-                        if val is not None and 1 <= val <= 99:
-                            return val
+                        if top_ty < 11:
+                            val = read_tile_quantity(img, ty, left_tx + 1, min(left_tx + 5, right_tx))
+                            if val is not None and 1 <= val <= 99:
+                                return val
     return None
 
 
@@ -2318,12 +2336,21 @@ def read_menu_cursor_item_name(frame: np.ndarray, tracked_index: Optional[int] =
     if bag_row and bag_row != "CANCEL":
         return bag_row
     img = _grey_frame(frame)
-    for ty in (2, 4, 6, 8, 10):
-        for cursor_tx, text_tx in ((5, 6), (7, 8), (1, 2)):
+    is_gen1_box = has_gen1_item_box_border(img)
+    cols = ((5, 6), (7, 8), (1, 2)) if is_gen1_box else ((1, 2), (5, 6), (7, 8))
+    for ty in (1, 2, 3, 4, 5, 6, 8, 10):
+        for cursor_tx, text_tx in cols:
             if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, cursor_tx * TILE_SIZE:(cursor_tx + 1) * TILE_SIZE]):
                 name = read_tile_text(img, ty, text_tx, 19)
                 if name and name != "CANCEL" and not name.startswith("CANCEL "):
                     return name
+    if not is_party_menu_screen(img):
+        for ty in (1, 2, 3, 4, 5, 6, 8, 10):
+            for cursor_tx, text_tx in cols:
+                if is_party_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, cursor_tx * TILE_SIZE:(cursor_tx + 1) * TILE_SIZE]):
+                    name = read_tile_text(img, ty, text_tx, 19)
+                    if name and name != "CANCEL" and not name.startswith("CANCEL "):
+                        return name
     return None
 
 
@@ -2386,8 +2413,140 @@ def is_item_use_subbox_screen(frame: np.ndarray) -> bool:
     )
 
 
+def _read_tile_number_after_pokedollar(
+    img: np.ndarray,
+    ty: int,
+    tx_start: int = 10,
+    tx_end: int = 19,
+) -> Optional[int]:
+    img = _grey_frame(img)
+    y0 = ty * TILE_SIZE
+    if img.shape[0] < y0 + TILE_SIZE:
+        return None
+    max_tx = min(tx_end, img.shape[1] // TILE_SIZE)
+    saw_pd = False
+    digits: List[str] = []
+    for tx in range(tx_start, max_tx):
+        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
+        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
+            if digits:
+                break
+            continue
+        sig = _tile_row_signature(tile)
+        if sig == GEN1_POKEDOLLAR_SIGNATURE:
+            saw_pd = True
+            digits.clear()
+            continue
+        if not saw_pd:
+            continue
+        if sig in HUD_DIGIT_TEMPLATES:
+            digits.append(str(HUD_DIGIT_TEMPLATES[sig]))
+        elif ty == 11 and sig[:6] in HUD_DIGIT_TOP6_TEMPLATES and sig[6] == 0 and sig[7] in (0, 2, 3):
+            digits.append(str(HUD_DIGIT_TOP6_TEMPLATES[sig[:6]]))
+        elif digits:
+            break
+    if not saw_pd or not digits:
+        return None
+    return int("".join(digits))
+
+
+def read_shop_money(frame: np.ndarray) -> Optional[int]:
+    """Return the integer money balance displayed in the top-right shop money box on a Gen 1 or Gen 2 shop screen, or None."""
+    if frame is None:
+        return None
+    img = _grey_frame(frame)
+    if img.shape[0] < 3 * TILE_SIZE or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return None
+    if not all(
+        is_horizontal_border_tile(img[2 * TILE_SIZE:3 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+        for tx in range(13, 19)
+    ):
+        return None
+    if not is_vertical_border_tile(img[TILE_SIZE:2 * TILE_SIZE, 19 * TILE_SIZE:20 * TILE_SIZE]):
+        return None
+    return _read_tile_number_after_pokedollar(img, 1, 10, 19)
+
+
+def read_shop_item_prices(frame: np.ndarray) -> List[Tuple[str, Optional[int], bool]]:
+    """Return [(item_name, price_or_None, is_selected), ...] for visible items on a Gen 1 or Gen 2 shop BUY screen."""
+    if frame is None or read_shop_money(frame) is None:
+        return []
+    img = _grey_frame(frame)
+    is_gen1 = has_gen1_item_box_border(img)
+    cursor_tx, text_tx = (5, 6) if is_gen1 else (1, 2)
+    items: List[Tuple[str, Optional[int], bool]] = []
+    for ty in (4, 6, 8, 10):
+        name = read_tile_text(img, ty, text_tx, 19)
+        if not name or name == "CANCEL" or name.startswith("CANCEL "):
+            continue
+        price = _read_tile_number_after_pokedollar(img, ty + 1, 11, 19)
+        ctile = img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, cursor_tx * TILE_SIZE:(cursor_tx + 1) * TILE_SIZE]
+        selected = is_party_cursor_tile(ctile)
+        if price is not None or selected:
+            items.append((name, price, selected))
+    return items
+
+
+def is_shop_item_list_screen(frame: np.ndarray) -> bool:
+    """Return True if the screen displays a Gen 1 or Gen 2 shop BUY item list with the top-right money box."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if not has_bottom_dialogue_box(img):
+        return False
+    if read_shop_money(img) is None:
+        return False
+    return bool(read_shop_item_prices(img))
+
+
+def is_shop_main_menu_screen(frame: np.ndarray) -> bool:
+    """Return True if the 3-option BUY / SELL / QUIT shop menu box is open at the top-left of the screen."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    if not has_bottom_dialogue_box(img):
+        return False
+    for rows in ((1, 3, 5), (2, 4, 6)):
+        if (
+            read_tile_text(img, rows[0], 2, 8) == "BUY"
+            and read_tile_text(img, rows[1], 2, 8) == "SELL"
+            and read_tile_text(img, rows[2], 2, 8) == "QUIT"
+        ):
+            return True
+    return False
+
+
+def is_yes_no_confirmation_subbox_on_yes(frame: np.ndarray) -> bool:
+    """Return True if a 2-option YES / NO confirmation sub-box is open with the cursor on YES."""
+    if frame is None:
+        return False
+    img = _grey_frame(frame)
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
+        return False
+    if not has_bottom_dialogue_box(img):
+        return False
+    for cursor_ty in range(6, 11):
+        for cursor_tx in range(11, 17):
+            if not is_cursor_tile(
+                img[cursor_ty * TILE_SIZE:(cursor_ty + 1) * TILE_SIZE,
+                    cursor_tx * TILE_SIZE:(cursor_tx + 1) * TILE_SIZE]
+            ):
+                continue
+            top_opt = read_tile_text(img, cursor_ty, cursor_tx + 1, 20)
+            bot_opt = (
+                read_tile_text(img, cursor_ty + 2, cursor_tx + 1, 20)
+                if cursor_ty + 2 < 13
+                else ""
+            )
+            if top_opt == "YES" and bot_opt == "NO":
+                return True
+    return False
+
+
 def is_overworld_menu_or_ui_screen(frame: np.ndarray) -> bool:
-    """Return True if the screen displays an overworld or full-screen menu/UI layout (party, Pack, Start menu, Gen 1 item list, Pokemon stats summary, top box, or modal preview)."""
+    """Return True if the screen displays an overworld or full-screen menu/UI layout (party, Pack, Start menu, Gen 1 item list, shop menu, Pokemon stats summary, top box, or modal preview)."""
     if frame is None:
         return False
     img = _grey_frame(frame)
@@ -2402,6 +2561,8 @@ def is_overworld_menu_or_ui_screen(frame: np.ndarray) -> bool:
         or is_gen1_item_list_screen(img)
         or is_item_use_subbox_screen(img)
         or has_gen1_item_box_border(img)
+        or is_shop_main_menu_screen(img)
+        or is_shop_item_list_screen(img)
         or is_pokemon_stats_screen(img)
     )
 

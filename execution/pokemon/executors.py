@@ -58,8 +58,13 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  read_move_learning_dialogue_status,
                                                  read_pack_pocket_kind,
                                                  read_party_move_forget_list,
+                                                 is_shop_item_list_screen,
+                                                 is_shop_main_menu_screen,
+                                                 is_yes_no_confirmation_subbox_on_yes,
                                                  read_pokemon_stats_screen_moves,
                                                  read_quantity_selector_value,
+                                                 read_shop_item_prices,
+                                                 read_shop_money,
                                                  read_tm_hm_pocket_rows)
 from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE,
                                                      _is_npc_target_cell, approach_cells,
@@ -625,7 +630,7 @@ class InteractionExecutor(PolicyExecutor):
         raw = " ".join(part for part in (self._task, self._subgoal, self._episode_task) if part)
         return bool(
             re.search(
-                r"\b(?:buy|purchase|sell|heal|deposit|withdraw|use\s+the\s+pc|access\s+the\s+pc|describe|badge\s+description)\b",
+                r"\b(?:buy|purchase|sell|shop\s+menu|shop\s+clerk|mart\s+clerk|pok[eé]\s*mart|heal|deposit|withdraw|use\s+the\s+pc|access\s+the\s+pc|describe|badge\s+description)\b",
                 raw,
                 re.IGNORECASE,
             )
@@ -789,10 +794,64 @@ class InteractionExecutor(PolicyExecutor):
             self._settle_interaction_menu_state(records)
         return self._agent_state()
 
+    def _advance_menu_opening_dialogue_step(self, records: List[EnvironmentStepRecord]) -> bool:
+        progressed = False
+        stable_waits = 0
+        for _ in range(12):
+            if self._agent_state() != AgentState.IN_DIALOGUE or self._last_terminated or self._last_truncated:
+                break
+            cur_frame = self._current_frame()
+            if has_menu_cursor(cur_frame) or is_shop_main_menu_screen(cur_frame):
+                break
+            w_before, w_after = self._step_wait_record(records)
+            if not is_same_battle_frame(w_before, w_after):
+                progressed = True
+            if self._last_terminated or self._last_truncated:
+                return True
+            if (
+                self._agent_state() != AgentState.IN_DIALOGUE
+                or has_menu_cursor(w_after)
+                or is_shop_main_menu_screen(w_after)
+            ):
+                break
+            l1, l2 = read_dialogue_box_lines(w_after)
+            if (
+                is_bottom_dialogue_text_changing(w_before, w_after)
+                or not is_same_battle_frame(w_before, w_after)
+                or (not l1 and not l2)
+            ):
+                stable_waits = 0
+            else:
+                stable_waits += 1
+                if stable_waits >= 2:
+                    break
+        if (
+            self._agent_state() == AgentState.IN_DIALOGUE
+            and not (self._last_terminated or self._last_truncated)
+            and not has_menu_cursor(self._current_frame())
+            and not is_shop_main_menu_screen(self._current_frame())
+        ):
+            btn_record = self._take_action_string("button(a)")
+            if btn_record is not None:
+                records.append(btn_record)
+                if btn_record.frame_changed or not is_same_battle_frame(btn_record.frame_before, btn_record.frame_after):
+                    progressed = True
+        if not (self._last_terminated or self._last_truncated):
+            self._settle_after_interaction_dialogue_step(records)
+        return progressed
+
     def _clear_interaction_dialogue(self, records: List[EnvironmentStepRecord]) -> None:
+        wants_menu = self._task_wants_shop_or_menu_selection()
         for _ in range(MAX_INTERACT_DIALOGUE_STEPS):
             if self._agent_state() != AgentState.IN_DIALOGUE or self._last_terminated or self._last_truncated:
                 break
+            if wants_menu:
+                progressed = self._advance_menu_opening_dialogue_step(records)
+                if self._last_terminated or self._last_truncated or self._agent_state() != AgentState.IN_DIALOGUE:
+                    break
+                if not progressed:
+                    break
+                continue
             pass_record = self._take_action(PassDialogueAction)
             records.append(pass_record)
             if self._last_terminated or self._last_truncated:
@@ -6944,6 +7003,13 @@ Press: <one of up, down, left, right, confirm, back>
         self._overworld_menu_session: bool = bool(is_start_menu)
         self._tm_hm_scrolled_in_opening: bool = False
         self._last_pack_pocket_kind: Optional[str] = None
+        self._initial_shop_money: Optional[int] = None
+        self._last_shop_money: Optional[int] = None
+        self._shop_money_spent: int = 0
+        self._shop_item_prices: Dict[str, int] = {}
+        self._shop_purchases: List[Tuple[str, int, int]] = []
+        self._shop_purchased_quantities: Dict[str, int] = {}
+        self._last_confirmed_quantity: Optional[int] = None
         super().__init__(env, task, max_steps, is_start_menu=is_start_menu, **kwargs)
 
     def _effective_menu_state(self, frame: np.ndarray) -> AgentState:
@@ -7133,7 +7199,58 @@ Press: <one of up, down, left, right, confirm, back>
                 return True
         return False
 
-    def _target_quantity_for_item(self, active_item: Optional[str] = None) -> Optional[int]:
+    def _update_shop_state(self, frame: Optional[np.ndarray]) -> None:
+        if frame is None:
+            return
+        money = read_shop_money(frame)
+        if money is not None:
+            if self._initial_shop_money is None:
+                self._initial_shop_money = money
+                self._last_shop_money = money
+            elif self._last_shop_money is not None and money < self._last_shop_money:
+                spent = self._last_shop_money - money
+                self._shop_money_spent += spent
+                self._last_shop_money = money
+                item_name = (self._active_menu_item or "ITEM").strip().upper().replace("É", "E")
+                unit_price = self._shop_item_prices.get(item_name)
+                qty = self._last_confirmed_quantity or (
+                    (spent // unit_price) if (unit_price and unit_price > 0 and spent >= unit_price) else 1
+                )
+                self._shop_purchases.append((item_name, qty, spent))
+                self._shop_purchased_quantities[item_name] = (
+                    self._shop_purchased_quantities.get(item_name, 0) + qty
+                )
+                self._last_confirmed_quantity = None
+                if self._party_state is not None and is_healing_item_name(item_name):
+                    self._party_state.healing_bag_empty = False
+                    self._party_state.healing_exhausted = False
+            else:
+                self._last_shop_money = money
+        for name, price, selected in read_shop_item_prices(frame):
+            norm_name = name.strip().upper().replace("É", "E")
+            if price is not None and price > 0:
+                self._shop_item_prices[norm_name] = price
+            if selected and not has_quantity_selector_box(frame):
+                self._active_menu_item = norm_name
+
+    def _lookup_shop_item_price(
+        self,
+        active_item: Optional[str],
+        frame: Optional[np.ndarray] = None,
+    ) -> Optional[int]:
+        if frame is not None:
+            self._update_shop_state(frame)
+        if not active_item:
+            return None
+        norm_item = active_item.strip().upper().replace("É", "E")
+        if norm_item in self._shop_item_prices:
+            return self._shop_item_prices[norm_item]
+        for k, v in self._shop_item_prices.items():
+            if k == norm_item or (len(norm_item) >= 4 and (k.startswith(norm_item) or norm_item.startswith(k))):
+                return v
+        return None
+
+    def _explicit_target_quantity_for_item(self, active_item: Optional[str] = None) -> Optional[int]:
         raw = self._task or ""
         if not raw:
             return None
@@ -7148,7 +7265,7 @@ Press: <one of up, down, left, right, confirm, back>
         for item in items_to_try:
             esc = re.escape(item)
             m_to = re.search(
-                rf"\b{esc}S?\b[^,;.]{{0,40}}?\b(?:FROM\s+X?\d{{1,2}}\s+)?TO\s+X?(\d{{1,2}})\b",
+                rf"(?<![A-Z ])\b{esc}S?\b[^,;.]{{0,40}}?\b(?:FROM\s+X?\d{{1,2}}\s+)?TO\s+X?(\d{{1,2}})\b",
                 norm_task,
             )
             if m_to:
@@ -7164,7 +7281,7 @@ Press: <one of up, down, left, right, confirm, back>
                 if 1 <= val <= 99:
                     return val
             m_after = re.search(
-                rf"\b{esc}S?\s*(?:X|\()\s*(\d{{1,2}})\b",
+                rf"(?<![A-Z ])\b{esc}S?\s*(?:X|\()\s*(\d{{1,2}})\b",
                 norm_task,
             )
             if m_after:
@@ -7189,8 +7306,59 @@ Press: <one of up, down, left, right, confirm, back>
                 return val
         return None
 
+    def _task_wants_max_affordable_shop_quantity(self, active_item: Optional[str] = None) -> bool:
+        raw = self._task or ""
+        if not raw:
+            return False
+        if not re.search(
+            r"\b(?:as\s+many|maximum|all\s+(?:the\s+)?|can\s+afford|affordable|remaining\s+money|current\s+money)\b",
+            raw,
+            re.IGNORECASE,
+        ):
+            return False
+        if not active_item:
+            return True
+        norm_task = raw.upper().replace("É", "E")
+        norm_item = active_item.strip().upper().replace("É", "E")
+        if re.search(rf"\b{re.escape(norm_item)}S?\b", norm_task):
+            return True
+        if is_healing_item_name(norm_item) and re.search(r"\b(?:POTION|HEALING\s+ITEM)S?\b", norm_task):
+            return True
+        return False
+
+    def _target_quantity_for_item(
+        self,
+        active_item: Optional[str] = None,
+        frame: Optional[np.ndarray] = None,
+    ) -> Optional[int]:
+        if frame is not None:
+            self._update_shop_state(frame)
+        money = (read_shop_money(frame) if frame is not None else None) or self._last_shop_money
+        unit_price = self._lookup_shop_item_price(active_item, frame)
+        max_affordable = (
+            (money // unit_price)
+            if (money is not None and unit_price is not None and unit_price > 0)
+            else None
+        )
+        explicit_val = self._explicit_target_quantity_for_item(active_item)
+        if explicit_val is not None:
+            norm_item = (active_item or "").strip().upper().replace("É", "E")
+            already_bought = self._shop_purchased_quantities.get(norm_item, 0) if norm_item else 0
+            rem_val = max(1, explicit_val - already_bought)
+            if max_affordable is not None and max_affordable >= 1:
+                rem_val = min(rem_val, max_affordable)
+            return max(1, min(99, rem_val))
+        if (
+            max_affordable is not None
+            and max_affordable >= 1
+            and self._task_wants_max_affordable_shop_quantity(active_item)
+        ):
+            return min(99, max_affordable)
+        return None
+
     def _auto_adjust_quantity_selector(self) -> None:
         frame = self._get_state()["core"]["current_frame"]
+        self._update_shop_state(frame)
         if not has_quantity_selector_box(frame):
             self._quantity_adjusted_in_box = False
             return
@@ -7199,7 +7367,11 @@ Press: <one of up, down, left, right, confirm, back>
         cur_val = read_quantity_selector_value(frame)
         if cur_val is None:
             return
-        target_val = self._target_quantity_for_item(self._active_menu_item)
+        if not self._active_menu_item:
+            det_item = read_menu_cursor_item_name(frame, tracked_index=self._bag_cursor_idx)
+            if det_item:
+                self._active_menu_item = det_item.strip().upper().replace("É", "E")
+        target_val = self._target_quantity_for_item(self._active_menu_item, frame=frame)
         self._quantity_adjusted_in_box = True
         if target_val is None or target_val == cur_val:
             return
@@ -8220,6 +8392,12 @@ Press: <one of up, down, left, right, confirm, back>
             if self._party_state is not None:
                 self._party_state.mark_healing_bag_empty()
             notes_lines.append("[No healing item was used in menu: bag had no usable healing item]")
+        if self._shop_purchases:
+            purchases_str = ", ".join(f"{qty}x {name} ({cost})" for name, qty, cost in self._shop_purchases)
+            rem_money = self._last_shop_money if self._last_shop_money is not None else 0
+            notes_lines.append(
+                f"[Shop purchases in menu: {purchases_str}; total spent: {self._shop_money_spent}; remaining money: {rem_money}]"
+            )
         if (
             self._task_wants_status_heal()
             and not saw_status_cure
@@ -8329,6 +8507,33 @@ Press: <one of up, down, left, right, confirm, back>
                 lines.append(
                     "Prompt: 'Delete an older move to make room?' YES/NO box is open — press confirm on YES to choose a move to forget."
                 )
+        self._update_shop_state(cur_frame)
+        if is_shop_item_list_screen(cur_frame) and not has_quantity_selector_box(cur_frame):
+            money_now = read_shop_money(cur_frame)
+            shop_rows = read_shop_item_prices(cur_frame)
+            if money_now is not None and shop_rows:
+                items_fmt = ", ".join(
+                    f"{nm} ({pr})" if pr is not None else nm
+                    for nm, pr, _ in shop_rows
+                )
+                sel_rows = [(nm, pr) for nm, pr, sel in shop_rows if sel]
+                sel_note = ""
+                if sel_rows:
+                    sel_nm, sel_pr = sel_rows[0]
+                    eff_pr = sel_pr or self._lookup_shop_item_price(sel_nm)
+                    if eff_pr and eff_pr > 0:
+                        sel_note = f" (currently highlighted: {sel_nm}, max affordable: {money_now // eff_pr})"
+                    else:
+                        sel_note = f" (currently highlighted: {sel_nm})"
+                spent_note = ""
+                if self._shop_purchases:
+                    p_str = ", ".join(f"{q}x {n}" for n, q, _ in self._shop_purchases)
+                    spent_note = f" (already purchased: {p_str})"
+                lines.append(f"Shop money: {money_now}{spent_note}. Visible shop items: {items_fmt}{sel_note}.")
+                if self._all_requested_shop_purchases_complete(cur_frame):
+                    lines.append(
+                        "Status: Requested shop purchases are complete (remaining money cannot afford further target items) — press back to exit the BUY list and close the shop menu."
+                    )
         if has_quantity_selector_box(cur_frame) and not has_menu_cursor(cur_frame):
             q_val = read_quantity_selector_value(cur_frame)
             if q_val is not None:
@@ -8476,6 +8681,7 @@ Press: <one of up, down, left, right, confirm, back>
                 return
             frame = self._get_state()["core"]["current_frame"]
             self._scan_move_learning_frame(frame)
+            self._update_shop_state(frame)
             state = self._effective_menu_state(frame)
             if state != AgentState.IN_MENU:
                 return
@@ -8485,19 +8691,21 @@ Press: <one of up, down, left, right, confirm, back>
                 wait_rec = self._take_action(WaitAction)
                 drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
                 return
-            if is_party_menu_screen(frame) and not has_bottom_dialogue_box(frame):
-                wait_rec = self._take_action(WaitAction)
-                drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
-                if self._last_terminated or self._last_truncated:
-                    return
-                after_wait = self._get_state()["core"]["current_frame"]
-                self._scan_move_learning_frame(after_wait)
-                state = self._effective_menu_state(after_wait)
-                if state != AgentState.IN_MENU or not self._has_menu_bottom_box(after_wait) or has_menu_cursor(after_wait):
-                    return
-                if not is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after):
-                    stalled_dismisses = 0
-                    continue
+            wait_rec = self._take_action(WaitAction)
+            drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+            if self._last_terminated or self._last_truncated:
+                return
+            after_wait = self._get_state()["core"]["current_frame"]
+            self._scan_move_learning_frame(after_wait)
+            self._update_shop_state(after_wait)
+            state = self._effective_menu_state(after_wait)
+            if state != AgentState.IN_MENU or not self._has_menu_bottom_box(after_wait) or has_menu_cursor(after_wait):
+                return
+            if has_party_subbox(after_wait) or pack_action_box_height(after_wait) >= 4:
+                return
+            if not is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after):
+                stalled_dismisses = 0
+                continue
             dismiss_rec = self._take_action(MenuAction, menu_action="back")
             drop_prefix_crops(captured_dialogue_crops([dismiss_rec]), self.dialogue_crops)
             self._scan_move_learning_frame(dismiss_rec.frame_before)
@@ -8506,6 +8714,7 @@ Press: <one of up, down, left, right, confirm, back>
                 return
             after_dismiss = self._get_state()["core"]["current_frame"]
             self._scan_move_learning_frame(after_dismiss)
+            self._update_shop_state(after_dismiss)
             state = self._effective_menu_state(after_dismiss)
             if state != AgentState.IN_MENU or not self._has_menu_bottom_box(after_dismiss) or has_menu_cursor(after_dismiss):
                 return
@@ -8514,22 +8723,140 @@ Press: <one of up, down, left, right, confirm, back>
                 drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
                 return
             if is_same_battle_frame(dismiss_rec.frame_before, dismiss_rec.frame_after):
-                wait_rec = self._take_action(WaitAction)
-                drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
-                if self._last_terminated or self._last_truncated:
+                stalled_dismisses += 1
+                if stalled_dismisses >= self.MAX_STALLED_MENU_DISMISSES:
                     return
-                after_wait = self._get_state()["core"]["current_frame"]
-                state = self._effective_menu_state(after_wait)
-                if state != AgentState.IN_MENU or not self._has_menu_bottom_box(after_wait) or has_menu_cursor(after_wait):
-                    return
-                if is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after):
-                    stalled_dismisses += 1
-                    if stalled_dismisses >= self.MAX_STALLED_MENU_DISMISSES:
-                        return
-                else:
-                    stalled_dismisses = 0
             else:
                 stalled_dismisses = 0
+
+    def _settle_overworld_menu_transition_dialogue(
+        self,
+        before_frame: Optional[np.ndarray] = None,
+    ) -> None:
+        if not self._overworld_menu_session:
+            return
+        was_shop_list = before_frame is not None and is_shop_item_list_screen(before_frame)
+        was_shop_main = before_frame is not None and is_shop_main_menu_screen(before_frame)
+        stable_waits = 0
+        dismiss_presses = 0
+        for step_idx in range(16):
+            if self._last_terminated or self._last_truncated:
+                return
+            cur_frame = self._get_state()["core"]["current_frame"]
+            self._update_shop_state(cur_frame)
+            state = self._effective_menu_state(cur_frame)
+            if state in (AgentState.IN_MENU, AgentState.IN_BATTLE):
+                return
+            if not has_bottom_dialogue_box(cur_frame):
+                if was_shop_list and step_idx < 4:
+                    wait_rec = self._take_action(WaitAction)
+                    drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+                    continue
+                return
+            wait_rec = self._take_action(WaitAction)
+            drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+            if self._last_terminated or self._last_truncated:
+                return
+            after_wait = self._get_state()["core"]["current_frame"]
+            self._update_shop_state(after_wait)
+            state = self._effective_menu_state(after_wait)
+            if state in (AgentState.IN_MENU, AgentState.IN_BATTLE):
+                return
+            if not has_bottom_dialogue_box(after_wait):
+                if was_shop_list and step_idx < 4:
+                    continue
+                return
+            l1, l2 = read_dialogue_box_lines(after_wait)
+            if (
+                is_bottom_dialogue_text_changing(wait_rec.frame_before, wait_rec.frame_after)
+                or not is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after)
+                or (not l1 and not l2)
+            ):
+                stable_waits = 0
+                continue
+            stable_waits += 1
+            if stable_waits < 2:
+                continue
+            if dismiss_presses >= 2:
+                return
+            low_text = f"{l1} {l2}".lower()
+            is_farewell = (
+                was_shop_main
+                or "please come" in low_text
+                or "thank" in low_text
+            )
+            if not is_farewell and not was_shop_list:
+                return
+            dismiss_presses += 1
+            stable_waits = 0
+            btn_rec = self._take_action(
+                LowLevelAction, low_level_action=LowLevelActions.PRESS_BUTTON_A
+            )
+            drop_prefix_crops(captured_dialogue_crops([btn_rec]), self.dialogue_crops)
+
+    def _all_requested_shop_purchases_complete(self, frame: Optional[np.ndarray] = None) -> bool:
+        if self._shop_money_spent <= 0 or not self._shop_item_prices:
+            return False
+        if frame is not None:
+            self._update_shop_state(frame)
+            if has_quantity_selector_box(frame) or is_yes_no_confirmation_subbox_on_yes(frame):
+                return False
+        money = (read_shop_money(frame) if frame is not None else None)
+        if money is None:
+            money = self._last_shop_money
+        if money is None:
+            return False
+        norm_task = (self._task or "").upper().replace("É", "E")
+        matched_items = [
+            name
+            for name in self._shop_item_prices
+            if re.search(rf"\b{re.escape(name)}S?\b", norm_task)
+        ]
+        target_items = matched_items if matched_items else list(self._shop_item_prices.keys())
+        for name in target_items:
+            price = self._shop_item_prices.get(name)
+            if price is None or price <= 0 or money < price:
+                continue
+            exp_qty = self._explicit_target_quantity_for_item(name)
+            if exp_qty is not None:
+                if self._shop_purchased_quantities.get(name, 0) < exp_qty:
+                    return False
+            else:
+                return False
+        return True
+
+    def _auto_close_completed_shop_menu(self) -> None:
+        if not self._overworld_menu_session or self._shop_money_spent <= 0:
+            return
+        cur_frame = self._get_state()["core"]["current_frame"]
+        if not self._all_requested_shop_purchases_complete(cur_frame):
+            return
+        if not (is_shop_item_list_screen(cur_frame) or is_shop_main_menu_screen(cur_frame)):
+            return
+        if self._current_call is None:
+            self._begin_scripted("close completed shop menu to return to overworld")
+        for _ in range(3):
+            if self._last_terminated or self._last_truncated:
+                return
+            cur_frame = self._get_state()["core"]["current_frame"]
+            if self._effective_menu_state(cur_frame) != AgentState.IN_MENU:
+                return
+            if not (is_shop_item_list_screen(cur_frame) or is_shop_main_menu_screen(cur_frame)):
+                return
+            rec = self._take_action(MenuAction, menu_action="back")
+            drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
+            self.presses.append("back")
+            self.press_outcomes.append("back (closed shop menu)")
+            if self._last_terminated or self._last_truncated:
+                return
+            after_frame = self._get_state()["core"]["current_frame"]
+            if self._should_settle_menu_dialogue(cur_frame, after_frame, "back"):
+                self._settle_menu_dialogue()
+                if self._last_terminated or self._last_truncated:
+                    return
+                after_frame = self._get_state()["core"]["current_frame"]
+            if self._effective_menu_state(after_frame) != AgentState.IN_MENU:
+                self._settle_overworld_menu_transition_dialogue(cur_frame)
 
     def _auto_close_completed_overworld_menu(self) -> None:
         if not self._overworld_menu_session or not self._completed_tm_hm_party_attempt:
@@ -8646,12 +8973,24 @@ Press: <one of up, down, left, right, confirm, back>
                 return self._finish(MENU_TERMINATED, "terminated")
             if self._last_truncated:
                 return self._finish(MENU_TRUNCATED, "truncated")
+            if needs_menu_closed and self._shop_money_spent > 0:
+                self._auto_close_completed_shop_menu()
+                if self._last_terminated:
+                    return self._finish(MENU_TERMINATED, "terminated")
+                if self._last_truncated:
+                    return self._finish(MENU_TRUNCATED, "truncated")
+                closed_shop_frame = self._get_state()["core"]["current_frame"]
+                closed_shop_state = self._effective_menu_state(closed_shop_frame)
+                if closed_shop_state != AgentState.IN_MENU:
+                    code, reason = LEFT_MENU_OUTCOMES.get(closed_shop_state, (MENU_OK, "menu_closed"))
+                    return self._finish(code, reason)
             self._auto_adjust_quantity_selector()
             if self._last_terminated:
                 return self._finish(MENU_TERMINATED, "terminated")
             if self._last_truncated:
                 return self._finish(MENU_TRUNCATED, "truncated")
             frame = self._get_state()["core"]["current_frame"]
+            self._update_shop_state(frame)
             state = self._effective_menu_state(frame)
             if state != AgentState.IN_MENU:
                 code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
@@ -8673,6 +9012,13 @@ Press: <one of up, down, left, right, confirm, back>
                     if self._last_truncated:
                         return self._finish(MENU_TRUNCATED, "truncated")
                     settled_frame = self._get_state()["core"]["current_frame"]
+                    if self._effective_menu_state(settled_frame) != AgentState.IN_MENU:
+                        self._settle_overworld_menu_transition_dialogue(frame)
+                        if self._last_terminated:
+                            return self._finish(MENU_TERMINATED, "terminated")
+                        if self._last_truncated:
+                            return self._finish(MENU_TRUNCATED, "truncated")
+                        settled_frame = self._get_state()["core"]["current_frame"]
                     settled_state = self._effective_menu_state(settled_frame)
                     if settled_state != AgentState.IN_MENU:
                         code, reason = LEFT_MENU_OUTCOMES.get(settled_state, (MENU_OK, "menu_closed"))
@@ -8681,6 +9027,8 @@ Press: <one of up, down, left, right, confirm, back>
                 if needs_menu_closed and (
                     is_pack_screen(frame)
                     or is_gen1_item_list_screen(frame)
+                    or is_shop_item_list_screen(frame)
+                    or is_shop_main_menu_screen(frame)
                     or is_party_menu_screen(frame)
                     or is_pokemon_stats_screen(frame)
                     or is_start_menu_screen(frame)
@@ -8701,9 +9049,12 @@ Press: <one of up, down, left, right, confirm, back>
                 if bag_before is not None
                 else None
             )
+            was_quantity_box = has_quantity_selector_box(frame)
+            if was_quantity_box and press == "confirm":
+                self._last_confirmed_quantity = read_quantity_selector_value(frame)
             pre_menu_item = read_menu_cursor_item_name(frame, tracked_index=self._bag_cursor_idx)
-            if press == "confirm" and pre_menu_item and not has_quantity_selector_box(frame):
-                self._active_menu_item = pre_menu_item
+            if press == "confirm" and pre_menu_item and not was_quantity_box:
+                self._active_menu_item = pre_menu_item.strip().upper().replace("É", "E")
             if bag_before is not None:
                 if press in ("up", "down"):
                     self._bag_scrolled_in_opening = True
@@ -8842,10 +9193,20 @@ Press: <one of up, down, left, right, confirm, back>
             ):
                 self._consume_confirmed_bag_item(self._pending_bag_item)
                 self._pending_bag_item = None
+            self._update_shop_state(after_frame)
             state = self._effective_menu_state(after_frame)
             if state != AgentState.IN_MENU:
-                code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
-                return self._finish(code, reason)
+                self._settle_overworld_menu_transition_dialogue(frame)
+                if self._last_terminated:
+                    return self._finish(MENU_TERMINATED, "terminated")
+                if self._last_truncated:
+                    return self._finish(MENU_TRUNCATED, "truncated")
+                after_frame = self._get_state()["core"]["current_frame"]
+                self._update_shop_state(after_frame)
+                state = self._effective_menu_state(after_frame)
+                if state != AgentState.IN_MENU:
+                    code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
+                    return self._finish(code, reason)
             if self._should_settle_mid_menu_typewriter_dialogue(frame, after_frame, press):
                 self._settle_mid_menu_typewriter_dialogue(frame, press)
                 if self._last_terminated:
@@ -8853,18 +9214,72 @@ Press: <one of up, down, left, right, confirm, back>
                 if self._last_truncated:
                     return self._finish(MENU_TRUNCATED, "truncated")
                 after_frame = self._get_state()["core"]["current_frame"]
+                self._update_shop_state(after_frame)
                 self.press_outcomes[-1] = f"{press} (settled menu dialogue)"
                 state = self._effective_menu_state(after_frame)
                 if state != AgentState.IN_MENU:
-                    code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
-                    return self._finish(code, reason)
-            if self._should_settle_menu_dialogue(frame, after_frame, press):
-                self._settle_menu_dialogue()
-                if self._last_terminated:
-                    return self._finish(MENU_TERMINATED, "terminated")
-                if self._last_truncated:
-                    return self._finish(MENU_TRUNCATED, "truncated")
+                    self._settle_overworld_menu_transition_dialogue(frame)
+                    if self._last_terminated:
+                        return self._finish(MENU_TERMINATED, "terminated")
+                    if self._last_truncated:
+                        return self._finish(MENU_TRUNCATED, "truncated")
+                    after_frame = self._get_state()["core"]["current_frame"]
+                    self._update_shop_state(after_frame)
+                    state = self._effective_menu_state(after_frame)
+                    if state != AgentState.IN_MENU:
+                        code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
+                        return self._finish(code, reason)
+            if (
+                was_quantity_box
+                and press == "confirm"
+                and not self._should_settle_menu_dialogue(frame, after_frame, press)
+            ):
+                for _ in range(8):
+                    if self._last_terminated or self._last_truncated:
+                        break
+                    cur_q_frame = self._get_state()["core"]["current_frame"]
+                    if is_yes_no_confirmation_subbox_on_yes(cur_q_frame) or has_menu_cursor(cur_q_frame):
+                        break
+                    w_rec = self._take_action(WaitAction)
+                    drop_prefix_crops(captured_dialogue_crops([w_rec]), self.dialogue_crops)
+                    if is_same_battle_frame(w_rec.frame_before, w_rec.frame_after):
+                        break
+                after_frame = self._get_state()["core"]["current_frame"]
+                self._update_shop_state(after_frame)
+            if self._should_settle_menu_dialogue(frame, after_frame, press) or (
+                was_quantity_box and press == "confirm" and is_yes_no_confirmation_subbox_on_yes(after_frame)
+            ):
+                if self._should_settle_menu_dialogue(frame, after_frame, press):
+                    self._settle_menu_dialogue()
+                    if self._last_terminated:
+                        return self._finish(MENU_TERMINATED, "terminated")
+                    if self._last_truncated:
+                        return self._finish(MENU_TRUNCATED, "truncated")
                 after_settle = self._get_state()["core"]["current_frame"]
+                self._update_shop_state(after_settle)
+                if (
+                    was_quantity_box
+                    and press == "confirm"
+                    and is_yes_no_confirmation_subbox_on_yes(after_settle)
+                ):
+                    if self._current_call is None:
+                        self._begin_scripted("confirm YES on quantity confirmation prompt")
+                    yes_rec = self._take_action(MenuAction, menu_action="confirm")
+                    drop_prefix_crops(captured_dialogue_crops([yes_rec]), self.dialogue_crops)
+                    if self._last_terminated:
+                        return self._finish(MENU_TERMINATED, "terminated")
+                    if self._last_truncated:
+                        return self._finish(MENU_TRUNCATED, "truncated")
+                    after_yes = self._get_state()["core"]["current_frame"]
+                    self._update_shop_state(after_yes)
+                    if self._should_settle_menu_dialogue(after_settle, after_yes, "confirm"):
+                        self._settle_menu_dialogue()
+                        if self._last_terminated:
+                            return self._finish(MENU_TERMINATED, "terminated")
+                        if self._last_truncated:
+                            return self._finish(MENU_TRUNCATED, "truncated")
+                    after_settle = self._get_state()["core"]["current_frame"]
+                    self._update_shop_state(after_settle)
                 self._scan_bag_frame(after_settle)
                 if was_party_menu and not is_party_menu_screen(after_settle):
                     if is_tm_hm_pack_pocket(after_settle) or is_tm_hm_item_name(self._active_menu_item):
@@ -8903,6 +9318,12 @@ Press: <one of up, down, left, right, confirm, back>
                         )
                 elif was_party_menu:
                     self.press_outcomes[-1] = f"{press} (settled party text)"
+                elif was_quantity_box and self._shop_purchases:
+                    last_nm, last_qty, last_cost = self._shop_purchases[-1]
+                    rem_m = self._last_shop_money if self._last_shop_money is not None else 0
+                    self.press_outcomes[-1] = (
+                        f"{press} (confirmed quantity and YES, purchased {last_qty}x {last_nm} for {last_cost}, and returned to shop item list with {rem_m} remaining)"
+                    )
                 else:
                     self.press_outcomes[-1] = f"{press} (settled menu dialogue)"
                 if self._completed_tm_hm_party_attempt and needs_menu_closed:
@@ -8912,10 +9333,26 @@ Press: <one of up, down, left, right, confirm, back>
                     if self._last_truncated:
                         return self._finish(MENU_TRUNCATED, "truncated")
                     after_settle = self._get_state()["core"]["current_frame"]
+                if needs_menu_closed and self._shop_money_spent > 0:
+                    self._auto_close_completed_shop_menu()
+                    if self._last_terminated:
+                        return self._finish(MENU_TERMINATED, "terminated")
+                    if self._last_truncated:
+                        return self._finish(MENU_TRUNCATED, "truncated")
+                    after_settle = self._get_state()["core"]["current_frame"]
                 state = self._effective_menu_state(after_settle)
                 if state != AgentState.IN_MENU:
-                    code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
-                    return self._finish(code, reason)
+                    self._settle_overworld_menu_transition_dialogue(frame)
+                    if self._last_terminated:
+                        return self._finish(MENU_TERMINATED, "terminated")
+                    if self._last_truncated:
+                        return self._finish(MENU_TRUNCATED, "truncated")
+                    after_settle = self._get_state()["core"]["current_frame"]
+                    self._update_shop_state(after_settle)
+                    state = self._effective_menu_state(after_settle)
+                    if state != AgentState.IN_MENU:
+                        code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
+                        return self._finish(code, reason)
         return self._finish(MENU_OUT_OF_STEPS, "out_of_steps")
 
 
@@ -9139,6 +9576,66 @@ class _DialogueSettlingExecutor(PolicyExecutor):
                 if not is_evolution_screen(self._current_frame()) or idle_evo >= MAX_IDLE_BATTLE_DIALOGUE_STEPS:
                     return True
             return progressed
+        if button != "b" and self._agent_state() == AgentState.IN_DIALOGUE:
+            raw_ctx = " ".join(
+                str(part)
+                for part in (
+                    getattr(self, "_task", None),
+                    getattr(self, "termination", None),
+                    getattr(self, "_subgoal", None),
+                    getattr(self, "_episode_task", None),
+                )
+                if part
+            )
+            if re.search(
+                r"\b(?:buy|purchase|sell|shop\s+menu|shop\s+clerk|mart\s+clerk|pok[eé]\s*mart|heal|deposit|withdraw|use\s+the\s+pc|access\s+the\s+pc|describe|badge\s+description)\b",
+                raw_ctx,
+                re.IGNORECASE,
+            ):
+                progressed = False
+                stable_waits = 0
+                for _ in range(12):
+                    if self._agent_state() != AgentState.IN_DIALOGUE or self._last_terminated or self._last_truncated:
+                        break
+                    cur_frame = self._current_frame()
+                    if has_menu_cursor(cur_frame) or is_shop_main_menu_screen(cur_frame):
+                        break
+                    w_before, w_after = self._step_wait_with_crops()
+                    if not is_same_battle_frame(w_before, w_after):
+                        progressed = True
+                    if self._last_terminated or self._last_truncated:
+                        return True
+                    if (
+                        self._agent_state() != AgentState.IN_DIALOGUE
+                        or has_menu_cursor(w_after)
+                        or is_shop_main_menu_screen(w_after)
+                    ):
+                        break
+                    l1, l2 = read_dialogue_box_lines(w_after)
+                    if (
+                        is_bottom_dialogue_text_changing(w_before, w_after)
+                        or not is_same_battle_frame(w_before, w_after)
+                        or (not l1 and not l2)
+                    ):
+                        stable_waits = 0
+                    else:
+                        stable_waits += 1
+                        if stable_waits >= 2:
+                            break
+                if (
+                    self._agent_state() == AgentState.IN_DIALOGUE
+                    and not (self._last_terminated or self._last_truncated)
+                    and not has_menu_cursor(self._current_frame())
+                    and not is_shop_main_menu_screen(self._current_frame())
+                ):
+                    btn_record = self._take_action_string("button(a)")
+                    if btn_record is not None:
+                        drop_prefix_crops(captured_dialogue_crops([btn_record]), self.dialogue_crops)
+                        if btn_record.frame_changed or not is_same_battle_frame(btn_record.frame_before, btn_record.frame_after):
+                            progressed = True
+                if not (self._last_terminated or self._last_truncated):
+                    self._settle_after_step()
+                return progressed or self._agent_state() != AgentState.IN_DIALOGUE
         record = self._take_action(PassDialogueAction)
         drop_prefix_crops(captured_dialogue_crops([record]), self.dialogue_crops)
         if self._last_terminated or self._last_truncated:
