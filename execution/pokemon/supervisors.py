@@ -1585,6 +1585,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 "initial_resisted_moves_for_opponent": dict(getattr(ex, "_resisted_moves_for_opponent", None) or {}),
                 "initial_immune_moves_for_opponent": dict(getattr(ex, "_immune_moves_for_opponent", None) or {}),
                 "initial_inferred_opponent_types": set(getattr(ex, "_inferred_opponent_types", None) or ()),
+                "initial_species_resisted_moves": {
+                    k: set(v) for k, v in (getattr(ex, "_species_resisted_moves", None) or {}).items()
+                },
+                "initial_species_immune_moves": {
+                    k: set(v) for k, v in (getattr(ex, "_species_immune_moves", None) or {}).items()
+                },
+                "initial_species_inferred_types": {
+                    k: set(v) for k, v in (getattr(ex, "_species_inferred_types", None) or {}).items()
+                },
                 "initial_consecutive_fury_cutter_hits": int(getattr(ex, "_consecutive_fury_cutter_hits", 0) or 0),
                 "initial_lead_player_pokemon_name": getattr(ex, "_lead_player_pokemon_name", None),
                 "initial_active_player_pokemon_name": getattr(ex, "_active_player_pokemon_name", None),

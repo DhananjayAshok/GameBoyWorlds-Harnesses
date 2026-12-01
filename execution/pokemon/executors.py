@@ -3676,6 +3676,28 @@ Press: <one of up, down, left, right, confirm, back>
             kwargs.pop("initial_immune_moves_for_opponent", None) or {}
         )
         self._inferred_opponent_types: set = set(kwargs.pop("initial_inferred_opponent_types", None) or ())
+        self._species_resisted_moves: Dict[str, set] = {}
+        self._species_immune_moves: Dict[str, set] = {}
+        self._species_inferred_types: Dict[str, set] = {}
+        if party_state is not None:
+            for sp, m_list in (getattr(party_state, "species_resisted_moves", None) or {}).items():
+                if sp and m_list:
+                    self._species_resisted_moves[sp] = set(m_list)
+            for sp, m_list in (getattr(party_state, "species_immune_moves", None) or {}).items():
+                if sp and m_list:
+                    self._species_immune_moves[sp] = set(m_list)
+            for sp, t_list in (getattr(party_state, "species_inferred_types", None) or {}).items():
+                if sp and t_list:
+                    self._species_inferred_types[sp] = set(t_list)
+        for sp, m_list in (kwargs.pop("initial_species_resisted_moves", None) or {}).items():
+            if sp and m_list:
+                self._species_resisted_moves.setdefault(sp, set()).update(m_list)
+        for sp, m_list in (kwargs.pop("initial_species_immune_moves", None) or {}).items():
+            if sp and m_list:
+                self._species_immune_moves.setdefault(sp, set()).update(m_list)
+        for sp, t_list in (kwargs.pop("initial_species_inferred_types", None) or {}).items():
+            if sp and t_list:
+                self._species_inferred_types.setdefault(sp, set()).update(t_list)
         self._consecutive_fury_cutter_hits: int = int(kwargs.pop("initial_consecutive_fury_cutter_hits", 0) or 0)
         self._opponent_escalating_move: Optional[str] = kwargs.pop("initial_opponent_escalating_move", None)
         self._opponent_accuracy_lowered: int = int(kwargs.pop("initial_opponent_accuracy_lowered", 0) or 0)
@@ -4161,7 +4183,7 @@ Press: <one of up, down, left, right, confirm, back>
         "BONEMERA": (100, "GROUND"),
         "MAGNITUDE": (70, "GROUND"),
         "MAGNITUD": (70, "GROUND"),
-        "DIG": (60, "GROUND"),
+        "DIG": (80, "GROUND"),
         "EARTHQUAKE": (100, "GROUND"),
         "EARTHQUA": (100, "GROUND"),
         "PECK": (35, "FLYING"),
@@ -4498,6 +4520,51 @@ Press: <one of up, down, left, right, confirm, back>
             return False
         return True
 
+    def _has_direct_damaging_non_bide_move_with_pp(self) -> bool:
+        if not self._move_names:
+            return True
+        bide_slot = self._bide_slot()
+        non_direct = set(self.NON_DIRECT_DAMAGE_MOVE_NAMES)
+        for s, raw_name in self._move_names.items():
+            if s == bide_slot or s in self._zero_pp_slots or s in self._immune_moves_for_opponent:
+                continue
+            m_name = (raw_name or "").strip().upper()
+            if not m_name or m_name in non_direct:
+                continue
+            _, m_type = self.lookup_move_info(m_name, self._move_types.get(s))
+            if self._estimated_move_type_multiplier(s, m_type) > 0.0:
+                return True
+        return False
+
+    def _apply_species_combat_memory(self, opp_name: Optional[str]) -> None:
+        sp = (opp_name or "").strip().upper()
+        if not sp:
+            return
+        if sp in self._species_inferred_types:
+            self._inferred_opponent_types.update(self._species_inferred_types[sp])
+        res_names = self._species_resisted_moves.get(sp) or set()
+        imm_names = self._species_immune_moves.get(sp) or set()
+        for slot, raw_m in self._move_names.items():
+            m_up = (raw_m or "").strip().upper()
+            if not m_up:
+                continue
+            if any(m_up == rn or m_up.startswith(rn) or rn.startswith(m_up) for rn in res_names):
+                self._resisted_moves_for_opponent[slot] = m_up
+            if any(m_up == im or m_up.startswith(im) or im.startswith(m_up) for im in imm_names):
+                self._immune_moves_for_opponent[slot] = m_up
+
+    def _record_species_inferred_type(self, opp_type: str) -> None:
+        if not opp_type:
+            return
+        self._inferred_opponent_types.add(opp_type)
+        sp = (self._current_opponent_name or "").strip().upper()
+        if sp:
+            self._species_inferred_types.setdefault(sp, set()).add(opp_type)
+            if self._party_state is not None:
+                cur = self._party_state.species_inferred_types.setdefault(sp, [])
+                if opp_type not in cur:
+                    cur.append(opp_type)
+
     def _should_prefer_bide_now(
         self,
         cur_hp: Optional[int],
@@ -4505,7 +4572,11 @@ Press: <one of up, down, left, right, confirm, back>
         cur_frame: Optional[np.ndarray],
     ) -> Optional[int]:
         bide_slot = self._bide_slot()
-        if bide_slot is None or self._used_bide_against_opponent > 0 or self._bide_failed_against_opponent:
+        if bide_slot is None:
+            return None
+        if not self._has_direct_damaging_non_bide_move_with_pp() and not self._bide_failed_against_opponent:
+            return bide_slot
+        if self._used_bide_against_opponent > 0 or self._bide_failed_against_opponent:
             return None
         if cur_frame is not None and is_battle_opponent_critical_hp(cur_frame):
             return None
@@ -4591,19 +4662,9 @@ Press: <one of up, down, left, right, confirm, back>
             if type_mult <= 0.0:
                 continue
             is_resisted = 1 if (s in self._resisted_moves_for_opponent or type_mult < 1.0) else 0
-            # If opponent has stacked multiple Defense boosts (>= 2), special moves (like EMBER/WATER GUN/THUNDERSHOCK)
-            # ignore physical Defense boosts in Gen 1/2 even when resisted, so do not penalize a non-Normal special move
-            # behind a heavily Defense-walled physical Normal move.
-            is_special_vs_boosted_def = (
-                self._opponent_defense_boosted >= 2
-                and m_type in ("FIRE", "WATER", "GRASS", "ELECTRIC", "ICE", "PSYCHIC", "DRAGON", "DARK")
-            )
-            if is_special_vs_boosted_def:
-                eff_rank = 0
-            else:
-                eff_rank = is_resisted
+            eff_rank = is_resisted
             stab_mult = 1.5 if (m_type in stab_types and m_type != "NORMAL") else 1.0
-            eff_power = int(round(base_power * stab_mult * (1.0 if is_special_vs_boosted_def else type_mult)))
+            eff_power = int(round(base_power * stab_mult * type_mult))
             is_weak_start_move = 1 if eff_power < 35 else 0
             pos = self._find_move_position_in_text(m_name, primary_text)
             task_rank = pos if (pos != -1 and not is_resisted and not is_weak_start_move) else 9999
@@ -4612,6 +4673,8 @@ Press: <one of up, down, left, right, confirm, back>
         if candidates:
             candidates.sort()
             return candidates[0][5]
+        if bide_slot is not None and not self._bide_failed_against_opponent:
+            return bide_slot
         for s in sorted(self._move_names):
             if s != bide_slot and s not in self._zero_pp_slots and s not in self._immune_moves_for_opponent:
                 return s
@@ -4620,6 +4683,8 @@ Press: <one of up, down, left, right, confirm, back>
     def _should_forbid_bide_now(self, cur_frame: Optional[np.ndarray] = None) -> bool:
         bide_slot = self._bide_slot()
         if bide_slot is None:
+            return False
+        if not self._has_direct_damaging_non_bide_move_with_pp() and not self._bide_failed_against_opponent:
             return False
         if self._bide_failed_against_opponent or self._used_bide_against_opponent > 0:
             return True
@@ -4646,17 +4711,17 @@ Press: <one of up, down, left, right, confirm, back>
             ):
                 opp_mv = " ".join(m_opp_move.group(1).upper().split())
                 if opp_mv in ("WATER GUN", "WATER GU", "BUBBLE", "BUBBLEBEAM", "BUBBLEBE", "SURF", "HYDRO PUMP", "HYDRO PU", "WHIRLPOOL", "WATERFALL", "CLAMP", "CRABHAMMER", "OCTAZOOKA"):
-                    self._inferred_opponent_types.add("WATER")
+                    self._record_species_inferred_type("WATER")
                 elif opp_mv in ("EMBER", "FLAME WHEEL", "FLAME WH", "FIRE SPIN", "FLAMETHROWER", "FIRE BLAST", "SACRED FIRE"):
-                    self._inferred_opponent_types.add("FIRE")
+                    self._record_species_inferred_type("FIRE")
                 elif opp_mv in ("VINE WHIP", "VINE WHI", "RAZOR LEAF", "RAZOR LE", "ABSORB", "MEGA DRAIN", "GIGA DRAIN", "SOLARBEAM", "PETAL DANCE", "LEECH SEED"):
-                    self._inferred_opponent_types.add("GRASS")
+                    self._record_species_inferred_type("GRASS")
                 elif opp_mv in ("THUNDERSHOCK", "THUNDERS", "SPARK", "THUNDERBOLT", "THUNDER", "THUNDER WAVE"):
-                    self._inferred_opponent_types.add("ELECTRIC")
+                    self._record_species_inferred_type("ELECTRIC")
                 elif opp_mv in ("ROCK THROW", "ROCK THR", "ROCK SLIDE", "ROLLOUT"):
-                    self._inferred_opponent_types.add("ROCK")
+                    self._record_species_inferred_type("ROCK")
                 elif opp_mv in ("LICK", "NIGHT SHADE", "SHADOW BALL", "SPITE"):
-                    self._inferred_opponent_types.add("GHOST")
+                    self._record_species_inferred_type("GHOST")
             m_esc = re.search(
                 r"\b(?:Enemy|Wild|Foe)\s+[A-Z0-9♀♂.'-]+\s+used\s+(ROLLOUT|FURY\s+CUTTER|RAGE|BIDE)!",
                 joined,
@@ -4750,6 +4815,7 @@ Press: <one of up, down, left, right, confirm, back>
                     if opp_lvl is not None:
                         self._current_opponent_level = opp_lvl
                 self._current_opponent_name = opp
+                self._apply_species_combat_memory(opp)
 
     def _best_available_heal_amount(self, max_hp: int) -> Optional[int]:
         amounts = [
@@ -5105,30 +5171,30 @@ Press: <one of up, down, left, right, confirm, back>
                     elif "used " in low_box and not re.match(r"^(?:enemy|wild|foe)\b", low_box):
                         cur_actor = "player"
                     elif cur_actor in ("player", None):
-                        if "doesn't affect" in low_box or "doesnt affect" in low_box or "no effect" in low_box:
+                        if re.search(r"doesn.?t\s+affe|had\s+no\s+effe", low_box):
                             player_immune = True
-                        elif "not very" in low_box and "effective" in low_box:
+                        elif "not very" in low_box and ("effe" in low_box or cur_actor == "player"):
                             player_resisted = True
-                        elif "super-" in low_box and "effective" in low_box and cur_actor == "player":
+                        elif ("super-" in low_box or "super " in low_box) and "effe" in low_box and cur_actor == "player":
                             player_super = True
-                        elif ("missed" in low_box or "it failed" in low_box) and cur_actor == "player":
+                        elif ("missed" in low_box or "it faile" in low_box) and cur_actor == "player":
                             player_missed = True
                     if cur_actor == "enemy":
                         m_em = re.search(r"\bused\s+([A-Z][A-Z -]{2,14})", box_txt)
                         if m_em:
                             em_prefix = " ".join(m_em.group(1).upper().split())
                             if em_prefix.startswith(("WATER GU", "BUBBLE", "SURF", "HYDRO PU", "WHIRLPOO", "WATERFAL")):
-                                self._inferred_opponent_types.add("WATER")
+                                self._record_species_inferred_type("WATER")
                             elif em_prefix.startswith(("EMBER", "FLAME WH", "FIRE SPI", "FLAMETHR", "FIRE BLA")):
-                                self._inferred_opponent_types.add("FIRE")
+                                self._record_species_inferred_type("FIRE")
                             elif em_prefix.startswith(("VINE WHI", "RAZOR LE", "ABSORB", "MEGA DRA", "GIGA DRA", "SOLARBEA")):
-                                self._inferred_opponent_types.add("GRASS")
+                                self._record_species_inferred_type("GRASS")
                             elif em_prefix.startswith(("THUNDERS", "SPARK", "THUNDERB", "THUNDER")):
-                                self._inferred_opponent_types.add("ELECTRIC")
+                                self._record_species_inferred_type("ELECTRIC")
                             elif em_prefix.startswith(("ROCK THR", "ROCK SLI", "ROLLOUT")):
-                                self._inferred_opponent_types.add("ROCK")
+                                self._record_species_inferred_type("ROCK")
                             elif em_prefix.startswith(("LICK", "NIGHT SH", "SHADOW B", "SPITE")):
-                                self._inferred_opponent_types.add("GHOST")
+                                self._record_species_inferred_type("GHOST")
 
         if move_name in ("FURY CUTTER", "FURY CUT"):
             if player_missed or player_immune:
@@ -5138,11 +5204,24 @@ Press: <one of up, down, left, right, confirm, back>
         else:
             self._consecutive_fury_cutter_hits = 0
 
+        opp_sp = (self._current_opponent_name or "").strip().upper()
         if player_immune:
             self._immune_moves_for_opponent[move_slot] = move_name
+            if opp_sp and not move_name.startswith("MOVE "):
+                self._species_immune_moves.setdefault(opp_sp, set()).add(move_name)
+                if self._party_state is not None:
+                    cur = self._party_state.species_immune_moves.setdefault(opp_sp, [])
+                    if move_name not in cur:
+                        cur.append(move_name)
             return " (had NO EFFECT on the current opponent — switch to a different move)"
         if player_resisted:
             self._resisted_moves_for_opponent[move_slot] = move_name
+            if opp_sp and not move_name.startswith("MOVE "):
+                self._species_resisted_moves.setdefault(opp_sp, set()).add(move_name)
+                if self._party_state is not None:
+                    cur = self._party_state.species_resisted_moves.setdefault(opp_sp, [])
+                    if move_name not in cur:
+                        cur.append(move_name)
             return " (was NOT VERY EFFECTIVE against the current opponent — prefer another damaging move if available)"
         if player_super and not player_resisted and not player_immune:
             self._resisted_moves_for_opponent.pop(move_slot, None)
@@ -5178,6 +5257,8 @@ Press: <one of up, down, left, right, confirm, back>
                 self._zero_pp_slots.pop(extra_s, None)
             for slot, name in names.items():
                 self._move_names[slot] = name
+                if self._current_opponent_name:
+                    self._apply_species_combat_memory(self._current_opponent_name)
                 if is_lead_pokemon:
                     self._lead_move_names[slot] = name
                     if self._party_state is not None:
@@ -5218,10 +5299,18 @@ Press: <one of up, down, left, right, confirm, back>
         self._scan_move_menu_frame(record.frame_before)
         self._scan_move_menu_frame(record.frame_after)
         last_ev = getattr(self._env, "last_step_event", None)
-        passed = getattr(last_ev, "passed_frames", None) if last_ev is not None else None
+        passed = (
+            getattr(last_ev, "passed_frames", None)
+            or (
+                (last_ev.info.get("core") or {}).get("transition_passed_frames")
+                if (last_ev is not None and getattr(last_ev, "info", None))
+                else None
+            )
+        )
         if passed is not None:
             for fr in passed:
-                self._scan_move_menu_frame(fr)
+                if fr is not None and is_move_selection_screen(fr):
+                    self._scan_move_menu_frame(fr)
 
 
     def _mark_zero_pp_slot(self, slot: int) -> None:

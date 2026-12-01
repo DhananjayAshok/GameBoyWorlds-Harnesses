@@ -130,6 +130,9 @@ class PartyInventoryState(StrategistArtifact):
         self.tm_move_names: Dict[str, str] = {}
         self.forgotten_moves: List[str] = []
         self.tm_pocket_checked: bool = False
+        self.species_resisted_moves: Dict[str, List[str]] = {}
+        self.species_immune_moves: Dict[str, List[str]] = {}
+        self.species_inferred_types: Dict[str, List[str]] = {}
         for it in self.items:
             self._register_tm_move_from_label(it)
 
@@ -216,6 +219,12 @@ class PartyInventoryState(StrategistArtifact):
             self.forgotten_moves = []
         if not hasattr(self, "tm_pocket_checked"):
             self.tm_pocket_checked = False
+        if not hasattr(self, "species_resisted_moves") or self.species_resisted_moves is None:
+            self.species_resisted_moves = {}
+        if not hasattr(self, "species_immune_moves") or self.species_immune_moves is None:
+            self.species_immune_moves = {}
+        if not hasattr(self, "species_inferred_types") or self.species_inferred_types is None:
+            self.species_inferred_types = {}
         cleaned_items: List[str] = []
         cleaned_qtys: Dict[str, Optional[int]] = {}
         raw_qtys = getattr(self, "quantities", None) or {}
@@ -1495,6 +1504,28 @@ class PartyInventoryState(StrategistArtifact):
         executor: Optional[Any] = None,
         episode_number: Optional[int] = None,
     ) -> None:
+        if executor is not None:
+            for sp, m_set in (getattr(executor, "_species_resisted_moves", None) or {}).items():
+                if sp and m_set:
+                    cur = self.species_resisted_moves.setdefault(sp, [])
+                    for mv in sorted(m_set):
+                        if mv and mv not in cur:
+                            cur.append(mv)
+                    self.touch(episode_number)
+            for sp, m_set in (getattr(executor, "_species_immune_moves", None) or {}).items():
+                if sp and m_set:
+                    cur = self.species_immune_moves.setdefault(sp, [])
+                    for mv in sorted(m_set):
+                        if mv and mv not in cur:
+                            cur.append(mv)
+                    self.touch(episode_number)
+            for sp, t_set in (getattr(executor, "_species_inferred_types", None) or {}).items():
+                if sp and t_set:
+                    cur = self.species_inferred_types.setdefault(sp, [])
+                    for tp in sorted(t_set):
+                        if tp and tp not in cur:
+                            cur.append(tp)
+                    self.touch(episode_number)
         notes = getattr(report, "notes", None) or ""
         self.update_learned_moves_from_text(notes, episode_number=episode_number)
         self.update_from_bag_notes(notes, getattr(report, "task", None))
