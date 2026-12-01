@@ -20,13 +20,15 @@ from execution.perception.pokemon.battle import (
 )
 from execution.perception.pokemon.grid import GRID_SKIP
 from execution.perception.pokemon.navigation import (BUILDING_WALL_INTERIOR_DESC_PATTERN, LEDGE_LEFT, LEDGE_TAGS,
-                                                     OVERHANG_TOP_TAGS, WALKABLE_TAGS,
+                                                     OVERHANG_TOP_TAGS, STAIR_STEP_DESCRIPTION_PATTERN,
+                                                     WALKABLE_TAGS,
                                                      classify_cell_from_quarters,
                                                      infer_spatial_patterned_floor_cells,
                                                      is_east_cliff_barrier_cell, is_npc_head_overhang_floor_cell,
                                                      is_overhang_floor_cell, is_patterned_floor_cell,
                                                      is_player_overhang_floor_cell,
-                                                     is_player_overhang_ledge_cell, is_south_ledge_cell,
+                                                     is_player_overhang_ledge_cell, is_ridge_stair_step_cell,
+                                                     is_south_ledge_cell,
                                                      is_top_overhang_floor_cell,
                                                      is_walkable_pattern_learnable, is_west_ledge_cell)
 from execution.perception.pokemon.tiles import (TileRecognizer, filter_cell_warp_quarter_tags,
@@ -1222,11 +1224,21 @@ class GlobalMap(StrategistArtifact):
             if c0 is None or c1 is None:
                 continue
 
+            def _is_blocked_ground_cell(pos: Cell) -> bool:
+                mc = seg.get(pos)
+                return (
+                    mc is not None
+                    and "ground" in (mc.tags or ())
+                    and "obstacle" not in (mc.tags or ())
+                    and not bool(set(mc.tags or ()) & DOOR_TAGS)
+                    and self._can_learn_walkable(mc.tags, mc.hashes, mc.pixels)
+                )
+
             def _span_cell_ok(pos: Cell) -> bool:
                 mc = seg.get(pos)
                 if mc is None:
                     return False
-                if mc.kind == WALKABLE:
+                if mc.kind == WALKABLE or _is_blocked_ground_cell(pos):
                     return True
                 pr = getattr(mc, "prior", None)
                 return (
@@ -1242,7 +1254,7 @@ class GlobalMap(StrategistArtifact):
             sx = (dx > 0) - (dx < 0)
             sy = (dy > 0) - (dy < 0)
             span = [(rp0[0] + sx * i, rp0[1] + sy * i) for i in range(dist + 1)]
-            if any(m in seg_blocked or seg.get(m) is None for m in span):
+            if any(seg.get(m) is None or (m in seg_blocked and not _is_blocked_ground_cell(m)) for m in span):
                 continue
             non_ok = [m for m in span if not _span_cell_ok(m)]
             if len(non_ok) > 1:
@@ -1263,6 +1275,9 @@ class GlobalMap(StrategistArtifact):
             ref_span_ground = c0 if (c0.kind == WALKABLE and not is_door(c0)) else (c1 if (c1.kind == WALKABLE and not is_door(c1)) else None)
             for mid in span:
                 mc = seg.get(mid)
+                if mid in seg_blocked and _is_blocked_ground_cell(mid):
+                    seg_blocked.discard(mid)
+                    self._clear_blocked_moves_to(si, mid)
                 if mc is not None and mc.kind == BLOCKED:
                     pr = getattr(mc, "prior", None)
                     if (
@@ -1274,6 +1289,10 @@ class GlobalMap(StrategistArtifact):
                     ):
                         pk, pt, ph, pfs, pls, ppix = pr[:6]
                         seg[mid] = MapCell(pk, pt, ph, pfs, pls, ppix)
+                        restored += 1
+                    elif _is_blocked_ground_cell(mid):
+                        mc.kind = WALKABLE
+                        self._learn_walkable(mc)
                         restored += 1
                     elif ref_span_ground is not None and mid not in (rp0, rp1) and mc.first_seen > t1:
                         seg[mid] = MapCell(
@@ -1527,18 +1546,23 @@ class GlobalMap(StrategistArtifact):
             return None
         if self._is_uniform_walk_pattern_cell(c):
             return None
-        if direction in DIRECTIONS and src is not None and (c is None or c.kind != OCCUPIED):
-            self.blocked_moves[self.segment].setdefault(src, set()).add(direction)
         if self.visits[self.segment].get(target, 0) > 0:
             if (
                 c is None
                 or not c.hashes
                 or len(c.hashes) != 4
                 or None in c.hashes
-                or (c.hashes in self.walk_patterns and self._can_learn_walkable(c.tags, c.hashes, c.pixels))
+                or (
+                    ("obstacle" not in (c.tags or ()) or c.hashes in self.walk_patterns)
+                    and self._can_learn_walkable(c.tags, c.hashes, c.pixels)
+                )
             ):
+                if c is not None and c.kind == WALKABLE and "obstacle" not in (c.tags or ()):
+                    self._learn_walkable(c)
                 return None
             self.visits[self.segment].pop(target, None)
+        if direction in DIRECTIONS and src is not None and (c is None or c.kind != OCCUPIED):
+            self.blocked_moves[self.segment].setdefault(src, set()).add(direction)
         self.blocked_cells[self.segment].add(target)
         if c is not None and c.kind == WALKABLE:
             c.kind = BLOCKED
@@ -1636,10 +1660,10 @@ class GlobalMap(StrategistArtifact):
             or not c.hashes
             or len(c.hashes) != 4
             or None in c.hashes
-            or c.hashes not in self.walk_patterns
         ):
             return False
-        if self._can_learn_walkable(c.tags, c.hashes, c.pixels):
+        in_wp = c.hashes in self.walk_patterns
+        if in_wp and self._can_learn_walkable(c.tags, c.hashes, c.pixels):
             return True
         tile_lookup = getattr(self, "_tile_lookup", None)
         if isinstance(tile_lookup, dict):
@@ -1652,14 +1676,23 @@ class GlobalMap(StrategistArtifact):
                 qdescs = {q: t.description for q, t in zip(QUARTERS, tiles)}
                 qtags = filter_cell_warp_quarter_tags(raw_qtags, qdescs)
                 qimgs = {q: getattr(t, "image", None) for q, t in zip(QUARTERS, tiles)}
-                return self._can_learn_walkable(
+                if in_wp and self._can_learn_walkable(
                     set(qtags.values()),
                     hashes=c.hashes,
                     pixels=c.pixels,
                     quarter_tags=qtags,
                     quarter_descriptions=qdescs,
                     quarter_images=qimgs,
-                )
+                ):
+                    return True
+                tag_set = set(qtags.values())
+                if (
+                    tag_set <= {"ground", "ground decoration"}
+                    and sum(
+                        1 for d in qdescs.values() if d and STAIR_STEP_DESCRIPTION_PATTERN.search(d)
+                    ) >= 2
+                ) or is_ridge_stair_step_cell((0, 0), {(0, 0): qtags}, {(0, 0): qdescs}):
+                    return True
         return False
 
     def segment_blocked_moves(
@@ -2031,7 +2064,10 @@ class GlobalMap(StrategistArtifact):
             ):
                 continue
             if (x, y) == (0, 0) and old.kind != OCCUPIED:
-                if can_learn_walkable and old.kind == BLOCKED:
+                if can_learn_walkable and (
+                    old.kind == BLOCKED
+                    or (old.kind == WALKABLE and "obstacle" not in (old.tags or ()) and not is_door(old))
+                ):
                     self._learn_walkable(old)
                 continue
             if (x, y) == (0, 1):
@@ -2292,6 +2328,13 @@ class GlobalMap(StrategistArtifact):
                             c_mid = self.segments[self.segment].get(mid)
                             if c_mid is None or c_mid.kind not in (BLOCKED, LEDGE, LEDGE_LEFT):
                                 self.visits[self.segment][mid] += 1
+                                if (
+                                    c_mid is not None
+                                    and c_mid.kind == WALKABLE
+                                    and "obstacle" not in (c_mid.tags or ())
+                                    and not is_door(c_mid)
+                                ):
+                                    self._learn_walkable(c_mid)
                 if not structural and step_delta != (0, 0):
                     self.clear_traversed_step(prev_pos, self.pos, self.segment)
                 placed_steps = abs(delta[0]) + abs(delta[1])
@@ -5477,6 +5520,7 @@ class GlobalMap(StrategistArtifact):
                 changed += self._heal_visited_ground(si)
             else:
                 changed += self._heal_drift_swaths(si)
+                changed += self._heal_visited_ground(si)
             quarter_tags: Dict[Cell, Dict[str, str]] = {}
             quarter_descriptions: Dict[Cell, Dict[str, Optional[str]]] = {}
             quarter_images: Dict[Cell, Dict[str, Optional[np.ndarray]]] = {}
@@ -5584,6 +5628,7 @@ class GlobalMap(StrategistArtifact):
                             and learnable
                         )
                         or is_composite_known_ground
+                        or (new_kind == WALKABLE and self._is_uniform_walk_pattern_cell(c))
                     ):
                         seg_blocked.discard(g)
                         self._clear_blocked_moves_to(si, g)

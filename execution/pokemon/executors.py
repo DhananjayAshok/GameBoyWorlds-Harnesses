@@ -428,6 +428,8 @@ def settle_overworld_free_roam(
             ):
                 if is_blank_or_fade_frame(after_frame):
                     post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 2))
+                elif record_dialogue_settled and not ignore_localized_motion:
+                    post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
                 else:
                     post_motion_remaining = max(post_motion_remaining - 1, 1)
             else:
@@ -1930,25 +1932,65 @@ class GridMoveExecutor(PolicyExecutor):
             return True
         return False
 
+    def _is_known_walkable_step_target(self, direction: str) -> bool:
+        if direction not in DIRECTIONS:
+            return False
+        gmap = getattr(self._env, "_map", None)
+        place = self._current_map_place()
+        if gmap is None or place is None:
+            return False
+        try:
+            si, (px, py) = place
+            dx, dy = DIRECTIONS[direction]
+            target = (px + dx, py + dy)
+            seg = gmap.segments[si] if 0 <= si < len(gmap.segments) else {}
+            c = seg.get(target)
+            if c is None:
+                return False
+            if hasattr(gmap, "_is_uniform_walk_pattern_cell") and gmap._is_uniform_walk_pattern_cell(c):
+                return True
+            visits = gmap.visits[si] if 0 <= si < len(getattr(gmap, "visits", ())) else {}
+            if (
+                visits.get(target, 0) > 0
+                and "obstacle" not in (c.tags or ())
+                and hasattr(gmap, "_can_learn_walkable")
+                and gmap._can_learn_walkable(c.tags, c.hashes, c.pixels)
+            ):
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+        return False
+
     def _record_empirical_block(self, direction: str, *, physical_block: bool = True) -> None:
         place = self._current_map_place()
-        if place is not None and direction in DIRECTIONS:
-            blocked_list = self._blocked_at_place.setdefault(place, [])
-            if direction not in blocked_list:
-                blocked_list.append(direction)
         if direction in DIRECTIONS:
             step_cell = DIRECTIONS[direction]
             self._refresh_local_perception()
             if _is_npc_target_cell(step_cell, self.identified, self._people_now()):
+                if place is not None:
+                    blocked_list = self._blocked_at_place.setdefault(place, [])
+                    if direction not in blocked_list:
+                        blocked_list.append(direction)
                 return
         if not physical_block:
+            if place is not None and direction in DIRECTIONS:
+                blocked_list = self._blocked_at_place.setdefault(place, [])
+                if direction not in blocked_list:
+                    blocked_list.append(direction)
             return
+        if self._is_known_walkable_step_target(direction):
+            return
+        recorded_target = None
         recorder = getattr(self._env, "record_blocked_step", None)
         if callable(recorder):
             try:
-                recorder(direction=direction)
+                recorded_target = recorder(direction=direction)
             except Exception:  # noqa: BLE001
-                pass
+                recorded_target = None
+        if recorded_target is not None and place is not None and direction in DIRECTIONS:
+            blocked_list = self._blocked_at_place.setdefault(place, [])
+            if direction not in blocked_list:
+                blocked_list.append(direction)
 
     def _local_blocked_cells_from_history(self) -> set:
         local_blocked = set(getattr(self._env, "blocked_cells", None) or ())
@@ -2274,7 +2316,7 @@ class GridMoveExecutor(PolicyExecutor):
                     or int(getattr(getattr(self._env, "_map", None), "lost", 0) or 0) > 0
                 ):
                     return None
-                if ((step_moved_screen or self._saw_cutscene_activity)
+                if ((step_moved_screen or self._saw_cutscene_activity or (taken == 0 and self._is_known_walkable_step_target(direction)))
                         and not retried_after_cutscene
                         and self._n_moves < self._max_steps):
                     retried_after_cutscene = True

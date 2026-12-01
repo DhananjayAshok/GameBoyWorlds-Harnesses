@@ -990,7 +990,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
         for (b_seg, b_pos), by_dir in self._blocked_moves.items():
             r_seg, r_pos = gmap.resolve(b_seg, b_pos)
             if r_seg == cur_seg:
+                valid_dirs = seg_blocked_moves.get(r_pos, set())
                 for d, notes in by_dir.items():
+                    if d not in valid_dirs:
+                        continue
                     dst_notes = blocked_by_pos.setdefault(r_pos, {}).setdefault(d, [])
                     for n_str in notes:
                         if n_str not in dst_notes:
@@ -3339,20 +3342,29 @@ class PokemonPlayThroughSupervisor(Supervisor):
     def _record_leg_blocked_moves(self, request: str) -> Dict[Any, Any]:
         exec_blocked = getattr(self.last_executor, "_blocked_at_place", None) or {}
         gmap_now = self._global_map()
+        kept_blocked: Dict[Any, List[str]] = {}
         for b_place, b_dirs in exec_blocked.items():
             for b_dir in b_dirs:
-                detail = f"{request} -> blocked moving {b_dir}"
-                dir_list = self._blocked_moves.setdefault(b_place, {}).setdefault(b_dir, [])
-                if detail not in dir_list:
-                    dir_list.append(detail)
+                accepted = True
                 if gmap_now is not None and isinstance(b_place, tuple) and len(b_place) == 2:
                     try:
                         r_seg, r_pos = gmap_now.resolve(b_place[0], b_place[1])
                         if r_seg == gmap_now.segment:
-                            gmap_now.record_blocked_step(direction=b_dir, source_cell=r_pos)
+                            recorded = gmap_now.record_blocked_step(direction=b_dir, source_cell=r_pos)
+                            dx, dy = DIRECTIONS.get(b_dir, (0, 0))
+                            c_t = gmap_now.segments[r_seg].get((r_pos[0] + dx, r_pos[1] + dy))
+                            if recorded is None and (c_t is None or c_t.kind != "occupied"):
+                                accepted = False
                     except Exception:  # noqa: BLE001
                         pass
-        return dict(exec_blocked)
+                if not accepted:
+                    continue
+                kept_blocked.setdefault(b_place, []).append(b_dir)
+                detail = f"{request} -> blocked moving {b_dir}"
+                dir_list = self._blocked_moves.setdefault(b_place, {}).setdefault(b_dir, [])
+                if detail not in dir_list:
+                    dir_list.append(detail)
+        return kept_blocked
 
     def _prepare_wild_move_resume(
         self,
@@ -6154,18 +6166,20 @@ class PokemonPlayThroughSupervisor(Supervisor):
                                 aliases = {"north": "up", "south": "down", "west": "left", "east": "right"}
                                 move_dir = aliases.get(m_dir.group(1).lower(), m_dir.group(1).lower())
                         if move_dir:
+                            recorded = None
                             recorder = getattr(self._env, "record_blocked_step", None)
                             if callable(recorder):
                                 try:
-                                    recorder(direction=move_dir)
+                                    recorded = recorder(direction=move_dir)
                                 except Exception:  # noqa: BLE001
-                                    pass
-                            detail = f"{request} -> {result['reason']}"
-                            target_places = [after_place] if after_place is not None else [before_place]
-                            for place_key in (p for p in target_places if p is not None):
-                                dir_list = self._blocked_moves.setdefault(place_key, {}).setdefault(move_dir, [])
-                                if detail not in dir_list:
-                                    dir_list.append(detail)
+                                    recorded = None
+                            if recorded is not None:
+                                detail = f"{request} -> {result['reason']}"
+                                target_places = [after_place] if after_place is not None else [before_place]
+                                for place_key in (p for p in target_places if p is not None):
+                                    dir_list = self._blocked_moves.setdefault(place_key, {}).setdefault(move_dir, [])
+                                    if detail not in dir_list:
+                                        dir_list.append(detail)
                 note_detail = " ".join(str(result.get("notes") or "").split())
                 note = f"{request} did not work: {result['reason']}" + (
                     f" ({note_detail[:160]})" if note_detail else "")

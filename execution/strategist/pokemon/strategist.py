@@ -1515,17 +1515,21 @@ class PokemonStrategist:
             for b_dir in b_dirs:
                 if b_dir not in DIRECTIONS:
                     continue
-                detail = f"blocked moving {b_dir}"
-                dir_list = self._blocked_moves.setdefault((seg_id, b_pos), {}).setdefault(b_dir, [])
-                if detail not in dir_list:
-                    dir_list.append(detail)
+                accepted = True
                 if seg_id == self.global_map.segment:
                     dx, dy = DIRECTIONS[b_dir]
-                    self.global_map.record_blocked_step(
+                    recorded = self.global_map.record_blocked_step(
                         direction=b_dir,
                         cell=(b_pos[0] + dx, b_pos[1] + dy),
                         source_cell=b_pos,
                     )
+                    if recorded is None:
+                        accepted = False
+                if accepted:
+                    detail = f"blocked moving {b_dir}"
+                    dir_list = self._blocked_moves.setdefault((seg_id, b_pos), {}).setdefault(b_dir, [])
+                    if detail not in dir_list:
+                        dir_list.append(detail)
 
     def _current_segment_blocked_moves(self) -> Dict[Tuple[int, int], set]:
         if not self.global_map.current:
