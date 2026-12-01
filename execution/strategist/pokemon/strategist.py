@@ -2129,14 +2129,21 @@ class PokemonStrategist:
         )
         candidates: List[Dict[str, Any]] = []
         for d in doors_here:
-            if d.get("leads_to") is not None:
-                continue
+            leads_to = d.get("leads_to")
+            shop_name: Optional[str] = None
+            if leads_to is not None:
+                dest_seg = gmap.resolve(leads_to, (0, 0))[0]
+                dest_label = (gmap.area_label(dest_seg) or gmap.info(dest_seg).name or "").strip()
+                if re.search(r"(?:mart|shop|department\s+store|bazaar|pharmacy)", dest_label, re.IGNORECASE):
+                    shop_name = dest_label
+                else:
+                    continue
             cells = d.get("cells") or []
             if not cells:
                 continue
             goal_cell = min(cells, key=lambda g: abs(g[0] - px) + abs(g[1] - py))
             dx, dy = goal_cell[0] - px, goal_cell[1] - py
-            is_mart = False
+            is_mart = shop_name is not None
             for dc in cells:
                 for ox in range(-3, 4):
                     for oy in range(-1, 2):
@@ -2183,7 +2190,8 @@ class PokemonStrategist:
                 else None
             )
             candidates.append({
-                "kind": "door",
+                "kind": "known_shop" if shop_name is not None else "door",
+                "shop_name": shop_name,
                 "is_mart": is_mart,
                 "in_town_hub": in_town_hub,
                 "dx": dx,
@@ -2198,6 +2206,7 @@ class PokemonStrategist:
         if candidates:
             candidates.sort(
                 key=lambda c: (
+                    c["kind"] != "known_shop",
                     not c["is_mart"],
                     not c["in_town_hub"],
                     c["path_steps"] is None,
@@ -2914,7 +2923,19 @@ class PokemonStrategist:
                 if post_defeat_door.get("path_moves")
                 else ""
             )
-            if post_defeat_door.get("kind") == "frontier":
+            if post_defeat_door.get("kind") == "known_shop":
+                sname = post_defeat_door.get("shop_name") or "Poké Mart"
+                shop_desc = (
+                    f"Walk to {sname} at ({sdx}, {sdy}), enter the doorway, and buy Potions or healing supplies "
+                    f"from the shop clerk before re-challenging the Gym Leader"
+                )
+                shop_details = (
+                    f"Your bag has 0 healing items (`healing_bag_empty`) after losing a battle, and {sname} is in this "
+                    f"town at relative ({sdx}, {sdy}) ({ssteps} steps {ssec} from current position {cur_pos}){sroute}. "
+                    f"Walk to ({sdx}, {sdy}), enter {sname}, buy as many Potions or Super Potions as you can afford "
+                    f"from the clerk behind the counter, and exit back outside before returning to the battle."
+                )
+            elif post_defeat_door.get("kind") == "frontier":
                 shop_desc = (
                     f"Explore the unmapped town street at ({sdx}, {sdy}) to uncover town shop or facility "
                     f"doorways and restock Potions or supplies before re-challenging the Gym Leader"
@@ -3262,7 +3283,16 @@ class PokemonStrategist:
                         if post_defeat_door.get("path_moves")
                         else ""
                     )
-                    if post_defeat_door.get("kind") == "frontier":
+                    if post_defeat_door.get("kind") == "known_shop":
+                        sname = post_defeat_door.get("shop_name") or "Poké Mart"
+                        shop_note = (
+                            f"- Post-defeat preparation priority: Your bag has 0 healing items (`healing_bag_empty`) after "
+                            f"losing the battle, and {sname} is at ({sdx}, {sdy}) ({post_defeat_door['steps']} steps "
+                            f"{post_defeat_door['sector']}){s_route}. Walk to and enter {sname} at ({sdx}, {sdy}), buy as "
+                            f"many Potions or Super Potions as you can afford from the clerk behind the counter, and exit "
+                            f"back outside BEFORE returning to the battle."
+                        )
+                    elif post_defeat_door.get("kind") == "frontier":
                         shop_note = (
                             f"- Post-defeat preparation priority: Your bag has 0 healing items (`healing_bag_empty`) and "
                             f"your party has not gained levels or supplies since losing in the Gym. Walk to the unmapped "
