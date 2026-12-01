@@ -640,6 +640,37 @@ class GlobalMap(StrategistArtifact):
         self.blocked_cells: List[set] = [set()]
         self.blocked_moves: List[Dict[Cell, set]] = [{}]
         self.healed_shifts: List[Dict[str, Any]] = []
+        self.last_defeat_battle_start_step: int = 0
+
+    def _sanitize_post_defeat_state(self) -> None:
+        if len(self.defeats) >= 2:
+            deduped: List[Dict[str, Any]] = [self.defeats[0]]
+            for d2 in self.defeats[1:]:
+                d1 = deduped[-1]
+                s1, p1 = self.resolve(d1["segment"], d1["pos"])
+                s2, p2 = self.resolve(d2["segment"], d2["pos"])
+                t1, t2 = int(d1.get("step", 0)), int(d2.get("step", 0))
+                if (s1, p1) == (s2, p2) and t2 >= t1:
+                    between = [self.resolve(s, p) for t, s, p in self.trail if t1 < t <= t2]
+                    if between and all(rs != s1 for rs, _ in between):
+                        if self.stats.get("defeats", 0) > len(deduped):
+                            self.stats["defeats"] -= 1
+                        continue
+                deduped.append(d2)
+            self.defeats = deduped
+        if self.faded and not self.in_battle and self.defeats and self.trail and self.pos is not None:
+            last_d = self.defeats[-1]
+            d_step = int(last_d.get("step", 0))
+            d_place = self.resolve(last_d["segment"], last_d["pos"])
+            cur_place = self.resolve(self.segment, self.pos)
+            last_t, last_s, last_p = self.trail[-1]
+            if (
+                last_t >= d_step
+                and self.resolve(last_s, last_p) == cur_place
+                and cur_place != d_place
+            ):
+                self.faded = False
+                self.fade_direction = None
 
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
@@ -654,6 +685,7 @@ class GlobalMap(StrategistArtifact):
         self.__dict__.setdefault("in_battle", False)
         self.__dict__.setdefault("battle_place", None)
         self.__dict__.setdefault("battle_start_step", 0)
+        self.__dict__.setdefault("last_defeat_battle_start_step", 0)
         self.__dict__.setdefault("since_battle_moved", True)
         self.__dict__.setdefault("fade_direction", None)
         self.__dict__.setdefault("routes", [])
@@ -670,6 +702,7 @@ class GlobalMap(StrategistArtifact):
         while len(self.blocked_moves) < len(self.segments):
             self.blocked_moves.append({})
         self.__dict__.setdefault("healed_shifts", [])
+        self._sanitize_post_defeat_state()
         self._heal_post_defeat_shifts()
         for si in range(len(self.segments)):
             self._heal_drift_swaths(si)
@@ -2029,13 +2062,23 @@ class GlobalMap(StrategistArtifact):
                 passed_frames: Optional[Iterable[np.ndarray]] = None) -> str:
         self.step += 1
         if in_battle or (not free_roam and is_battle_screen(frame)):
-            if not self.in_battle or self.battle_place is None:
-                self.battle_place = self.resolve(self.segment, self.pos)
-                self.battle_start_step = self.step
+            defeat_in_current_battle = bool(
+                self.in_battle
+                and self.defeats
+                and int(self.defeats[-1].get("step", 0)) >= max(
+                    1,
+                    int(getattr(self, "battle_start_step", 0)),
+                    int(getattr(self, "last_defeat_battle_start_step", 0)),
+                )
+            )
+            if not defeat_in_current_battle:
+                if not self.in_battle or self.battle_place is None:
+                    self.battle_place = self.resolve(self.segment, self.pos)
+                    self.battle_start_step = self.step
+                self.faded = False
+                self.fade_direction = None
             self.in_battle = True
             self.since_battle_moved = False
-            self.faded = False
-            self.fade_direction = None
             self.lost = 0
         elif free_roam and direction in DIRECTIONS and not self.in_battle:
             self.since_battle_moved = True
@@ -2897,11 +2940,14 @@ class GlobalMap(StrategistArtifact):
             or getattr(self, "_last_merge_try_pos", None) == (self.segment, self.pos)
         ):
             return
-        self._last_merge_try_pos = (self.segment, self.pos)
+        banner_or_box = bool(has_bottom_location_banner(frame) or has_bottom_dialogue_box(frame))
+        if not banner_or_box:
+            self._last_merge_try_pos = (self.segment, self.pos)
         warp_targets = self._known_warp_targets(for_merge=True)
         found = self.relocalise(frame, exclude=self.segment, warp_targets=warp_targets)
         if found is None:
             return
+        self._last_merge_try_pos = (self.segment, self.pos)
         target, target_pos = found
         if self.names_differ(self.segment, target):
             return
@@ -3372,7 +3418,10 @@ class GlobalMap(StrategistArtifact):
         if getattr(self, "_trail_transitions_cache_key", None) == cache_key:
             return self._trail_transitions_cache_val
         by_pair: Dict[Tuple[int, int], List[Cell]] = {}
-        defeat_steps = [int(d.get("step", 0)) for d in getattr(self, "defeats", ())]
+        defeat_entries = [
+            (int(d.get("step", 0)), self.resolve(d.get("segment", 0), (0, 0))[0])
+            for d in getattr(self, "defeats", ())
+        ]
         resolved_warp_segs = [
             (wt, self.resolve(wa, (0, 0))[0], self.resolve(wb, (0, 0))[0])
             for wt, wa, _, wb, _ in self.warps
@@ -3391,7 +3440,10 @@ class GlobalMap(StrategistArtifact):
                 for wt, w_a, w_b in resolved_warp_segs
             ):
                 continue
-            if any(t_prev <= d_t <= t_cur for d_t in defeat_steps):
+            if any(
+                t_prev < d_t <= t_cur or (d_t == t_prev and d_seg == rs_prev)
+                for d_t, d_seg in defeat_entries
+            ):
                 continue
             off_forward = (rp_prev[0] - rp_cur[0], rp_prev[1] - rp_cur[1])
             lst_fwd = by_pair.setdefault((rs_cur, rs_prev), [])
@@ -3970,10 +4022,18 @@ class GlobalMap(StrategistArtifact):
                 )
                 if has_warp:
                     continue
+                has_defeat = any(
+                    t_prev < int(d.get("step", 0)) <= t_cur
+                    or (int(d.get("step", 0)) == t_prev and self.resolve(d.get("segment", 0), (0, 0))[0] == rs_prev)
+                    for d in getattr(self, "defeats", ())
+                )
+                if has_defeat:
+                    continue
                 if any(self.resolve(s, (0, 0))[0] != rs_cur for _, s, _ in self.trail[idx:]):
                     continue
                 earlier_in_cur = [t for t, s, _ in self.trail[:idx] if self.resolve(s, (0, 0))[0] == rs_cur]
-                if not earlier_in_cur:
+                is_new_phantom = not earlier_in_cur
+                if is_new_phantom and (rs_cur == 0 or self.info(rs_cur).name is not None):
                     continue
                 base_ox = rp_prev[0] - rp_cur[0]
                 base_oy = rp_prev[1] - rp_cur[1]
@@ -3982,6 +4042,8 @@ class GlobalMap(StrategistArtifact):
                 if not seg_cur or not seg_prev:
                     continue
                 new_cells = {g: c for g, c in seg_cur.items() if c.last_seen >= t_cur}
+                min_tot = 15 if is_new_phantom else 5
+                min_frac = 0.75 if is_new_phantom else 0.5
                 best_off = None
                 best_score = (-1, -1)
                 for dx in range(-2, 3):
@@ -4002,16 +4064,24 @@ class GlobalMap(StrategistArtifact):
                             if not u1 and not u2 and _cells_match(c.hashes, c.pixels, c2):
                                 m += 1
                         score = (m, -abs(dx) - abs(dy))
-                        if tot >= 5 and m / tot >= 0.5 and score > best_score:
+                        if tot >= min_tot and m / tot >= min_frac and score > best_score:
                             best_score = score
                             best_off = (ox, oy)
                 if best_off is None:
                     continue
-                split_idx = (idx, t_cur, rs_cur, rs_prev, best_off)
+                if is_new_phantom and self.merge_breaks_doors(rs_cur, rs_prev, best_off):
+                    continue
+                split_idx = (idx, t_cur, rs_cur, rs_prev, best_off, is_new_phantom)
                 break
             if split_idx is None:
                 break
-            idx, t_cur, rs_cur, rs_prev, (ox, oy) = split_idx
+            idx, t_cur, rs_cur, rs_prev, (ox, oy), is_new_phantom = split_idx
+            if is_new_phantom:
+                self._merge(rs_cur, rs_prev, (ox, oy))
+                self.stats["consolidated"] += 1
+                self._invalidate_query_caches()
+                healed += 1
+                continue
             seg_cur = self.segments[rs_cur]
             seg_prev = self.segments[rs_prev]
             for g, c in list(seg_cur.items()):
@@ -4352,6 +4422,7 @@ class GlobalMap(StrategistArtifact):
 
     def consolidate(self, judge: Optional[Callable[[int, int, Dict[str, Any]], Optional[bool]]] = None
                     ) -> List[Dict[str, Any]]:
+        self._sanitize_post_defeat_state()
         self._heal_post_defeat_shifts()
         for si in range(len(self.segments)):
             self._heal_drift_swaths(si)
@@ -4400,6 +4471,11 @@ class GlobalMap(StrategistArtifact):
                             or (
                                 o["votes"] >= CONSOLIDATE_MIN_VOTES
                                 and o["agreement"] - o["rival_agreement"] >= CONSOLIDATE_AGREEMENT_LEAD
+                            )
+                            or (
+                                o["matches"] >= 60
+                                and o["agreement"] >= 0.88
+                                and o["agreement"] - o["rival_agreement"] >= 0.35
                             )
                         )
                     )
@@ -4968,10 +5044,19 @@ class GlobalMap(StrategistArtifact):
         if self.in_battle and self.battle_place is None:
             return False
         move = self.fade_direction if self.fade_direction in DIRECTIONS else None
+        cur_seg, cur_pos = self.resolve(self.segment, self.pos)
+        dst_seg, dst_pos = self.resolve(segment, pos)
+        if (cur_seg, cur_pos) == (dst_seg, dst_pos) and move is None:
+            return False
+        if (
+            cur_seg == dst_seg
+            and move is None
+            and self.defeats
+            and self.resolve(self.defeats[-1]["segment"], self.defeats[-1]["pos"])[0] != cur_seg
+        ):
+            return False
         if self._is_scripted_cutscene_warp(self.segment, self.pos, segment, pos, move):
             return False
-        cur_seg, _ = self.resolve(self.segment, self.pos)
-        dst_seg, dst_pos = self.resolve(segment, pos)
         if (
             cur_seg != dst_seg
             and self._has_min_observations(cur_seg)
@@ -6125,11 +6210,21 @@ class GlobalMap(StrategistArtifact):
         if place is None:
             place = self.battle_place if self.battle_place is not None else (self.segment, self.pos)
         seg, pos = self.resolve(place[0], place[1])
+        cur_place = self.resolve(self.segment, self.pos) if self.pos is not None else (seg, pos)
         if self.defeats:
             last = self.defeats[-1]
             last_seg, last_pos = self.resolve(last["segment"], last["pos"])
-            if (last_seg, last_pos) == (seg, pos) and last.get("step", 0) >= max(1, self.battle_start_step):
-                return
+            last_step = int(last.get("step", 0))
+            if (last_seg, last_pos) == (seg, pos):
+                if last_step >= max(1, self.battle_start_step):
+                    return
+                if int(getattr(self, "last_defeat_battle_start_step", 0)) > 0 and self.battle_start_step <= last_step + 2:
+                    return
+                if not self.in_battle and cur_place != (seg, pos) and any(
+                    t > last_step and self.resolve(s, p) == cur_place
+                    for t, s, p in self.trail
+                ):
+                    return
         if self.battle_start_step > 0 and self.warps:
             kept_warps: List[Tuple[int, int, Cell, int, Cell]] = []
             kept_moves: List[Optional[str]] = []
@@ -6141,9 +6236,18 @@ class GlobalMap(StrategistArtifact):
                 kept_warps.append(w)
                 kept_moves.append(m)
             self.warps, self.warp_moves = kept_warps, kept_moves
+        self.last_defeat_battle_start_step = max(1, int(getattr(self, "battle_start_step", 0)), self.step)
         self.defeats.append({"step": self.step, "segment": seg, "pos": pos})
         self.stats["defeats"] += 1
-        self.faded = True
+        already_relocalised_after_wipe = bool(
+            not self.in_battle
+            and cur_place != (seg, pos)
+            and self.trail
+            and self.trail[-1][0] >= max(1, self.battle_start_step)
+            and self.resolve(self.trail[-1][1], self.trail[-1][2]) == cur_place
+        )
+        if not already_relocalised_after_wipe:
+            self.faded = True
         self.fade_direction = None
         self.battle_place = None
         self.pending = None
