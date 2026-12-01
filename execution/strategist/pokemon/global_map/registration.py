@@ -51,6 +51,8 @@ def _uniqueness(a: np.ndarray, dx: int, dy: int, size: int) -> float:
 
 def grid_offset(frame: np.ndarray) -> Optional[Cell]:
     a = _screen(frame)
+    if has_bottom_location_banner(a):
+        a = a[:BANNER_TOP]
     fine = sorted((_uniqueness(a, dx, dy, 8), (dx, dy)) for dy in range(0, 8, 2) for dx in range(0, 8, 2))
     if (fine[1][0] - fine[0][0] < GRID_MARGIN
             and fine[1][0] - fine[0][0] < GRID_RELATIVE_MARGIN * max(fine[0][0], 1e-6)):

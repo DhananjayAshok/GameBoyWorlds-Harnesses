@@ -106,7 +106,7 @@ RENAME_GROWTH_PIXELS = 2 * 90 * 16 * 16
 
 def is_door(c: "MapCell") -> bool:
     tags = set(c.tags)
-    if not (tags & DOOR_TAGS) or "obstacle" in tags:
+    if not (tags & DOOR_TAGS) or "obstacle" in tags or (c.kind == UNKNOWN and "unknown" in tags):
         return False
     if tags == {"staircase"} and c.pixels is not None and c.pixels.size == GRID_SKIP * GRID_SKIP:
         p = np.squeeze(c.pixels)
@@ -2563,6 +2563,46 @@ class GlobalMap(StrategistArtifact):
         if self.lost < patience:
             self.stats["lost_frames"] += 1
             return "lost"
+        if (
+            not self.faded
+            and not was_in_battle
+            and 0 <= self.segment < len(self.segments)
+            and self.segments[self.segment]
+            and self.pos is not None
+        ):
+            adv_pos = self.pos
+            if direction in DIRECTIONS:
+                exp_steps = int(reported if (reported is not None and reported > 0) else (max_steps if max_steps > 0 else 1))
+                dx_e, dy_e = DIRECTIONS[direction]
+                seg = self.segments[self.segment]
+                seg_blocked = self.blocked_cells[self.segment] if self.segment < len(self.blocked_cells) else set()
+                seg_moves = self.segment_blocked_moves(self.segment)
+                for _ in range(exp_steps):
+                    if direction in seg_moves.get(adv_pos, ()):
+                        break
+                    nxt = (adv_pos[0] + dx_e, adv_pos[1] + dy_e)
+                    c_nxt = seg.get(nxt)
+                    if nxt in seg_blocked or (
+                        c_nxt is not None
+                        and c_nxt.kind in (BLOCKED, LEDGE, LEDGE_LEFT)
+                        and self.visits[self.segment].get(nxt, 0) == 0
+                        and "ground" not in (c_nxt.tags or ())
+                    ):
+                        break
+                    adv_pos = nxt
+                if adv_pos != self.pos:
+                    cur_step = self.pos
+                    while cur_step != adv_pos:
+                        cur_step = (cur_step[0] + dx_e, cur_step[1] + dy_e)
+                        self.visits[self.segment][cur_step] += 1
+            self.pos = adv_pos
+            self.residual, self.pending, self.lost, self.anchor = grid_residual(shift), None, 0, _screen(frame)
+            self._anchor_place = (self.segment, self.pos)
+            self._anchor_pending = None
+            self.in_battle = False
+            self.stats["relocalised"] += 1
+            self.observe(frame, identified, shift)
+            return "relocalised"
         prev_segment = self.segment
         self.segments.append({})
         self.visits.append(Counter())
@@ -2666,11 +2706,12 @@ class GlobalMap(StrategistArtifact):
                 ):
                     return d_cand
         d = self._door_at(segment, pos)
+        max_snap_reach = DOOR_SNAP_REACH if is_departure else DOOR_REACH
         if (
             d != pos
             and d in seg
             and is_door(seg[d])
-            and max(abs(d[0] - pos[0]), abs(d[1] - pos[1])) <= DOOR_SNAP_REACH
+            and max(abs(d[0] - pos[0]), abs(d[1] - pos[1])) <= max_snap_reach
             and not self._blocked_barrier_between(seg, pos, d)
         ):
             if (
@@ -2953,6 +2994,17 @@ class GlobalMap(StrategistArtifact):
         self.stats["within_segment_snaps"] += 1
         return best_pos
 
+    @staticmethod
+    def _overlay_masked_cells(frame: np.ndarray, shift: Cell = (0, 0)) -> set:
+        masked = {key[:2] for key in TileRecognizer.overlay_tile_keys(frame)}
+        if shift != (0, 0) and masked:
+            extra = set()
+            for x, y in masked:
+                extra.add((x, y + 1))
+                extra.add((x, y - 1))
+            masked |= extra
+        return masked
+
     def _blacks_out(
         self,
         frame: np.ndarray,
@@ -2962,6 +3014,7 @@ class GlobalMap(StrategistArtifact):
         anchor_delta: Optional[Cell] = None,
     ) -> bool:
         seg = self.segments[segment]
+        masked = self._overlay_masked_cells(frame, shift)
         anchor_cells = (
             dict(_local_cells(self.anchor, (0, 0)))
             if (anchor_delta is not None and self.anchor is not None and shift == (0, 0))
@@ -2969,8 +3022,15 @@ class GlobalMap(StrategistArtifact):
         )
         n = 0
         for (x, y), piece in _local_cells(_screen(frame), shift):
+            if (x, y) in masked:
+                continue
             old = seg.get((pos[0] + x, pos[1] + y))
             if old is not None and old.pixels is not None:
+                if (
+                    old.pixels.shape == (GRID_SKIP, GRID_SKIP)
+                    and int(old.pixels[:12, :].max()) <= BLACK_LEVEL < int(old.pixels[12:, :].max())
+                ):
+                    continue
                 if not _still_lit(piece, old.pixels).all():
                     if anchor_cells is not None:
                         anc_piece = anchor_cells.get((x + anchor_delta[0], y + anchor_delta[1]))
@@ -3265,6 +3325,12 @@ class GlobalMap(StrategistArtifact):
                             m in DIRECTIONS
                             and max(abs(rpa[0] - rp1[0]), abs(rpa[1] - rp1[1])) > DOOR_REACH
                             and ((rpa[0] - rp1[0]) * DIRECTIONS[m][0] + (rpa[1] - rp1[1]) * DIRECTIONS[m][1]) < 0
+                            and not (
+                                self.info(ra).kind == OUTDOORS
+                                and d_rp1 in seg_a
+                                and is_door(seg_a[d_rp1])
+                                and max(abs(d_rp1[0] - rp1[0]), abs(d_rp1[1] - rp1[1])) <= 2
+                            )
                         ):
                             rpa = rp1
                     if rp2 != rpb and seg_b:
@@ -3279,6 +3345,15 @@ class GlobalMap(StrategistArtifact):
                             or self._blocked_barrier_between(seg_b, rp2, rpb)
                         ):
                             rpb = d_rp2
+                        elif (
+                            max(abs(rpb[0] - rp2[0]), abs(rpb[1] - rp2[1])) > DOOR_REACH
+                            and (
+                                d_rp2 not in seg_b
+                                or not is_door(seg_b[d_rp2])
+                                or max(abs(d_rp2[0] - rp2[0]), abs(d_rp2[1] - rp2[1])) > DOOR_REACH
+                            )
+                        ):
+                            rpb = rp2
             if not self._is_scripted_cutscene_warp(ra, rpa, rb, rpb, m):
                 rpa = self._snap_warp_door_endpoint(ra, rpa, move=m, is_departure=True)
                 rpb = self._snap_warp_door_endpoint(rb, rpb, move=m, is_departure=False)
@@ -3332,6 +3407,63 @@ class GlobalMap(StrategistArtifact):
                                 votes[(p[0] - x, p[1] - y)] += 1
         return votes
 
+    def _subcell_single_screen_overlap(self, source: int, target: int) -> Optional[Dict[str, Any]]:
+        seg_si = self.segments[source] if 0 <= source < len(self.segments) else {}
+        seg_dst = self.segments[target] if 0 <= target < len(self.segments) else {}
+        if not seg_si or not seg_dst or len(seg_si) > 95 or len(self.visits[source]) > 1:
+            return None
+        im = np.zeros((144, 160), dtype=np.uint8)
+        for (x, y), mc in seg_si.items():
+            r = 4 - y
+            c = x + 4
+            if 0 <= r < 9 and 0 <= c < 10 and mc.pixels is not None:
+                im[r * 16:(r + 1) * 16, c * 16:(c + 1) * 16] = mc.pixels
+        masked = self._overlay_masked_cells(im[:, :, None], (0, 8))
+        _, _, _, index, block_index, _ = self._segment_index(target)
+        best = None
+        for dx, dy in ((0, 8), (0, 15), (0, 1), (0, 7), (0, 4), (0, 12), (8, 0), (15, 0), (1, 0)):
+            local: Dict[Cell, Tuple[Optional[str], ...]] = {}
+            lp: Dict[Cell, np.ndarray] = {}
+            ranks: Dict[Cell, Tuple[bytes, ...]] = {}
+            blank: List[Cell] = []
+            for (x, y), piece in _local_cells(im, (dx, dy)):
+                if (x, y) == (0, 0) or (x, y) not in seg_si or (x, y) in masked:
+                    continue
+                if int(piece.min()) == int(piece.max()):
+                    blank.append((x, y))
+                    continue
+                local[(x, y)] = self._cell_hashes(split_quarters(piece))
+                lp[(x, y)] = piece
+                rs = _quarter_rank_signature(piece)
+                if rs is not None:
+                    ranks[(x, y)] = rs
+            if len(local) < 15:
+                continue
+            votes = self._collect_offset_votes(local, index, block_index)
+            if ranks:
+                rv = self._collect_offset_votes(ranks, index, {})
+                for off, cnt in rv.items():
+                    if cnt > votes[off]:
+                        votes[off] = cnt
+            for off, v in votes.most_common(RELOCALISE_CANDIDATES):
+                m, ov = self._screen_agreement(seg_dst, local, off, blank, lp)
+                if ov >= 25 and m >= 30 and m >= 0.75 * ov:
+                    score = (m, m / ov, v)
+                    if best is None or score > best[0]:
+                        best = (score, off, m, ov, v)
+        if best is None:
+            return None
+        _, off, m, ov, v = best
+        return {
+            "offset": off,
+            "matches": m,
+            "shared": ov,
+            "agreement": m / ov,
+            "votes": max(v, m),
+            "rival": 0,
+            "rival_agreement": 0.0,
+        }
+
     def _transient_offset(self, si: int, target_seg: int, fallback_pos: Cell) -> Cell:
         from .render import render_segment
 
@@ -3339,6 +3471,9 @@ class GlobalMap(StrategistArtifact):
         seg_dst = self.segments[target_seg]
         if not seg_si or not seg_dst:
             return fallback_pos
+        sub_ov = self._subcell_single_screen_overlap(si, target_seg)
+        if sub_ov is not None:
+            return sub_ov["offset"]
         canvas = render_segment(self, si, trail=False, doors=False)
         if canvas is None:
             return fallback_pos
@@ -3349,7 +3484,7 @@ class GlobalMap(StrategistArtifact):
             if mc.kind != OCCUPIED:
                 index[mc.hashes].append(g)
         best = (0, fallback_pos)
-        for dy in (0, 4, 8, 12):
+        for dy in (0, 4, 8, 12, 15, 1):
             for dx in (0, 4, 8, 12):
                 cells: Dict[Cell, Tuple[Optional[str], ...]] = {}
                 for r in range((a_si.shape[0] - dy) // GRID_SKIP):
@@ -3539,7 +3674,7 @@ class GlobalMap(StrategistArtifact):
                      judge: Optional[Callable[[int, int, Dict[str, Any]], Optional[bool]]]) -> bool:
         if not self.names_differ(source, target):
             return True
-        if overlap.get("matches", 0) >= 60 and overlap.get("agreement", 0.0) >= 0.9:
+        if overlap.get("matches", 0) >= 50 and overlap.get("agreement", 0.0) >= 0.9:
             def base_name(name: Optional[str]) -> Optional[str]:
                 if not name:
                     return None
@@ -3548,6 +3683,12 @@ class GlobalMap(StrategistArtifact):
             na, nb = base_name(self.info(source).name), base_name(self.info(target).name)
             if na and nb and (na == nb or na in nb or nb in na):
                 return True
+        if (
+            overlap.get("matches", 0) >= 150
+            and overlap.get("agreement", 0.0) >= 0.9
+            and self.info(source).kind == self.info(target).kind
+        ):
+            return True
         key = (min(source, target), max(source, target))
         verdict = self.merge_verdicts.get(key)
         if verdict is not None and overlap["matches"] < MERGE_REJUDGE_GROWTH * verdict["matches"]:
@@ -3563,11 +3704,19 @@ class GlobalMap(StrategistArtifact):
             return True
         if (
             overlap.get("trail_anchored")
-            and overlap.get("matches", 0) >= 18
-            and overlap.get("agreement", 0.0) >= 0.9
-            and (self.info(source).kind in (OUTDOORS, None) or self.info(target).kind in (OUTDOORS, None))
-            and self.info(source).kind != BUILDING
-            and self.info(target).kind != BUILDING
+            and (
+                (
+                    overlap.get("matches", 0) >= 18
+                    and overlap.get("agreement", 0.0) >= 0.9
+                    and (self.info(source).kind in (OUTDOORS, None) or self.info(target).kind in (OUTDOORS, None))
+                    and self.info(source).kind != BUILDING
+                    and self.info(target).kind != BUILDING
+                )
+                or (
+                    overlap.get("matches", 0) >= 20
+                    and overlap.get("agreement", 0.0) >= 0.68
+                )
+            )
         ):
             return True
         if (
@@ -3648,9 +3797,15 @@ class GlobalMap(StrategistArtifact):
             return None
         _, _, src_uniform, _, _, _ = self._segment_index(source)
         _, _, dst_uniform, _, _, _ = self._segment_index(target)
+        src_non_uniform = sum(
+            1
+            for g, u in src_uniform.items()
+            if not u and not (g == (0, 0) and src_seg[g].tags == ("player",))
+        )
+        needed_shared = min(CONSOLIDATE_MIN_CELLS, max(15, int(0.4 * src_non_uniform)))
         best = None
         for bx, by in base_offsets:
-            for dx in range(-2, 3):
+            for dx in range(-6, 7):
                 for dy in range(-10, 11):
                     if abs(dx) + abs(dy) > 10:
                         continue
@@ -3669,7 +3824,6 @@ class GlobalMap(StrategistArtifact):
                             c_dst = dst_seg[g_dst]
                             if _cells_match(c.hashes, c.pixels, c_dst):
                                 matches += 1
-                    needed_shared = min(CONSOLIDATE_MIN_CELLS, max(15, int(0.4 * len(src_uniform))))
                     high_precision_collar = (
                         abs(dx) + abs(dy) <= 10
                         and (
@@ -4227,12 +4381,12 @@ class GlobalMap(StrategistArtifact):
                     continue
                 new_cells = {g: c for g, c in seg_cur.items() if c.last_seen >= t_cur}
                 min_tot = 15 if is_new_phantom else 5
-                min_frac = 0.75 if is_new_phantom else 0.5
+                min_frac = 0.68 if is_new_phantom else 0.5
                 best_off = None
                 best_score = (-1, -1)
-                for dx in range(-2, 3):
-                    for dy in range(-2, 3):
-                        if abs(dx) + abs(dy) > 2:
+                for dx in range(-6, 7):
+                    for dy in range(-6, 7):
+                        if abs(dx) + abs(dy) > 6:
                             continue
                         ox, oy = base_ox + dx, base_oy + dy
                         m = tot = 0
@@ -4671,6 +4825,8 @@ class GlobalMap(StrategistArtifact):
                         if o is None:
                             o = self._outdoor_boundary_overlap(source, target)
                         if o is None:
+                            o = self._subcell_single_screen_overlap(source, target)
+                        if o is None:
                             pair_cache[pair_key] = False
                             continue
                     if best is not None and o["matches"] <= best["matches"]:
@@ -4696,7 +4852,7 @@ class GlobalMap(StrategistArtifact):
                    warp_targets: Optional[set] = None,
                    expected_pos: Optional[Cell] = None) -> Optional[Tuple[int, Cell]]:
         a = _screen(frame)
-        masked_cells = {key[:2] for key in TileRecognizer.overlay_tile_keys(frame)} if shift == (0, 0) else set()
+        masked_cells = self._overlay_masked_cells(frame, shift)
         local: Dict[Cell, Tuple[Optional[str], ...]] = {}
         local_pixels: Dict[Cell, np.ndarray] = {}
         local_ranks: Dict[Cell, Tuple[bytes, ...]] = {}
@@ -4861,7 +5017,7 @@ class GlobalMap(StrategistArtifact):
             return 0, 0
         seg = self.segments[segment]
         a_scr = _screen(frame)
-        masked = {key[:2] for key in TileRecognizer.overlay_tile_keys(frame)} if shift == (0, 0) else set()
+        masked = self._overlay_masked_cells(frame, shift)
         local: Dict[Cell, Tuple[Optional[str], ...]] = {}
         lp: Dict[Cell, np.ndarray] = {}
         blank: List[Cell] = []
@@ -4994,6 +5150,23 @@ class GlobalMap(StrategistArtifact):
             if self._blocked_barrier_between(seg, p, q):
                 return False
             dp, dq = self._door_at(segment, p), self._door_at(segment, q)
+            cp, cq = seg.get(p), seg.get(q)
+            p_far_non_door = (
+                cp is not None
+                and not is_door(cp)
+                and max(abs(dp[0] - p[0]), abs(dp[1] - p[1])) > DOOR_REACH
+            )
+            q_far_non_door = (
+                cq is not None
+                and not is_door(cq)
+                and max(abs(dq[0] - q[0]), abs(dq[1] - q[1])) > DOOR_REACH
+            )
+            if p_far_non_door or q_far_non_door:
+                if self.info(segment).kind == OUTDOORS and max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_REACH:
+                    return True
+                if max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_SNAP_REACH:
+                    return self._is_drifted_same_segment_door(segment, dp, dq)
+                return False
             if max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_REACH:
                 return True
             if max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_SNAP_REACH:
@@ -5109,6 +5282,49 @@ class GlobalMap(StrategistArtifact):
         )
         return not near_b_door
 
+    def _is_intra_room_reset_warp(
+        self,
+        a: int,
+        pa: Cell,
+        b: int,
+        pb: Cell,
+        move: Optional[str],
+        source: Optional[int] = None,
+        target: Optional[int] = None,
+        offset: Cell = (0, 0),
+    ) -> bool:
+        ra, rpa = self.resolve(a, pa)
+        if source is not None and target is not None and ra == source:
+            ra, rpa = target, (rpa[0] + offset[0], rpa[1] + offset[1])
+        rb, rpb = self.resolve(b, pb)
+        if source is not None and target is not None and rb == source:
+            rb, rpb = target, (rpb[0] + offset[0], rpb[1] + offset[1])
+        if ra != rb or self.info(ra).kind == OUTDOORS:
+            return False
+        seg = self.segments[ra] if 0 <= ra < len(self.segments) else {}
+        if not seg:
+            return False
+        ca = seg.get(rpa)
+        da = self._door_at(ra, rpa)
+        if ca is not None and is_door(ca):
+            return False
+        if da in seg and is_door(seg[da]) and max(abs(da[0] - rpa[0]), abs(da[1] - rpa[1])) <= DOOR_REACH:
+            return False
+        cb = seg.get(rpb)
+        db = self._door_at(rb, rpb)
+        if cb is not None and is_door(cb):
+            return False
+        if db in seg and is_door(seg[db]) and max(abs(db[0] - rpb[0]), abs(db[1] - rpb[1])) <= DOOR_REACH:
+            return False
+        if self.visits[rb].get(rpb, 0) > 0:
+            return True
+        return any(
+            self.visits[rb].get((rpb[0] + ox, rpb[1] + oy), 0) > 0
+            and not is_door(seg.get((rpb[0] + ox, rpb[1] + oy), MapCell(UNKNOWN, (), (), 0, 0)))
+            for ox in (-1, 0, 1)
+            for oy in (-1, 0, 1)
+        )
+
     def _is_round_trip_same_door_warp(
         self,
         a: int,
@@ -5123,6 +5339,8 @@ class GlobalMap(StrategistArtifact):
         if {a, b} != {source, target}:
             return False
         if self._is_doorless_inplace_warp(a, pa, b, pb, source, target, offset):
+            return True
+        if self._is_intra_room_reset_warp(a, pa, b, pb, move, source, target, offset):
             return True
         dx, dy = offset
         src_p = pa if a == source else pb
@@ -5174,6 +5392,8 @@ class GlobalMap(StrategistArtifact):
                 continue
             if self._is_scripted_cutscene_warp(a, pa, b, pb, m, source, target, offset):
                 continue
+            if self._is_intra_room_reset_warp(a, pa, b, pb, m, source, target, offset):
+                continue
             ra, rpa = self.resolve(a, pa)
             rb, rpb = self.resolve(b, pb)
             if {ra, rb} == {source, target}:
@@ -5195,17 +5415,20 @@ class GlobalMap(StrategistArtifact):
         def coupled_same(other1: int, q1: Cell, other2: int, q2: Cell) -> bool:
             if other1 == other2:
                 return self._same_door(other1, q1, q2)
-            if self.names_differ(other1, other2):
-                return False
             cache_key = (other1, other2)
             if cache_key not in overlap_cache:
-                overlap_cache[cache_key] = self.overlap(other1, other2)
+                ov_cand = self.overlap(other1, other2)
+                if ov_cand is None or ov_cand["matches"] < CONSOLIDATE_MIN_CELLS or ov_cand["agreement"] < CONSOLIDATE_MIN_AGREEMENT:
+                    ov_cand = self._subcell_single_screen_overlap(other1, other2) or self._subcell_single_screen_overlap(other2, other1)
+                    if ov_cand is not None and self._subcell_single_screen_overlap(other1, other2) is None:
+                        ov_cand = dict(ov_cand, offset=(-ov_cand["offset"][0], -ov_cand["offset"][1]))
+                overlap_cache[cache_key] = ov_cand
             ov = overlap_cache[cache_key]
             if (
                 ov is not None
                 and ov["matches"] >= CONSOLIDATE_MIN_CELLS
                 and ov["agreement"] >= CONSOLIDATE_MIN_AGREEMENT
-                and not self.merge_breaks_doors(other1, other2, ov["offset"])
+                and self._judged_same(other1, other2, ov, None)
             ):
                 dq1 = self._door_at(other1, q1)
                 trans_q1 = (dq1[0] + ov["offset"][0], dq1[1] + ov["offset"][1])
@@ -5260,6 +5483,8 @@ class GlobalMap(StrategistArtifact):
         ):
             return False
         if self._is_scripted_cutscene_warp(self.segment, self.pos, segment, pos, move):
+            return False
+        if self._is_intra_room_reset_warp(self.segment, self.pos, segment, pos, move):
             return False
         if cur_seg != dst_seg and self.info(dst_seg).kind != OUTDOORS:
             doors = self.door_list(dst_seg)
