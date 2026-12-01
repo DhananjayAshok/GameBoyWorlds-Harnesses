@@ -1416,13 +1416,23 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if self._start_place is not None:
             try:
                 s_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
-                if s_seg != cur_seg and gmap.info(s_seg).kind == "outdoors":
-                    if not re.search(
-                        r"\b(?:explore|reveal)\s+(?:the\s+)?(?:room|interior|inside|building|house|shop|mart|center|gatehouse|hall|chamber|floor)\b"
-                        r"|\b(?:talk|speak)\s+(?:to|with)\b[^.]*\binside\b",
-                        text or "",
-                        re.IGNORECASE,
-                    ):
+                if s_seg != cur_seg:
+                    explores_new_area = bool(
+                        re.search(
+                            r"\b(?:explore|reveal)\s+(?:the\s+)?(?:new\s+|next\s+)?(?:room|interior|inside|building|house|shop|mart|center|gatehouse|hall|chamber|floor|area)\b"
+                            r"|\b(?:talk|speak)\s+(?:to|with)\b[^.]*\binside\b",
+                            text or "",
+                            re.IGNORECASE,
+                        )
+                    )
+                    explore_before_portal = bool(
+                        re.search(
+                            r"\b(?:explore|reveal)\b[^.]*\b(?:and\s+(?:then\s+)?|,?\s*then\s+)(?:enter|step\s+onto|take|go\s+(?:up|down|into|through))\b",
+                            text or "",
+                            re.IGNORECASE,
+                        )
+                    )
+                    if not explores_new_area or explore_before_portal:
                         return None
             except Exception:  # noqa: BLE001
                 pass
@@ -2246,17 +2256,28 @@ class PokemonPlayThroughSupervisor(Supervisor):
                             f"{rem_items[0]} — interact with it to pick it up before completing this subgoal.]"
                         )
         if complete and reached_index >= len(self.plan) - 1:
-            unfinished_note = self._unfinished_room_exploration_note(subgoal, after_kinds)
+            final_subgoal = self.plan[min(len(self.plan) - 1, reached_index)] if self.plan else subgoal
+            unfinished_note = self._unfinished_room_exploration_note(final_subgoal, after_kinds)
             if unfinished_note is None:
-                unfinished_note = self._unfinished_open_corridor_target_note(subgoal, after_kinds)
+                unfinished_note = self._unfinished_open_corridor_target_note(
+                    final_subgoal,
+                    after_kinds,
+                    identified=after_identified if after_state == AgentState.FREE_ROAM else None,
+                    people=after_people if after_state == AgentState.FREE_ROAM else None,
+                    judge_output=f"{output}\n{summary}",
+                    move_tag=move_tag,
+                )
             if unfinished_note is None:
-                unfinished_note = self._unfinished_corridor_traversal_note(after_kinds, subgoal=subgoal)
+                unfinished_note = self._unfinished_corridor_traversal_note(after_kinds, subgoal=final_subgoal)
             if unfinished_note is None:
-                unfinished_note = self._budget_exhausted_unfinished_subgoal_note(subgoal, output, after_kinds)
+                unfinished_note = self._budget_exhausted_unfinished_subgoal_note(final_subgoal, output, after_kinds)
             if unfinished_note:
                 complete = False
                 replan_needed = False
                 summary = f"{summary} [Note: {unfinished_note}.]"
+        self._last_judge_completed_final_subgoal = bool(
+            complete and self.plan and reached_index >= len(self.plan) - 1
+        )
         return complete, summary, reached_index, replan_needed
 
     @staticmethod
@@ -2471,11 +2492,25 @@ class PokemonPlayThroughSupervisor(Supervisor):
         self,
         subgoal: str,
         local_kinds: Optional[Dict[Tuple[int, int], str]] = None,
+        *,
+        identified: Optional[Dict[Any, Any]] = None,
+        people: Optional[List[Tuple[int, int]]] = None,
+        judge_output: Optional[str] = None,
+        move_tag: Optional[str] = None,
     ) -> Optional[str]:
         remaining_calls = max(0, self._max_steps - self._calls)
         if remaining_calls < 1 or local_kinds is None:
             return None
         if self._agent_state() != AgentState.FREE_ROAM or self._is_in_dialogue():
+            return None
+        if move_tag and "entered new area" in move_tag.lower():
+            return None
+        if re.search(
+            r"\bexit(?:ed|ing)?\s+(?:the\s+|this\s+)?(?:cabin|room|building|house|shop|mart|center|gym|hall|chamber|interior)\b"
+            r"|\bback\s+(?:out\s+)?(?:into|to)\s+the\b",
+            subgoal or "",
+            re.IGNORECASE,
+        ):
             return None
         combined = f"{self._task or ''} {subgoal or ''}"
         if not re.search(r"\b(?:ladder|stair(?:s|case)?|door(?:way)?|exit)\b", combined, re.IGNORECASE):
@@ -2488,23 +2523,51 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 s_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
                 if c_seg != s_seg:
                     return None
-        for key, info in (self._identified or {}).items():
+                for stop_seg, stop_pos in getattr(self, "_leg_stops", ()):
+                    try:
+                        if gmap.resolve(stop_seg, stop_pos)[0] != s_seg:
+                            return None
+                    except Exception:  # noqa: BLE001
+                        pass
+                for b_place, _, a_place in self._leg_departures:
+                    try:
+                        if gmap.resolve(b_place[0], b_place[1])[0] != s_seg or gmap.resolve(a_place[0], a_place[1])[0] != s_seg:
+                            return None
+                    except Exception:  # noqa: BLE001
+                        pass
+        if not self._leg_departures:
+            return None
+        last_dep_req = self._leg_departures[-1][1]
+        if not last_dep_req.startswith("MoveOff("):
+            return None
+        last_move_dir = parse_edge_direction(last_dep_req[len("MoveOff("):-1])
+        if last_move_dir not in DIRECTIONS:
+            return None
+        if judge_output and re.search(
+            r"\b(?:stepped\s+onto|entered\s+(?:the\s+)?(?:eastern\s+|western\s+|northern\s+|southern\s+)?(?:stair(?:s|case)?|door(?:way)?|ladder|new\s+area)|exited\s+(?:the\s+|through\s+|via\s+)|warped)\b",
+            judge_output,
+            re.IGNORECASE,
+        ) and not re.search(
+            r"\b(?:not\s+yet\s+(?:visible|reached|entered)|blocks?\s+access|0\s+unexplored)\b",
+            judge_output,
+            re.IGNORECASE,
+        ):
+            return None
+        ident_map = identified if identified is not None else (self._identified or {})
+        people_list = people if people is not None else self._people_now()
+        for key, info in ident_map.items():
             if not isinstance(key, tuple) or len(key) < 2:
                 continue
             lx, ly = key[0], key[1]
             tag = getattr(info, "tag", None)
             tags = (tag,) if tag else (info if isinstance(info, (set, list, tuple)) else getattr(info, "tags", ()))
             if any(t in ("door", "staircase", "entrance", "exit") for t in (tags or ())):
-                if (lx, ly) != (0, 0) and shortest_path(local_kinds, (0, 0), [(lx, ly)], people=self._people_now()) is not None:
+                if (lx, ly) == (0, 0):
                     return None
-        last_move_dir = None
-        for _, dep_req, _ in reversed(self._leg_departures):
-            if dep_req.startswith("MoveOff("):
-                last_move_dir = parse_edge_direction(dep_req[len("MoveOff("):-1])
-                if last_move_dir in DIRECTIONS:
-                    break
-        if last_move_dir not in DIRECTIONS:
-            return None
+                if shortest_path(local_kinds, (0, 0), [(lx, ly)], people=people_list) is not None:
+                    return None
+                if approach_cells(local_kinds, (lx, ly), identified=ident_map, people=people_list):
+                    return None
         cells = edge_cells(local_kinds, last_move_dir)
         if not cells:
             return None
@@ -5629,6 +5692,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
 
     def _pursue(self, subgoal: str, subgoal_index: int = 0) -> Tuple[str, List[str], int]:
         self._active_subgoal = subgoal
+        self._last_judge_completed_final_subgoal = False
         attempts: List[str] = []
         stop_exit_note = self._should_stop_before_returning_exit_subgoal(subgoal, subgoal_index)
         if stop_exit_note is not None:
@@ -6156,7 +6220,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if complete and chained_legs > 0:
                 _, movement_window_end = self._movement_subgoal_window(subgoal, subgoal_index)
                 if movement_window_end > subgoal_index and reached < movement_window_end:
-                    reached = max(reached, min(subgoal_index + chained_legs, movement_window_end))
+                    bumped = max(reached, min(subgoal_index + chained_legs, movement_window_end))
+                    if bumped != reached and bumped >= len(self.plan) - 1:
+                        self._last_judge_completed_final_subgoal = False
+                    reached = bumped
             if move_tag and move_tag not in summary:
                 summary = f"{move_tag} {summary}"
             self._note(summary)
@@ -6273,7 +6340,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 unfinished_note = self._continuation_unfinished_note(local_kinds, can_continue=can_continue)
                 if (
                     unfinished_note is None
-                    and (len(self.plan) == 1 or all_subgoals_judged)
+                    and (
+                        len(self.plan) == 1
+                        or all_subgoals_judged
+                        or getattr(self, "_last_judge_completed_final_subgoal", False)
+                    )
                     and self._effective_state(frame) == AgentState.FREE_ROAM
                     and not self._is_in_dialogue(frame)
                     and self.report.narrative

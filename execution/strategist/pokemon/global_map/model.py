@@ -2820,7 +2820,7 @@ class GlobalMap(StrategistArtifact):
                 if not _still_lit(piece, old.pixels).all():
                     if anchor_cells is not None:
                         anc_piece = anchor_cells.get((x + anchor_delta[0], y + anchor_delta[1]))
-                        if anc_piece is not None and not _still_lit(anc_piece, old.pixels).all():
+                        if anc_piece is None or not _still_lit(anc_piece, old.pixels).all():
                             continue
                     n += 1
         return n >= BLACKOUT_CELLS
@@ -4038,11 +4038,14 @@ class GlobalMap(StrategistArtifact):
                 if rs_prev == rs_cur:
                     continue
                 has_warp = any(
-                    t_prev <= wt <= t_cur
-                    and (
-                        self.resolve(wa, (0, 0))[0] in (rs_prev, rs_cur)
-                        or self.resolve(wb, (0, 0))[0] in (rs_prev, rs_cur)
+                    (
+                        t_prev <= wt <= t_cur
+                        and (
+                            self.resolve(wa, (0, 0))[0] in (rs_prev, rs_cur)
+                            or self.resolve(wb, (0, 0))[0] in (rs_prev, rs_cur)
+                        )
                     )
+                    or {self.resolve(wa, (0, 0))[0], self.resolve(wb, (0, 0))[0]} == {rs_prev, rs_cur}
                     for wt, wa, _, wb, _ in self.warps
                 )
                 if has_warp:
@@ -4853,7 +4856,13 @@ class GlobalMap(StrategistArtifact):
             if a == b:
                 conflicts += 1
                 continue
-            ends += [(a, pa, b, pb), (b, pb, a, pa)]
+            for end in ((a, pa, b, pb), (b, pb, a, pa)):
+                s, p, other, q = end
+                if not any(
+                    s == s2 and near(s, p, p2) and other == other2 and near(other, q, q2)
+                    for s2, p2, other2, q2 in ends
+                ):
+                    ends.append(end)
         for i, (s, p, other, q) in enumerate(ends):
             conflicts += any(s == s2 and near(s, p, p2) and (other != other2 or not near(other, q, q2))
                              for s2, p2, other2, q2 in ends[i + 1:])
@@ -5101,6 +5110,20 @@ class GlobalMap(StrategistArtifact):
                 continue
             base_warps.append((t, a, pa, b, pb))
             base_moves.append(m)
+        if cur_seg != dst_seg and any(
+            (
+                self.resolve(a, pa)[0] == cur_seg
+                and self.resolve(b, pb)[0] == dst_seg
+                and self._same_door(dst_seg, dst_pos, self.resolve(b, pb)[1])
+            )
+            or (
+                self.resolve(b, pb)[0] == cur_seg
+                and self.resolve(a, pa)[0] == dst_seg
+                and self._same_door(dst_seg, dst_pos, self.resolve(a, pa)[1])
+            )
+            for _, a, pa, b, pb in base_warps
+        ):
+            return False
         after = base_warps + [(self.step, self.segment, self.pos, segment, pos)]
         return (self.door_conflicts(after, base_moves + [move], self._same_door)
                 > self.door_conflicts(base_warps, base_moves, self._same_door))
