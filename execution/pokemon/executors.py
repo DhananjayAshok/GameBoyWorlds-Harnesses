@@ -1891,6 +1891,8 @@ class GridMoveExecutor(PolicyExecutor):
         self._last_step_taken = 0
         self._saw_cutscene_activity = False
         self._blocked_at_place: Dict[Any, List[str]] = {}
+        self._last_terminated = False
+        self._last_truncated = False
         super().__init__(env, task, max_steps, screen_tiles=screen_tiles, cell_kinds=cell_kinds,
                          identified=identified, **kwargs)
 
@@ -2593,6 +2595,8 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
         return self._task_targets_warp()
 
     def _execute(self) -> int:
+        self._last_terminated = False
+        self._last_truncated = False
         code = self._check_inputs()
         if code is not None:
             return code
@@ -3108,6 +3112,8 @@ Location: <(x, y) or Not Found>
 [STOP]"""
 
     def _execute(self) -> int:
+        self._last_terminated = False
+        self._last_truncated = False
         code = self._check_inputs()
         if code is not None:
             return code

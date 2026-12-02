@@ -42,6 +42,8 @@ You are playing a GameBoy game. The current screen is shown in the image.
             )
         self._action_policy = action_policy
         self._history_policy = history_policy
+        self._last_terminated = False
+        self._last_truncated = False
         # Set before super().__init__, which runs the whole episode.
         super().__init__(env, task, max_steps, **kwargs)
 
