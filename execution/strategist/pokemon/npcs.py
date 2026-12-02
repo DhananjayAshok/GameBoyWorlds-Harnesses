@@ -3050,9 +3050,17 @@ class NPCRegistry(StrategistArtifact):
             else max((s.episode for n in live for s in n.sightings if s.map_step <= upto), default=0)
         )
         on_screen = set(self.on_screen(gmap).values()) if upto_step is None else set()
+        seg_map = gmap.segments[segment] if (0 <= segment < len(gmap.segments)) else None
         marks = []
         for npc in sorted(live, key=lambda n: n.id):
-            seen = sorted((s for s in npc.sightings if s.map_step <= upto), key=lambda s: -s.map_step)
+            seen = sorted(
+                (
+                    s for s in npc.sightings
+                    if s.map_step <= upto
+                    and (seg_map is None or not seg_map or self.place(gmap, s)[1] in seg_map)
+                ),
+                key=lambda s: -s.map_step,
+            )
             if not seen or self.place(gmap, seen[0])[0] != segment:
                 continue
             squares: List[Cell] = []

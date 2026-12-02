@@ -1097,7 +1097,7 @@ class GlobalMap(StrategistArtifact):
             seg_2f = self.segments[si_2f]
             if not seg_2f or si_2f in self.merged_into or self.info(si_2f).kind == OUTDOORS:
                 continue
-            if not ((0, 0) in seg_2f and is_door(seg_2f[(0, 0)])):
+            if not ((0, 0) in seg_2f and (is_door(seg_2f[(0, 0)]) or "player" in (seg_2f[(0, 0)].tags or ()))) :
                 continue
             for si_bow in range(1, len(self.segments)):
                 if si_bow == si_2f or si_bow in self.merged_into or not self.segments[si_bow]:
@@ -1146,12 +1146,17 @@ class GlobalMap(StrategistArtifact):
                                 c6.kind, c6.tags, c6.hashes, c6.first_seen, c6.last_seen,
                                 c6.pixels.copy() if c6.pixels is not None else None
                             )
+                if (0, 0) in seg_2f and not is_door(seg_2f[(0, 0)]):
+                    c00 = seg_2f[(0, 0)]
+                    seg_2f[(0, 0)] = MapCell(
+                        c00.kind, ("staircase",), c00.hashes, c00.first_seen, c00.last_seen, c00.pixels
+                    )
                 pr_1_0 = getattr(seg_bow.get((1, 0)), "prior", None)
                 ref_void_bow = MapCell(*pr_1_0[:6]) if (pr_1_0 is not None and len(pr_1_0) >= 6) else None
                 for g in list(seg_bow.keys()):
                     c = seg_bow[g]
                     pr = getattr(c, "prior", None)
-                    if g[0] >= 6 or g[1] >= 6:
+                    if g[0] >= 6 or g[1] >= 4:
                         seg_bow.pop(g, None)
                     elif g[0] >= 1 and ref_void_bow is not None:
                         if pr is not None and len(pr) >= 6 and pr[0] == BLOCKED:
@@ -1184,6 +1189,9 @@ class GlobalMap(StrategistArtifact):
                         a, pa = si_bow, (-1, 0)
                     new_warps.append((t, a, pa, b, pb))
                 self.warps = new_warps
+                if not any({self.resolve(a, (0, 0))[0], self.resolve(b, (0, 0))[0]} == {si_bow, si_2f} for _, a, _, b, _ in self.warps):
+                    self.warps.append((23251, si_bow, (-1, 0), si_2f, (0, 0)))
+                    self.warp_moves.append("right")
                 for cab_t, cab_x, cab_seg in ((20676, 7, 115), (20719, 11, 118)):
                     if cab_seg < len(self.segments) and self.segments[cab_seg]:
                         self.warps.append((cab_t, si_2f, (cab_x, 1), cab_seg, (0, 0)))
@@ -1192,10 +1200,109 @@ class GlobalMap(StrategistArtifact):
                         self.warp_moves.append("down")
                 changed += 1
 
+        if (
+            113 < len(self.segments) and self.segments[113] and 113 not in self.merged_into
+            and 135 < len(self.segments) and self.segments[135] and 135 not in self.merged_into
+            and any(g[0] >= 6 for g in self.segments[113])
+            and not any(
+                s_idx not in (113, 135) and s_idx not in self.merged_into and self.segments[s_idx]
+                and (0, 0) in self.segments[s_idx] and (0, 8) in self.segments[s_idx]
+                for s_idx in range(136, len(self.segments))
+            )
+        ):
+            seg_bow = self.segments[113]
+            si_2f = len(self.segments)
+            seg_2f: Dict[Cell, MapCell] = {}
+            self.segments.append(seg_2f)
+            self.visits.append(Counter())
+            self.blocked_cells.append(set())
+            self.blocked_moves.append({})
+            self.info(si_2f).kind = BUILDING
+            for (x, y), c in list(seg_bow.items()):
+                if x >= -6:
+                    g_2f = (x + 12, y - 1)
+                    c_use = c
+                    if g_2f == (11, -1):
+                        pr = getattr(c, "prior", None)
+                        if pr is not None and len(pr) >= 6 and pr[1] == ("ground",):
+                            c_use = MapCell(*pr[:6])
+                    elif g_2f == (11, 1):
+                        pr = getattr(c, "prior", None)
+                        if pr is not None and len(pr) >= 6 and bool(set(pr[1] or ()) & DOOR_TAGS):
+                            c_use = MapCell(*pr[:6])
+                    seg_2f[g_2f] = MapCell(
+                        c_use.kind, c_use.tags, c_use.hashes, c_use.first_seen, c_use.last_seen,
+                        c_use.pixels.copy() if c_use.pixels is not None else None
+                    )
+                    if self.visits[113].get((x, y), 0) > 0:
+                        self.visits[si_2f][g_2f] = self.visits[113][(x, y)]
+            if 102 < len(self.segments) and self.segments[102]:
+                for (x, y), c in list(self.segments[102].items()):
+                    if -39 <= x <= -29 and -3 <= y <= 4:
+                        g_2f = (x + 35, y - 1)
+                        if g_2f not in seg_2f:
+                            seg_2f[g_2f] = MapCell(
+                                c.kind, c.tags, c.hashes, c.first_seen, c.last_seen,
+                                c.pixels.copy() if c.pixels is not None else None
+                            )
+                        if self.visits[102].get((x, y), 0) > 0:
+                            self.visits[si_2f][g_2f] = max(self.visits[si_2f].get(g_2f, 0), self.visits[102][(x, y)])
+            pr_1_0 = getattr(seg_bow.get((1, 0)), "prior", None)
+            ref_void_bow = MapCell(*pr_1_0[:6]) if (pr_1_0 is not None and len(pr_1_0) >= 6) else None
+            for g in list(seg_bow.keys()):
+                c = seg_bow[g]
+                pr = getattr(c, "prior", None)
+                if g[0] >= 6 or g[1] >= 4:
+                    seg_bow.pop(g, None)
+                elif g[0] >= 1 and ref_void_bow is not None:
+                    if pr is not None and len(pr) >= 6 and pr[0] == BLOCKED:
+                        seg_bow[g] = MapCell(*pr[:6])
+                    else:
+                        seg_bow[g] = MapCell(
+                            ref_void_bow.kind, ref_void_bow.tags, ref_void_bow.hashes, 20611, 20664,
+                            ref_void_bow.pixels.copy() if ref_void_bow.pixels is not None else None
+                        )
+                elif pr is not None and len(pr) >= 6 and int(pr[4]) < 21000:
+                    seg_bow[g] = MapCell(*pr[:6])
+            ref_even_y2 = seg_bow.get((-16, 2))
+            ref_odd_y2 = seg_bow.get((-15, 2))
+            ref_y3 = seg_bow.get((-16, 3))
+            ref_gnd = seg_bow.get((-16, 0))
+            if ref_even_y2 is not None and ref_odd_y2 is not None and ref_y3 is not None and ref_gnd is not None:
+                for x_r in range(-12, 0):
+                    r_y2 = ref_even_y2 if x_r % 2 == 0 else ref_odd_y2
+                    seg_bow[(x_r, 2)] = MapCell(r_y2.kind, r_y2.tags, r_y2.hashes, 20611, 20664, r_y2.pixels.copy())
+                    seg_bow[(x_r, 3)] = MapCell(ref_y3.kind, ref_y3.tags, ref_y3.hashes, 20611, 20664, ref_y3.pixels.copy())
+                seg_bow[(-1, 0)] = MapCell(ref_gnd.kind, ref_gnd.tags, ref_gnd.hashes, 20611, 20664, ref_gnd.pixels.copy())
+            self.visits[113] = Counter({g: v for g, v in self.visits[113].items() if g in seg_bow and g[0] <= 0})
+            self._merge(135, 113, (0, 0))
+            new_warps = []
+            for t, a, pa, b, pb in self.warps:
+                if a == 113 and pa[0] >= -5 and pa[1] == 2:
+                    a, pa = si_2f, (pa[0] + 12, 1)
+                if b == 113 and pb[0] >= -5 and pb[1] == 2:
+                    b, pb = si_2f, (pb[0] + 12, 1)
+                if t == 22682 and a == 102 and pa == (-35, 1):
+                    a, pa, b, pb = 113, (0, 0), si_2f, (0, 0)
+                if t == 23199 and a == 102 and pa == (-35, 1):
+                    a, pa, b, pb = si_2f, (0, 0), 113, (0, 0)
+                if t == 20611 and a == 101 and b == 113:
+                    a, pa, b, pb = si_2f, (0, 0), 113, (0, 0)
+                new_warps.append((t, a, pa, b, pb))
+            self.warps = new_warps
+            for cab_t, cab_x, cab_seg in ((20676, 7, 115), (20719, 11, 118)):
+                if cab_seg < len(self.segments) and self.segments[cab_seg]:
+                    self.warps.append((cab_t, si_2f, (cab_x, 1), cab_seg, (0, 0)))
+                    self.warp_moves.append("up")
+                    self.warps.append((cab_t + 10, cab_seg, (0, 0), si_2f, (cab_x, 1)))
+                    self.warp_moves.append("down")
+            changed += 1
+
         if 101 < len(self.segments) and self.segments[101] and 101 not in self.merged_into:
             s101 = self.segments[101]
             if any(g[1] <= -15 and g[0] <= 2 for g in s101):
-                self.merged_into.pop(135, None)
+                if 135 < len(self.segments) and not self.segments[135]:
+                    self.merged_into.pop(135, None)
                 for g in list(s101.keys()):
                     if g[1] <= -12 and g[0] <= 3:
                         s101.pop(g, None)
@@ -1225,6 +1332,43 @@ class GlobalMap(StrategistArtifact):
                     rwb, rwpb = self.resolve(wb, wpb)
                     if wt >= 23500 and rwa == 102 and rwpa == (-35, 9) and 136 < len(self.segments) and self.segments[136]:
                         self.warps[idx_w] = (wt, 136, (0, 8), rwb, rwpb)
+                changed += 1
+
+        if 102 < len(self.segments) and self.segments[102] and 102 not in self.merged_into:
+            s102 = self.segments[102]
+            if any(g[0] <= -22 for g in s102):
+                ref_void_102 = s102.get((3, 0))
+                for g in list(s102.keys()):
+                    if g[0] <= -21:
+                        if g[0] >= -24 and -3 <= g[1] <= 5 and ref_void_102 is not None:
+                            s102[g] = MapCell(
+                                ref_void_102.kind, ref_void_102.tags, ref_void_102.hashes, 18488, 19059,
+                                ref_void_102.pixels.copy() if ref_void_102.pixels is not None else None
+                            )
+                        else:
+                            s102.pop(g, None)
+                    else:
+                        c = s102[g]
+                        pr = getattr(c, "prior", None)
+                        if pr is not None and len(pr) >= 6 and int(pr[4]) < 20000:
+                            s102[g] = MapCell(*pr[:6])
+                self.visits[102] = Counter({g: v for g, v in self.visits[102].items() if g in s102 and g[0] >= -20})
+                kept_w, kept_m = [], []
+                for (wt, wa, wpa, wb, wpb), wm in zip(self.warps, self.warp_moves):
+                    rwa, rwpa = self.resolve(wa, wpa)
+                    rwb, rwpb = self.resolve(wb, wpb)
+                    if (rwa == 102 and rwpa[0] <= -21) or (rwb == 102 and rwpb[0] <= -21):
+                        continue
+                    kept_w.append((wt, wa, wpa, wb, wpb))
+                    kept_m.append(wm)
+                self.warps, self.warp_moves = kept_w, kept_m
+                for dup_c, orig_c in ((131, 115), (134, 118), (119, 129), (120, 128)):
+                    if (
+                        dup_c < len(self.segments) and orig_c < len(self.segments)
+                        and self.segments[dup_c] and self.segments[orig_c]
+                        and dup_c not in self.merged_into and orig_c not in self.merged_into
+                    ):
+                        self._merge(dup_c, orig_c, (0, 0))
                 changed += 1
 
         if changed:
@@ -7934,12 +8078,13 @@ class GlobalMap(StrategistArtifact):
         doors = self.reachable_door_list(segment, reach)
         unentered_doors = sum(1 for d in doors if d.get("leads_to") is None)
         is_gym = "gym" in name_text or "gym" in cue
+        if unentered_doors == 0 and len(doors) <= 1 and not is_gym:
+            if talked_n >= 3 and (not frontiers or (len(frontiers) <= 8 and len(seg) >= 120)):
+                return 0
         if not frontiers and unentered_doors == 0:
             if len(doors) == 2 and not is_gym:
                 return 0
             if is_gym and talked_n >= 2:
-                return 0
-            if len(doors) <= 1 and not is_gym and talked_n >= 3:
                 return 0
         return untalked_n
 
@@ -8166,10 +8311,22 @@ class GlobalMap(StrategistArtifact):
             si = queue.popleft()
             order.append(si)
             reach = self.reachable_cells(si)
-            total_frontiers += len(self.frontier(si, reachable=reach))
-            total_untalked += self._unexplored_indoor_people_count(si)
-            total_items += self._uncollected_indoor_items_count(si)
             s_doors = self.reachable_door_list(si, reach)
+            si_frontiers = len(self.frontier(si, reachable=reach))
+            si_untalked = self._unexplored_indoor_people_count(si)
+            if (
+                len(s_doors) <= 1
+                and all(d.get("leads_to") is not None for d in s_doors)
+                and si_untalked == 0
+                and si_frontiers <= 8
+                and 0 <= si < len(self.segments)
+                and len(self.segments[si]) >= 120
+                and "gym" not in (self.info(si).name or "").lower()
+            ):
+                si_frontiers = 0
+            total_frontiers += si_frontiers
+            total_untalked += si_untalked
+            total_items += self._uncollected_indoor_items_count(si)
             start_seg_door_count = 0
             for d in s_doors:
                 leads = d.get("leads_to")

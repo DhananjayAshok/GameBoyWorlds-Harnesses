@@ -1451,8 +1451,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         return None
             except Exception:  # noqa: BLE001
                 pass
+        doors_here = gmap.reachable_door_list(cur_seg)
         unentered_doors = [
-            d for d in gmap.reachable_door_list(cur_seg)
+            d for d in doors_here
             if d.get("leads_to") is None and d.get("cells")
         ]
         if unentered_doors and not re.search(
@@ -1462,6 +1463,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
         ):
             return None
         if not re.search(r"\b(?:explore|reveal)\b", text or "", re.IGNORECASE):
+            return None
+        if (
+            not unentered_doors
+            and len(doors_here) <= 1
+            and hasattr(gmap, "_unexplored_indoor_people_count")
+            and gmap._unexplored_indoor_people_count(cur_seg) == 0
+            and 0 <= cur_seg < len(gmap.segments)
+            and len(gmap.segments[cur_seg]) >= 120
+        ):
             return None
         frontier_cells = gmap.frontier()
         if not (1 <= len(frontier_cells) <= 16):
@@ -1681,8 +1691,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 cap_reached = (
                     is_indoor
                     and len(talked_squares) >= 3
-                    and not gmap.frontier(cur_seg)
                     and len(gmap.reachable_door_list(cur_seg)) <= 1
+                    and "gym" not in (gmap.info(cur_seg).name or "").lower()
                 )
                 if not cap_reached:
                     for m in marks:
@@ -4699,8 +4709,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"} | interacted_here
         if (
             len(talked_squares) >= 3
-            and not gmap.frontier(cur_seg)
             and len(gmap.reachable_door_list(cur_seg)) <= 1
+            and "gym" not in (gmap.info(cur_seg).name or "").lower()
         ):
             return False
         from execution.strategist.pokemon.global_map.routes import path_in_segment, walked_squares

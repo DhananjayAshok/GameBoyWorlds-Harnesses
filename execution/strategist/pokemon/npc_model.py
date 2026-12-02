@@ -888,6 +888,33 @@ def is_repeat_conversation(reg: Any, conv: Any, before_episode: Optional[int] = 
     return False
 
 
+def _fast_flavor_dialogue_summary(reg: Any, conv: Any) -> Optional[Tuple[str, str]]:
+    if getattr(conv, "trigger", None) != "a_press" or getattr(conv, "led_to", None) == "battle":
+        return None
+    if getattr(conv, "sign", None) is not None:
+        return None
+    text = (getattr(conv, "text", None) or "").strip()
+    if not text:
+        return None
+    if (
+        GIFT_OR_QUEST_PATTERN.search(text)
+        or NAMED_SPEAKER_INTRO_PATTERN.search(text)
+        or ACTIONABLE_DIALOGUE_PATTERN.search(text)
+    ):
+        return None
+    if any(TAG.match(ln) for ln in text.splitlines()):
+        return None
+    npc_id = getattr(conv, "npc", None)
+    if npc_id in getattr(reg, "npcs", {}):
+        npc = reg.get(npc_id)
+        if npc.real_name and npc.name_type == "personal":
+            return None
+    first = " ".join(_clean_dialogue_lines(text))[:140]
+    if not first:
+        return None
+    return (f'A person remarked: "{first}"', "info")
+
+
 def run_summaries(reg, vlm_call: Callable[..., Any], game: str, gmap, only=None) -> None:
     todo = [c for c in (only if only is not None else reg.conversations.values())
             if c.trigger != "battle_start" and c.text.strip() and not c.summarised][:MAX_BATCH]
@@ -899,7 +926,11 @@ def run_summaries(reg, vlm_call: Callable[..., Any], game: str, gmap, only=None)
                 c.trigger, c.read, c.summarised = "battle_start", True, True
             todo.remove(c)
             continue
-        service = routine_service_summary(c.text) or routine_trainer_challenge_summary(reg, c)
+        service = (
+            routine_service_summary(c.text)
+            or routine_trainer_challenge_summary(reg, c)
+            or _fast_flavor_dialogue_summary(reg, c)
+        )
         if service is not None:
             c.summary, c.outcome, c.summarised = service[0], service[1], True
             if is_routine_service_text(c.text) and c.led_to == "battle":

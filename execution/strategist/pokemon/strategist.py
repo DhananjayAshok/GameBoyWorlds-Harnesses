@@ -809,14 +809,16 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
 
     loc_changed = False
     seg_changed = False
+    stale_loc_names: List[str] = []
     for m_loc in re.finditer(
-        r"^\s*-\s*Current\s+location\s*\(\s*`?([^)`,\n]+?)`?(?:\s*/\s*`?area\s+#(\d+)`?)?(?:\s+at\s+(?:area\s+)?(?:coordinate\s*)?`?\((-?\d+),\s*(-?\d+)\)`?)?\s*[,)]",
+        r"^\s*-\s*(?:Current\s+)?Location\s*(?:\(\s*`?([^)`,\n]+?)`?(?:\s*/\s*`?area\s+#(\d+)`?)?(?:\s+at\s+(?:area\s+)?(?:coordinate\s*)?`?\((-?\d+),\s*(-?\d+)\)`?)?\s*[,)]|:\s*`?([^`\n]+?)(?:`\s*|\s+)at\s+(?:area\s+)?(?:coordinate\s*)?`?\((-?\d+),\s*(-?\d+)\)`?)",
         text,
         re.IGNORECASE | re.MULTILINE,
     ):
-        loc_name_str = (m_loc.group(1) or "").strip()
+        loc_name_str = (m_loc.group(1) or m_loc.group(5) or "").strip()
         seg_num_str = m_loc.group(2)
-        lx_str, ly_str = m_loc.group(3), m_loc.group(4)
+        lx_str = m_loc.group(3) if m_loc.group(3) is not None else m_loc.group(6)
+        ly_str = m_loc.group(4) if m_loc.group(4) is not None else m_loc.group(7)
         matched_seg = None
         if seg_num_str is not None:
             raw_s = int(seg_num_str)
@@ -845,6 +847,8 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
         if matched_seg is not None and matched_seg != cur_seg:
             loc_changed = True
             seg_changed = True
+            if 0 <= matched_seg < len(gmap.segments) and gmap.info(matched_seg).name:
+                stale_loc_names.append(gmap.info(matched_seg).name)
         elif lx_str is not None and ly_str is not None and (int(lx_str), int(ly_str)) != (px, py):
             loc_changed = True
 
@@ -887,15 +891,15 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
         if in_cur_loc_block and stripped and indent <= cur_loc_indent:
             in_cur_loc_block = False
 
-        if re.match(r"^\s*-\s*Current\s+location\s*\(", line, re.IGNORECASE):
+        if re.match(r"^\s*-\s*(?:Current\s+)?Location\s*(?:\(|:)", line, re.IGNORECASE):
             in_cur_loc_block = True
             cur_loc_indent = indent
             if loc_changed:
                 unentered_cnt = sum(1 for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None)
                 out_lines.append(
-                    f"{' ' * indent}- Current location (`{cur_label}` at area coordinate `({px}, {py})`, "
-                    f"{len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
-                    f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs):"
+                    f"{' ' * indent}- Current location: {cur_label} at area coordinate ({px}, {py}) "
+                    f"({len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
+                    f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs)."
                 )
                 continue
         if in_cur_loc_block and indent > cur_loc_indent:
@@ -1018,6 +1022,13 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
                 continue
 
         if (
+            seg_changed
+            and in_immediate_plan
+            and any(re.search(rf"(?<!\w){re.escape(sn)}(?!\w)", line, re.IGNORECASE) for sn in stale_loc_names if sn)
+        ):
+            continue
+
+        if (
             loc_changed
             and in_immediate_plan
             and re.match(r"^\s*1\.\s+Enter\b.*\bat\s+`?\(0,\s*0\)`?", line, re.IGNORECASE)
@@ -1033,6 +1044,7 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
     if any(re.match(r"^\s*(?:-\s*)?Immediate\s+plan\s*:\s*$", ln, re.IGNORECASE) for ln in out_lines):
         final_lines: List[str] = []
         idx_ln = 0
+        cur_ne = next((ne_it for ne_it in non_exhausted if ne_it["si"] == cur_seg), None)
         while idx_ln < len(out_lines):
             ln = out_lines[idx_ln]
             final_lines.append(ln)
@@ -1044,7 +1056,23 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
                     and (len(out_lines[idx_ln + 1]) - len(out_lines[idx_ln + 1].lstrip())) > plan_indent
                 )
                 if not has_plan_step:
-                    if non_exhausted:
+                    if cur_ne is not None and (cur_ne["f_cnt"] > 0 or cur_ne["u_doors"] > 0):
+                        if cur_ne["f_cnt"] > 0:
+                            final_lines.append(
+                                f"{' ' * (plan_indent + 2)}1. Follow the unexplored corridor/edge frontier in "
+                                f"`{cur_label}` ({cur_ne['summary']})."
+                            )
+                        else:
+                            final_lines.append(
+                                f"{' ' * (plan_indent + 2)}1. Explore the remaining unentered doors/stairs in "
+                                f"`{cur_label}` ({cur_ne['summary']})."
+                            )
+                    elif frontiers_here:
+                        final_lines.append(
+                            f"{' ' * (plan_indent + 2)}1. Explore the remaining reachable map edges and unentered "
+                            f"doors in `{cur_label}`."
+                        )
+                    elif non_exhausted:
                         best_ne = non_exhausted[0]
                         for ne_it in non_exhausted:
                             if any(
@@ -1054,13 +1082,8 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
                                 best_ne = ne_it
                                 break
                         final_lines.append(
-                            f"{' ' * (plan_indent + 2)}1. Enter `{best_ne['label']}` and explore its remaining "
+                            f"{' ' * (plan_indent + 2)}1. Head to `{best_ne['label']}` and explore its remaining "
                             f"reachable interior ({best_ne['summary']})."
-                        )
-                    elif frontiers_here:
-                        final_lines.append(
-                            f"{' ' * (plan_indent + 2)}1. Explore the remaining reachable map edges and unentered "
-                            f"doors in `{cur_label}`."
                         )
             idx_ln += 1
         out_lines = final_lines
@@ -4105,6 +4128,20 @@ class PokemonStrategist:
             for r in (getattr(report, "executor_reports", None) or ())
         )
         if record.status == "completed" and not conversation_digest.strip() and not has_combat:
+            is_indoor_cur = (
+                gmap.is_indoor_building_segment(cur_seg)
+                if hasattr(gmap, "is_indoor_building_segment")
+                else (seg_kind == "building")
+            )
+            if is_indoor_cur and subtree.root.source not in ("excursion", "defeat"):
+                if "rooms and floors" in f"{desc_low} {(subtree.root.details or '').lower()}":
+                    if gmap.frontier(cur_seg) or any(d.get("leads_to") is None for d in gmap.reachable_door_list(cur_seg)):
+                        return True
+                    doors_cur = gmap.reachable_door_list(cur_seg)
+                    if len(doors_cur) == 1 and doors_cur[0].get("leads_to") is not None:
+                        p_seg = gmap.resolve(doors_cur[0]["leads_to"], (0, 0))[0]
+                        if gmap.frontier(p_seg) or any(d.get("leads_to") is None for d in gmap.reachable_door_list(p_seg)):
+                            return True
             if seg_kind == "building" and new_warps:
                 parent_seg = gmap.parent(cur_seg)
                 if (

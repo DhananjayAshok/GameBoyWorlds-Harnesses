@@ -65,14 +65,27 @@ def explore_text(
     unentered = sum(door["leads_to"] is None for door in doors)
     visits_here = gmap.visits[gmap.segment] if 0 <= gmap.segment < len(gmap.visits) else {}
     is_indoor_here = gmap.is_indoor_building_segment(gmap.segment) if hasattr(gmap, "is_indoor_building_segment") else (gmap.info(gmap.segment).kind == "building")
+    untalked_here_cnt = (
+        int(gmap._unexplored_indoor_people_count(gmap.segment))
+        if hasattr(gmap, "_unexplored_indoor_people_count")
+        else 0
+    )
     if edge:
-        if is_indoor_here and unentered == 0 and len(doors) <= 1 and edge <= 16 and len(visits_here) > 1:
+        if is_indoor_here and unentered == 0 and len(doors) <= 1 and untalked_here_cnt == 0 and len(visits_here) > 1 and len(gmap.current) >= 120:
+            lines.append(
+                f"- {here}, where you are: single-door dead-end room already checked (0 unentered interior doors/stairs, "
+                f"enough occupants spoken to; exit via the entrance door/mat to resume exploring the corridor)."
+            )
+        elif is_indoor_here and unentered == 0 and len(doors) <= 1 and edge <= 16 and len(visits_here) > 1:
             lines.append(
                 f"- {here}, where you are: {edge} unexplored edge square{'s' if edge != 1 else ''} "
-                f"(no unentered doors/stairs in this room — finish revealing these remaining {edge} edge "
-                f"square{'s' if edge != 1 else ''} and talk to any untalked-to people/clerks inside before "
-                f"leaving through the exit door/stairs so this branch is marked as a fully explored dead-end "
-                f"branch with 0 unexplored edges)."
+                f"(no unentered doors/stairs in this room — reveal the room layout, talk to up to 2-3 nearby people/clerks "
+                f"inside, and exit through the entrance door/stairs so this dead-end room is finished)."
+            )
+        elif is_indoor_here and unentered > 0:
+            lines.append(
+                f"- {here}, where you are: {edge} unexplored edge square{'s' if edge != 1 else ''} on this floor "
+                f"(prioritize following the open corridor frontier on this floor before taking side staircases to other floors or optional side cabins)."
             )
         else:
             lines.append(f"- {here}, where you are: {edge} unexplored edge square{'s' if edge != 1 else ''}.")
@@ -276,6 +289,19 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                     f"counter clerks inside, and if no unentered interior doorway or staircase is revealed inside, exiting back out the "
                     f"entrance door/mat."
                 )
+        elif is_indoor_here and unentered_here == 0 and len(doors_here) <= 1 and untalked_here == 0 and len(gmap.current) >= 120:
+            lines.append(
+                "Important: This is a single-door dead-end room with 0 unentered interior doors/stairs and >= 3 people "
+                "already spoken to. Do not spend another episode sweeping remaining corners or flavor NPCs: task the player "
+                "with walking directly to the exit mat/door to leave the room back into the corridor."
+            )
+        elif is_indoor_here and unentered_here >= 1 and len(doors_here) >= 2 and not is_compact_here:
+            lines.append(
+                f"Important: This indoor floor/corridor still has {edge_here} reachable unexplored corridor edge square{'s' if edge_here != 1 else ''} "
+                f"(nearest at ({targets[0]['dx']}, {targets[0]['dy']}), {targets[0]['steps']} steps {targets[0]['sector']}). "
+                f"Prioritize following the current floor's open corridor frontier to reveal where the main hallway leads before "
+                f"taking an unentered staircase to a different floor or entering optional side rooms."
+            )
         elif is_indoor_here and unentered_here <= 1 and len(doors_here) <= 2 and 1 <= edge_here <= 16 and nearest_dist is not None and nearest_dist <= 15:
             if is_compact_here and untalked_here <= 2 and edge_here <= 10:
                 lines.append(
@@ -291,8 +317,8 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                     f"Important: Only {edge_here} reachable unexplored edge square{'s' if edge_here != 1 else ''} remain in this room "
                     f"(nearest at ({targets[0]['dx']}, {targets[0]['dy']}), {targets[0]['steps']} steps {targets[0]['sector']}) "
                     f"and there are no other unentered doors or stairs here. Before leaving this room through the exit door/stairs, "
-                    f"finish revealing those remaining unexplored edge squares and talk to any untalked-to people or counter clerks "
-                    f"in this room."
+                    f"finish revealing those remaining unexplored edge squares and talk to up to 2-3 nearby untalked-to people or "
+                    f"counter clerks in this room, then exit back out the entrance door/mat."
                 )
     else:
         lines.append("Every reachable edge of this area has been explored; the way on is a door, "
