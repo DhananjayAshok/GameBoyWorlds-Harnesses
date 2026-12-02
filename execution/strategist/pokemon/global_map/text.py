@@ -1000,7 +1000,7 @@ def traversed_walkway_info(
         if not moves:
             continue
         cx, cy = px, py
-        dark_cnt = 0
+        dark_cnt = 1 if (px, py) in dark_visited else 0
         for d, m in moves:
             dx_step, dy_step = DIRECTIONS[d]
             step = 2 if m == "jump" else 1

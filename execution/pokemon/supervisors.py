@@ -4865,9 +4865,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
         subgoal_index: int = 0,
     ) -> Tuple[Optional[str], int, bool]:
         from execution.strategist.pokemon.global_map.routes import _snap, path_in_segment, walked_squares
-        from execution.strategist.pokemon.global_map.text import project_route_next_leg
+        from execution.strategist.pokemon.global_map.text import project_route_next_leg, traversed_walkway_info
 
         self._last_reached_on_screen_door_rel: Optional[Tuple[int, int]] = None
+        self._last_reached_on_screen_walkway_rel: Optional[Tuple[int, int]] = None
         doors = list(gmap.reachable_door_list(a_seg) or [])
         rem_plan_text = " ".join(self.plan[subgoal_index:]) if self.plan else ""
         active_sg_str = self.plan[subgoal_index] if (self.plan and 0 <= subgoal_index < len(self.plan)) else (subgoal or "")
@@ -4921,6 +4922,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         candidates: List[Tuple[int, int, str]] = []
         best_reached_priority = 4
         reached_door_candidates: List[Tuple[int, int, Tuple[int, int]]] = []
+        reached_walkway_candidates: List[Tuple[int, int, Tuple[int, int]]] = []
         stop_words = {"area", "the", "and", "overworld", "interior", "floor"}
         door_goal_cells = []
         for door in doors:
@@ -4988,13 +4990,31 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 )
             )
             is_sole_outgoing_connector_door = (
-                len(doors) == 2
-                and b_pos is not None
-                and abs(goal_cell[0] - b_pos[0]) + abs(goal_cell[1] - b_pos[1]) > 2
+                (
+                    (
+                        len(doors) == 2
+                        and b_pos is not None
+                        and abs(goal_cell[0] - b_pos[0]) + abs(goal_cell[1] - b_pos[1]) > 2
+                    )
+                    or (
+                        len(doors) == 1
+                        and (
+                            b_pos is None
+                            or abs(goal_cell[0] - b_pos[0]) + abs(goal_cell[1] - b_pos[1]) > 2
+                        )
+                        and bool(
+                            re.search(
+                                r"\b(?:exit(?:ed|ing)?|leave|left\s+the\s+(?:building|gatehouse|hall|room|cabin|house|shop|kitchen|mart|center|gym)|step(?:ped)?\s+out(?:side)?)\b",
+                                current_subgoal_only,
+                                re.IGNORECASE,
+                            )
+                        )
+                    )
+                )
                 and gmap.info(a_seg).kind not in ("outdoors", "cave")
                 and bool(
                     re.search(
-                        r"\b(?:exit|leave|across|through|door(?:way)?|mat)\b",
+                        r"\b(?:exit|leave|left|across|through|door(?:way)?|mat|out(?:side)?)\b",
                         active_subgoal_text or subgoal_and_task,
                         re.IGNORECASE,
                     )
@@ -5202,6 +5222,99 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if n_leg and n_leg.startswith("MoveOff("):
                     candidates.append((cand_prio, len(found[1]), n_leg[len("MoveOff("):-1]))
 
+        cur_is_portal_sg = self._is_portal_entry_subgoal(active_sg_str)
+        wants_walkway_crossing = bool(
+            re.search(
+                r"\b(?:walkway|invisible|dark|pit|floor|path|route|zigzag|platform|gym\s+leader|leader|back\s+of|across|entrance|exit|statues?)\b",
+                subgoal_and_task or combined,
+                re.IGNORECASE,
+            )
+        )
+        if wants_walkway_crossing and 0 <= a_seg < len(gmap.segments):
+            prev_seg, prev_pos = getattr(gmap, "segment", a_seg), getattr(gmap, "pos", a_pos)
+            try:
+                gmap.segment = a_seg
+                gmap.pos = a_pos
+                walkway_items = traversed_walkway_info(gmap, local_kinds=after_kinds, blocked_moves=seg_blocked)
+            except Exception:  # noqa: BLE001
+                walkway_items = []
+            finally:
+                gmap.segment = prev_seg
+                gmap.pos = prev_pos
+            for w_it in walkway_items:
+                target_c = w_it.get("target")
+                pe = w_it.get("entry")
+                if target_c is None:
+                    continue
+                dx, dy = int(w_it.get("dx", target_c[0] - a_pos[0])), int(w_it.get("dy", target_c[1] - a_pos[1]))
+                p_steps = int(w_it.get("path_steps") or 0)
+                rel_start_w = (
+                    (target_c[0] - start_pos[0], target_c[1] - start_pos[1])
+                    if (start_seg == a_seg and start_pos is not None)
+                    else None
+                )
+                if (
+                    (dx, dy) in avoided_coords
+                    or target_c in avoided_coords
+                    or (rel_start_w is not None and rel_start_w in avoided_coords)
+                ):
+                    continue
+                if b_pos is not None:
+                    if (
+                        abs(target_c[0] - b_pos[0]) + abs(target_c[1] - b_pos[1]) <= 2
+                        and abs(dx) + abs(dy) > abs(target_c[0] - b_pos[0]) + abs(target_c[1] - b_pos[1])
+                    ):
+                        continue
+                    found_b = path_in_segment(gmap, a_seg, b_pos, target_c, walked, blocked_moves=seg_blocked)
+                    if found_b is not None and p_steps >= len(found_b[1]):
+                        continue
+                elif (
+                    len(walkway_items) > 1
+                    and start_seg == a_seg
+                    and start_pos is not None
+                    and abs(target_c[0] - start_pos[0]) + abs(target_c[1] - start_pos[1]) <= 2
+                    and abs(a_pos[0] - start_pos[0]) + abs(a_pos[1] - start_pos[1]) > 2
+                ):
+                    continue
+                w_coord_matched = (
+                    (dx, dy) in mentioned_coords
+                    or (rel_start_w is not None and rel_start_w in mentioned_coords)
+                    or (target_c != (0, 0) and target_c in mentioned_coords)
+                    or (pe is not None and pe != (0, 0) and pe in mentioned_coords)
+                    or any(
+                        (target_c[0] + ox - a_pos[0], target_c[1] + oy - a_pos[1]) in mentioned_coords
+                        or (
+                            start_seg == a_seg
+                            and start_pos is not None
+                            and (target_c[0] + ox - start_pos[0], target_c[1] + oy - start_pos[1]) in mentioned_coords
+                        )
+                        or ((target_c[0] + ox, target_c[1] + oy) != (0, 0) and (target_c[0] + ox, target_c[1] + oy) in mentioned_coords)
+                        for ox, oy in DIRECTIONS.values()
+                    )
+                )
+                w_prio = 0 if w_coord_matched else 1
+                if (dx, dy) == (0, 0):
+                    if not cur_is_portal_sg:
+                        best_reached_priority = min(best_reached_priority, w_prio)
+                    continue
+                if in_bounds((dx, dy)):
+                    w_goals = (
+                        [(dx, dy)]
+                        if after_kinds.get((dx, dy)) == WALKABLE
+                        else list(approach_cells(after_kinds, (dx, dy), identified=self._identified, people=after_people))
+                    )
+                    sp_walkway = shortest_path(after_kinds, (0, 0), w_goals, people=after_people) if w_goals else None
+                    if w_goals and ((0, 0) in w_goals or sp_walkway is not None):
+                        if not cur_is_portal_sg:
+                            best_reached_priority = min(best_reached_priority, w_prio)
+                            reached_walkway_candidates.append(
+                                (w_prio, 0 if (0, 0) in w_goals else len(sp_walkway), (dx, dy))
+                            )
+                        continue
+                n_leg_w = w_it.get("next_leg") or ""
+                if n_leg_w.startswith("MoveOff("):
+                    candidates.append((w_prio, p_steps, n_leg_w[len("MoveOff("):-1]))
+
         candidates.sort(key=lambda item: (item[0], item[1]))
         target_reached_on_screen = best_reached_priority <= 1 and (
             not candidates or candidates[0][0] >= best_reached_priority
@@ -5212,6 +5325,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 top_doors = [item for item in reached_door_candidates if item[0] == reached_door_candidates[0][0]]
                 if len(top_doors) == 1:
                     self._last_reached_on_screen_door_rel = top_doors[0][2]
+            if reached_walkway_candidates:
+                reached_walkway_candidates.sort(key=lambda item: (item[0], item[1]))
+                top_walkways = [item for item in reached_walkway_candidates if item[0] == reached_walkway_candidates[0][0]]
+                if len(top_walkways) == 1:
+                    self._last_reached_on_screen_walkway_rel = top_walkways[0][2]
             return None, 0, True
         if not candidates:
             return None, 4, False
@@ -5422,6 +5540,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     if not crosses_grass:
                         return None
 
+        self._last_chained_portal_move_to = False
         is_corridor_reveal_sg = self._is_corridor_reveal_subgoal(subgoal)
         door_arg, door_priority, target_reached_on_screen = self._projected_route_destination_info(
             gmap,
@@ -5452,7 +5571,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     rel_portal is None
                     and gmap.info(a_seg).kind not in ("outdoors", "cave")
                     and re.search(
-                        r"\b(?:exited|left\s+the\s+(?:building|gatehouse|hall|room|cabin|house|shop|kitchen)|stepped\s+(?:out|through)|outside)\b",
+                        r"\b(?:exited|left\s+the\s+(?:building|gatehouse|hall|room|cabin|house|shop|kitchen|mart|center|gym)|stepped\s+(?:out|through)|outside)\b",
                         f"{subgoal or ''} {next_sg if next_is_portal else ''}",
                         re.IGNORECASE,
                     )
@@ -5515,6 +5634,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                             or shortest_path(after_kinds, (0, 0), portal_goals, people=after_people) is not None
                         )
                     ):
+                        self._last_chained_portal_move_to = True
                         dx, dy = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
                         steps_taken = abs(dx) + abs(dy)
                         cardinal_name = {"up": "north", "down": "south", "left": "west", "right": "east"}[move_dir]
@@ -5527,6 +5647,46 @@ class PokemonPlayThroughSupervisor(Supervisor):
                             f"at {rel_portal} with an unobstructed path."
                         )
                         return summary, ("MoveTo", f"{rel_portal}"), next_reasoning
+            rel_walkway = getattr(self, "_last_reached_on_screen_walkway_rel", None)
+            if (
+                not cur_is_portal
+                and not is_corridor_reveal_sg
+                and rel_walkway is not None
+                and rel_walkway != (0, 0)
+                and in_bounds(rel_walkway)
+            ):
+                walkway_goals = (
+                    [rel_walkway]
+                    if after_kinds.get(rel_walkway) == WALKABLE
+                    else list(
+                        approach_cells(
+                            after_kinds,
+                            rel_walkway,
+                            identified=after_identified,
+                            people=after_people,
+                        )
+                    )
+                )
+                if (
+                    walkway_goals
+                    and (0, 0) not in walkway_goals
+                    and shortest_path(after_kinds, (0, 0), walkway_goals, people=after_people) is not None
+                ):
+                    self._last_chained_portal_move_to = False
+                    dx, dy = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
+                    steps_taken = abs(dx) + abs(dy)
+                    cardinal_name = {"up": "north", "down": "south", "left": "west", "right": "east"}[move_dir]
+                    target_abs = (a_pos[0] + rel_walkway[0], a_pos[1] + rel_walkway[1])
+                    summary = (
+                        f"The player walked {steps_taken} step{'s' if steps_taken != 1 else ''} {cardinal_name} "
+                        f"from {b_pos} to {a_pos} ({task}), reaching the end of the walkway with the destination platform "
+                        f"at {rel_walkway} (area coordinate {target_abs}) in view."
+                    )
+                    next_reasoning = (
+                        f"The player advanced to {a_pos} at the edge of the walkway and the destination platform square "
+                        f"is now visible on screen at {rel_walkway} (area coordinate {target_abs}) with an unobstructed path."
+                    )
+                    return summary, ("MoveTo", f"{rel_walkway}"), next_reasoning
             return None
         has_explicit_offscreen_target = door_arg is not None and door_priority in (0, 1)
 
@@ -5607,10 +5767,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
             for p_cell, p_label in after_people.items():
                 if p_cell == (0, 0) or not in_bounds(p_cell) or str(p_label or "").startswith("sign:"):
                     continue
-                if not targets_specific_person:
-                    lower_p_lbl = str(p_label or "").lower()
-                    if "talked to here" in lower_p_lbl and "not talked to here" not in lower_p_lbl:
-                        continue
+                lower_p_lbl = str(p_label or "").lower()
+                is_already_talked = "talked to here" in lower_p_lbl and "not talked to here" not in lower_p_lbl
+                if is_already_talked and (not targets_specific_person or has_explicit_offscreen_target):
+                    continue
                 p_goals = approach_cells(after_kinds, p_cell, identified=after_identified, people=after_people)
                 if p_goals and shortest_path(after_kinds, (0, 0), p_goals, people=after_people) is not None:
                     return None
@@ -6789,6 +6949,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         or (
                             next_decision is not None
                             and next_decision[0] == "MoveTo"
+                            and getattr(self, "_last_chained_portal_move_to", False)
                             and not self._is_portal_entry_subgoal(subgoal)
                             and self._is_portal_entry_subgoal(self.plan[subgoal_index + 1])
                         )
