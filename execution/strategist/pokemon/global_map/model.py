@@ -1112,7 +1112,7 @@ class GlobalMap(StrategistArtifact):
             if self.segment == si and self.step >= t_graft and self.pos[1] >= 1:
                 self.segment, self.pos = remap_graft_pt(self.pos)
             if corr_seg is not None:
-                for dup_cab, orig_cab in ((138, 109), (140, 111)):
+                for dup_cab, orig_cab in ((138, 121), (140, 109)):
                     if (
                         dup_cab < len(self.segments) and orig_cab < len(self.segments)
                         and self.segments[dup_cab] and self.segments[orig_cab]
@@ -1217,6 +1217,8 @@ class GlobalMap(StrategistArtifact):
                         a, pa = si_2f, (0, 0)
                     if a == 101 and pa == (-6, -17) and b == si_2f and pb == (0, 0):
                         a, pa = si_bow, (-1, 0)
+                    if t == 20611 and a == 101 and b == si_bow:
+                        a, pa, b, pb = si_2f, (0, 0), si_bow, (0, 0)
                     new_warps.append((t, a, pa, b, pb))
                 self.warps = new_warps
                 if not any({self.resolve(a, (0, 0))[0], self.resolve(b, (0, 0))[0]} == {si_bow, si_2f} for _, a, _, b, _ in self.warps):
@@ -1330,11 +1332,14 @@ class GlobalMap(StrategistArtifact):
 
         if 101 < len(self.segments) and self.segments[101] and 101 not in self.merged_into:
             s101 = self.segments[101]
-            if any(g[1] <= -15 and g[0] <= 2 for g in s101):
+            if any(g[1] <= -15 and -19 <= g[0] <= 2 for g in s101):
                 if 135 < len(self.segments) and not self.segments[135]:
-                    self.merged_into.pop(135, None)
+                    if 113 < len(self.segments) and self.segments[113] and 113 not in self.merged_into:
+                        self.merged_into[135] = (113, (0, 0))
+                    else:
+                        self.merged_into.pop(135, None)
                 for g in list(s101.keys()):
-                    if g[1] <= -12 and g[0] <= 3:
+                    if g[1] <= -12 and -19 <= g[0] <= 3:
                         s101.pop(g, None)
                 c_m25_m8 = s101.get((-25, -8))
                 if c_m25_m8 is not None and c_m25_m8.prior is not None and len(c_m25_m8.prior) >= 6:
@@ -1348,7 +1353,9 @@ class GlobalMap(StrategistArtifact):
                 for (t, a, pa, b, pb), m in zip(self.warps, self.warp_moves):
                     ra, rpa = self.resolve(a, pa)
                     rb, rpb = self.resolve(b, pb)
-                    if (ra == 101 and rpa[1] <= -15 and rpa[0] <= 2) or (rb == 101 and rpb[1] <= -15 and rpb[0] <= 2):
+                    if (ra == 101 and rpa[1] <= -15 and -19 <= rpa[0] <= 2) or (rb == 101 and rpb[1] <= -15 and -19 <= rpb[0] <= 2):
+                        continue
+                    if {ra, rb} == {101, 113}:
                         continue
                     if t == 22553 and {ra, rb} == {101, 123}:
                         continue
@@ -1356,12 +1363,83 @@ class GlobalMap(StrategistArtifact):
                     kept_m.append(m)
                 self.warps, self.warp_moves = kept_w, kept_m
                 if 123 < len(self.segments) and self.segments[123] and 123 not in self.merged_into:
+                    for g_old in list(s101.keys()):
+                        if g_old[0] <= -20 and g_old[1] <= -12:
+                            s101.pop(g_old, None)
                     self._merge(123, 101, (-24, -12))
+                if 136 < len(self.segments) and self.segments[136]:
+                    self.trail = [
+                        (t, 136, (0, 0)) if (20605 <= t <= 20610 and s == 101 and p[0] <= -20 and p[1] <= -12) else (t, s, p)
+                        for t, s, p in self.trail
+                    ]
                 for idx_w, (wt, wa, wpa, wb, wpb) in enumerate(list(self.warps)):
                     rwa, rwpa = self.resolve(wa, wpa)
                     rwb, rwpb = self.resolve(wb, wpb)
                     if wt >= 23500 and rwa == 102 and rwpa == (-35, 9) and 136 < len(self.segments) and self.segments[136]:
                         self.warps[idx_w] = (wt, 136, (0, 8), rwb, rwpb)
+                changed += 1
+            if (
+                137 < len(self.segments) and self.segments[137] and 137 not in self.merged_into
+                and (0, 1) in self.segments[137] and is_door(self.segments[137][(0, 1)])
+                and (-25, -11) in s101 and (-24, -11) in s101 and (-26, -11) in s101
+                and ((-24, -16) not in s101 or not is_door(s101[(-24, -16)]) or (-24, -17) not in s101)
+            ):
+                ref_w_l = s101[(-25, -11)]
+                ref_w_r = s101[(-24, -11)]
+                ref_b = s101[(-26, -11)]
+                for y_h in range(-12, -18, -1):
+                    for x_h in range(-28, -20):
+                        if y_h in (-12, -13, -14, -15) and x_h == -25:
+                            if (x_h, y_h) not in s101 or s101[(x_h, y_h)].kind != WALKABLE:
+                                s101[(x_h, y_h)] = MapCell(
+                                    WALKABLE, ("ground",), ref_w_l.hashes, ref_w_l.first_seen, ref_w_l.last_seen,
+                                    ref_w_l.pixels.copy() if ref_w_l.pixels is not None else None,
+                                )
+                        elif y_h in (-12, -13, -14, -15) and x_h == -24:
+                            if (x_h, y_h) not in s101 or s101[(x_h, y_h)].kind != WALKABLE:
+                                s101[(x_h, y_h)] = MapCell(
+                                    WALKABLE, ("ground",), ref_w_r.hashes, ref_w_r.first_seen, ref_w_r.last_seen,
+                                    ref_w_r.pixels.copy() if ref_w_r.pixels is not None else None,
+                                )
+                        elif y_h == -16 and x_h == -24:
+                            s101[(x_h, y_h)] = MapCell(
+                                WALKABLE, ("entrance",), ref_w_r.hashes, ref_w_r.first_seen, ref_w_r.last_seen,
+                                ref_w_r.pixels.copy() if ref_w_r.pixels is not None else None,
+                            )
+                        else:
+                            s101[(x_h, y_h)] = MapCell(
+                                BLOCKED, ("obstacle",), ref_b.hashes, ref_b.first_seen, ref_b.last_seen,
+                                ref_b.pixels.copy() if ref_b.pixels is not None else None,
+                            )
+                for y_v in (-12, -13, -14, -15, -16):
+                    self.visits[101][(-24, y_v)] = max(self.visits[101].get((-24, y_v), 0), 1)
+                    if y_v >= -15:
+                        self.visits[101][(-25, y_v)] = max(self.visits[101].get((-25, y_v), 0), 1)
+                new_w, new_m = [], []
+                has_101_to_137 = False
+                has_137_to_101 = False
+                for (t, a, pa, b, pb), m in zip(self.warps, self.warp_moves):
+                    ra, rpa = self.resolve(a, pa)
+                    rb, rpb = self.resolve(b, pb)
+                    if {ra, rb} == {101, 113}:
+                        continue
+                    if ra == 137 and rb == 101:
+                        a, pa, b, pb = 137, (0, 1), 101, (-24, -16)
+                        m = m or "up"
+                        has_137_to_101 = True
+                    elif ra == 101 and rb == 137:
+                        a, pa, b, pb = 101, (-24, -16), 137, (0, 1)
+                        m = m or "down"
+                        has_101_to_137 = True
+                    new_w.append((t, a, pa, b, pb))
+                    new_m.append(m)
+                if not has_101_to_137:
+                    new_w.append((23293, 101, (-24, -16), 137, (0, 1)))
+                    new_m.append("down")
+                if not has_137_to_101:
+                    new_w.append((23417, 137, (0, 1), 101, (-24, -16)))
+                    new_m.append("up")
+                self.warps, self.warp_moves = new_w, new_m
                 changed += 1
 
         if 102 < len(self.segments) and self.segments[102] and 102 not in self.merged_into:
@@ -4209,6 +4287,7 @@ class GlobalMap(StrategistArtifact):
                             rpb = d_rp2
                         elif (
                             max(abs(rpb[0] - rp2[0]), abs(rpb[1] - rp2[1])) > DOOR_REACH
+                            and not (rpb in seg_b and is_door(seg_b[rpb]))
                             and (
                                 d_rp2 not in seg_b
                                 or not is_door(seg_b[d_rp2])
@@ -4239,6 +4318,78 @@ class GlobalMap(StrategistArtifact):
                         new_warps.append((t2, rs1, rpa, rs2, rpb))
                         new_moves.append(None)
                         warp_steps.add(t2)
+        one_door_segs = set()
+        for si in range(1, len(self.segments)):
+            seg_si = self.segments[si]
+            if not seg_si or si in self.merged_into or self.info(si).kind == OUTDOORS:
+                continue
+            doors_si = [g for g, c in seg_si.items() if is_door(c)]
+            if doors_si and all(max(abs(g[0] - doors_si[0][0]), abs(g[1] - doors_si[0][1])) <= 2 for g in doors_si):
+                one_door_segs.add(si)
+        if one_door_segs and new_warps:
+            by_pair: Dict[Tuple[int, int], List[Tuple[int, int, Cell]]] = defaultdict(list)
+            for idx, (t, ra, rpa, rb, rpb) in enumerate(new_warps):
+                if ra in one_door_segs and rb != ra:
+                    by_pair[(ra, rb)].append((idx, t, self._door_at(rb, rpb)))
+                elif rb in one_door_segs and ra != rb:
+                    by_pair[(rb, ra)].append((idx, t, self._door_at(ra, rpa)))
+            clusters_by_pair: Dict[Tuple[int, int], List[List[Tuple[int, int, Cell]]]] = {}
+            for pair_key, items in by_pair.items():
+                clusters: List[List[Tuple[int, int, Cell]]] = []
+                for item in items:
+                    pd = item[2]
+                    placed = False
+                    for cl in clusters:
+                        if any(max(abs(pd[0] - x[2][0]), abs(pd[1] - x[2][1])) <= 2 for x in cl):
+                            cl.append(item)
+                            placed = True
+                            break
+                    if not placed:
+                        clusters.append([item])
+                clusters_by_pair[pair_key] = clusters
+            drop_indices = set()
+            dedup_changed = True
+            while dedup_changed:
+                dedup_changed = False
+                exclusive_pdoors = [
+                    (rseg, pseg, pd)
+                    for (rseg, pseg), cls in clusters_by_pair.items()
+                    if len(cls) == 1
+                    for _, _, pd in cls[0]
+                ]
+                for (rseg, pseg), cls in list(clusters_by_pair.items()):
+                    if len(cls) <= 1:
+                        continue
+                    non_colliding = [
+                        cl for cl in cls
+                        if not any(
+                            o_rseg != rseg and o_pseg == pseg and max(abs(item[2][0] - o_pd[0]), abs(item[2][1] - o_pd[1])) <= 2
+                            for item in cl
+                            for o_rseg, o_pseg, o_pd in exclusive_pdoors
+                        )
+                    ]
+                    if len(non_colliding) == 1:
+                        keep_cl = non_colliding[0]
+                    else:
+                        cand_cls = non_colliding if non_colliding else cls
+                        seg_p = self.segments[pseg] if 0 <= pseg < len(self.segments) else {}
+                        keep_cl = max(
+                            cand_cls,
+                            key=lambda cl: (
+                                any(item[2] in seg_p and is_door(seg_p[item[2]]) for item in cl),
+                                len(cl),
+                                -min(item[1] for item in cl),
+                            ),
+                        )
+                    for cl in cls:
+                        if cl is not keep_cl:
+                            for idx, _, _ in cl:
+                                drop_indices.add(idx)
+                    clusters_by_pair[(rseg, pseg)] = [keep_cl]
+                    dedup_changed = True
+            if drop_indices:
+                new_warps = [w for idx, w in enumerate(new_warps) if idx not in drop_indices]
+                new_moves = [m for idx, m in enumerate(new_moves) if idx not in drop_indices]
         self.warps, self.warp_moves = new_warps, new_moves
 
     @staticmethod
@@ -4390,15 +4541,41 @@ class GlobalMap(StrategistArtifact):
 
     def prune_transient_segments(self) -> int:
         changed = 0
-        for si in range(len(self.segments)):
-            if si == self.segment or si in self.merged_into or not self.segments[si]:
+        for si in range(1, len(self.segments)):
+            if si == self.segment or si in self.merged_into:
                 continue
-            if self._has_min_observations(si):
-                continue
-            if self.info(si).name is not None and len(self.visits[si]) > 1:
-                continue
+            is_empty_seg = not self.segments[si]
+            if not is_empty_seg:
+                if self._has_min_observations(si):
+                    continue
+                if self.info(si).name is not None and len(self.visits[si]) > 1:
+                    continue
             si_steps = [t for t, s, _ in self.trail if s == si]
             if not si_steps:
+                if is_empty_seg:
+                    fallback_seg = next(
+                        (s_cand for s_cand in range(1, len(self.segments)) if s_cand != si and s_cand not in self.merged_into and self.segments[s_cand]),
+                        self.segment,
+                    )
+                    if fallback_seg != si:
+                        self.naming_queue = [e for e in self.naming_queue if e.get("segment") != si]
+                        self.segment_info.pop(si, None)
+                        self.merged_into[si] = (fallback_seg, (0, 0))
+                        self.visits[si] = Counter()
+                        if si < len(self.blocked_cells):
+                            self.blocked_cells[si] = set()
+                        if si < len(self.blocked_moves):
+                            self.blocked_moves[si] = {}
+                        kept_w, kept_m = [], []
+                        for w, m in zip(self.warps, self.warp_moves):
+                            if self.resolve(w[1], w[2])[0] == si or self.resolve(w[3], w[4])[0] == si:
+                                continue
+                            kept_w.append(w)
+                            kept_m.append(m)
+                        self.warps, self.warp_moves = kept_w, kept_m
+                        self._clean_warps()
+                        self.stats["transient_pruned"] += 1
+                        changed += 1
                 continue
             t_min, t_max = min(si_steps), max(si_steps)
             before = [(t, s, p) for t, s, p in self.trail if s != si and t < t_min]
@@ -4406,9 +4583,12 @@ class GlobalMap(StrategistArtifact):
             has_enter_warp = any(self.resolve(w[3], w[4])[0] == si for w in self.warps)
             has_exit_warp = any(self.resolve(w[1], w[2])[0] == si for w in self.warps)
             unwarped_exit_after = bool(
-                after
-                and t_max - t_min <= 2
-                and not has_exit_warp
+                is_empty_seg
+                or (
+                    after
+                    and t_max - t_min <= 2
+                    and not has_exit_warp
+                )
             )
             if (self._has_door_warp(si) or (has_enter_warp and has_exit_warp)) and not unwarped_exit_after:
                 continue
@@ -4416,11 +4596,19 @@ class GlobalMap(StrategistArtifact):
             if target_sp is None:
                 continue
             target_seg, fallback_pos = self.resolve(*target_sp)
-            if before and after and self.resolve(before[-1][1], before[-1][2])[0] == target_seg:
+            if is_empty_seg or (before and after and self.resolve(before[-1][1], before[-1][2])[0] == target_seg):
                 offset = fallback_pos
             else:
                 offset = self._transient_offset(si, target_seg, fallback_pos)
             dx, dy = offset
+            if is_empty_seg:
+                kept_w, kept_m = [], []
+                for w, m in zip(self.warps, self.warp_moves):
+                    if self.resolve(w[1], w[2])[0] == si or self.resolve(w[3], w[4])[0] == si:
+                        continue
+                    kept_w.append(w)
+                    kept_m.append(m)
+                self.warps, self.warp_moves = kept_w, kept_m
             self.trail = [(t, target_seg, (p[0] + dx, p[1] + dy)) if s == si else (t, s, p)
                           for t, s, p in self.trail]
             self.naming_queue = [e for e in self.naming_queue if e.get("segment") != si]

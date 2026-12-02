@@ -258,10 +258,16 @@ def plan_route(gmap: GlobalMap, targets: Iterable[int]) -> Optional[Dict[str, An
         for e in exits.get(segment, []):
             if (e["to"], e["arrive"]) in settled:
                 continue
-            if hops and e["to"] == hops[-1]["from"] and max(
-                abs(e["arrive"][0] - hops[-1]["depart"][0]),
-                abs(e["arrive"][1] - hops[-1]["depart"][1]),
-            ) <= 2:
+            if hops and e["to"] == hops[-1]["from"] and (
+                max(
+                    abs(e["arrive"][0] - hops[-1]["depart"][0]),
+                    abs(e["arrive"][1] - hops[-1]["depart"][1]),
+                ) <= 2
+                or max(
+                    abs(e["depart"][0] - hops[-1]["arrive"][0]),
+                    abs(e["depart"][1] - hops[-1]["arrive"][1]),
+                ) <= 2
+            ):
                 continue
             goal = _snap(gmap, segment, e["depart"], walked[segment])
             key = (segment, cell, goal)
