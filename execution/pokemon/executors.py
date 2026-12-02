@@ -20,7 +20,9 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_camera_scroll_change,
                                                  is_centered_stage_cutscene_screen,
                                                  is_cutscene_frame_changing,
+                                                 is_missing_overworld_player_sprite,
                                                  is_screen_wide_cutscene_change,
+                                                 is_vertical_screen_shake,
                                                  is_bottom_dialogue_text_changing,
                                                  is_empty_battle_bag_menu, is_evolution_screen,
                                                  is_false_overworld_menu_state,
@@ -304,6 +306,7 @@ def settle_overworld_free_roam(
                 has_bottom_dialogue_box(before)
                 or has_emote_bubble(before)
                 or is_blank_or_fade_frame(before)
+                or is_missing_overworld_player_sprite(before)
                 or (include_top_box and has_top_dialogue_box(before) and not has_menu_cursor(before))
             ):
                 return state, 0, False
@@ -318,6 +321,7 @@ def settle_overworld_free_roam(
     saw_emote_or_dialogue = False
     saw_activity = False
     static_stage_waits = 0
+    static_missing_player_waits = 0
     pure_move_settle = not record_dialogue_settled and not include_top_box
     seen_frames: List[np.ndarray] = []
 
@@ -337,6 +341,7 @@ def settle_overworld_free_roam(
         if fade_open:
             saw_fade = True
         stage_cutscene_open = is_centered_stage_cutscene_screen(frame) and not has_bottom_dialogue_box(frame)
+        missing_player_open = is_missing_overworld_player_sprite(frame) and static_missing_player_waits < 5
         emote_or_box_open = (
             has_emote_bubble(frame)
             or stage_cutscene_open
@@ -350,13 +355,19 @@ def settle_overworld_free_roam(
         )
         if emote_or_box_open:
             saw_emote_or_dialogue = True
-        box_open = emote_or_box_open or fade_open
+        box_open = emote_or_box_open or fade_open or missing_player_open
         if box_open:
             saw_activity = True
             saw_overlay_or_fade = True
         elif frame is not None and not seen_frames:
             seen_frames.append(frame)
-        if pure_move_settle and not box_open and not saw_emote_or_dialogue and waited >= min(max_cutscene_wait, PURE_DIFF_MAX_CUTSCENE_WAIT):
+        if (
+            pure_move_settle
+            and not box_open
+            and not saw_emote_or_dialogue
+            and not saw_overlay_or_fade
+            and waited >= min(max_cutscene_wait, PURE_DIFF_MAX_CUTSCENE_WAIT)
+        ):
             break
         map_lost = int(getattr(getattr(env, "_map", None), "lost", 0) or 0) if pure_move_settle else 0
         if waited >= settle_wait and not box_open and post_motion_remaining <= 0 and (map_lost <= 0 or waited >= 3):
@@ -382,6 +393,8 @@ def settle_overworld_free_roam(
             (is_centered_stage_cutscene_screen(before_frame) and not has_bottom_dialogue_box(before_frame))
             or (is_centered_stage_cutscene_screen(after_frame) and not has_bottom_dialogue_box(after_frame))
         )
+        missing_before = is_missing_overworld_player_sprite(before_frame)
+        missing_after = is_missing_overworld_player_sprite(after_frame)
         emote_or_dialogue_now = (
             has_emote_bubble(before_frame)
             or has_emote_bubble(after_frame)
@@ -392,20 +405,28 @@ def settle_overworld_free_roam(
         if emote_or_dialogue_now:
             saw_emote_or_dialogue = True
         overlay_or_emote_now = emote_or_dialogue_now or fade_now
-        if overlay_or_emote_now:
+        if overlay_or_emote_now or missing_before or missing_after:
             saw_overlay_or_fade = True
         elif after_frame is not None:
             seen_frames.append(after_frame)
-        frame_changing = is_cutscene_frame_changing(before_frame, after_frame, seen_frames=seen_frames)
+        vert_shake = is_vertical_screen_shake(before_frame, after_frame)
+        frame_changing = vert_shake or is_cutscene_frame_changing(before_frame, after_frame, seen_frames=seen_frames)
         screen_wide = (
-            frame_changing
-            and is_screen_wide_cutscene_change(before_frame, after_frame)
-            and not (pure_move_settle and not fade_now and is_camera_scroll_change(before_frame, after_frame))
+            vert_shake
+            or (
+                frame_changing
+                and is_screen_wide_cutscene_change(before_frame, after_frame)
+                and not (pure_move_settle and not fade_now and is_camera_scroll_change(before_frame, after_frame))
+            )
         )
         if screen_wide:
             saw_overlay_or_fade = True
         if ignore_localized_motion and not overlay_or_emote_now and not screen_wide and not saw_emote_or_dialogue:
             frame_changing = False
+        if missing_after and not frame_changing and not fade_now:
+            static_missing_player_waits += 1
+        else:
+            static_missing_player_waits = 0
         if (
             stage_now
             and not frame_changing
@@ -418,13 +439,15 @@ def settle_overworld_free_roam(
                 break
         else:
             static_stage_waits = 0
-        active_now = frame_changing or overlay_or_emote_now
+        active_now = frame_changing or overlay_or_emote_now or (missing_before and not missing_after)
         if active_now:
             saw_activity = True
             if saw_fade and has_bottom_location_banner(after_frame):
                 post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
+            elif missing_before and not missing_after:
+                post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
             elif not saw_emote_or_dialogue and (
-                not screen_wide or (pure_move_settle and not is_blank_or_fade_frame(after_frame))
+                not screen_wide or (pure_move_settle and not is_blank_or_fade_frame(after_frame) and not vert_shake)
             ):
                 if is_blank_or_fade_frame(after_frame):
                     post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 2))
@@ -433,7 +456,10 @@ def settle_overworld_free_roam(
                 else:
                     post_motion_remaining = max(post_motion_remaining - 1, 1)
             else:
-                post_motion_remaining = max(post_motion_remaining, post_motion_wait)
+                post_motion_remaining = max(
+                    post_motion_remaining,
+                    min(post_motion_wait, 3) if vert_shake else post_motion_wait,
+                )
         elif post_motion_remaining > 0:
             post_motion_remaining -= 1
 
@@ -10857,21 +10883,23 @@ Press: <one of a, b, start, up, down, left, right>
         gmap = getattr(self._env, "_map", None)
         if gmap is not None and (bool(getattr(gmap, "in_battle", False)) or bool(getattr(gmap, "faded", False))):
             return True
-        frames_to_check = []
         if passed_frames is not None:
             for pf in passed_frames:
-                if pf is not None:
-                    frames_to_check.append(pf)
+                if pf is not None and (not has_structure(pf) or is_blank_or_fade_frame(pf) or is_battle_screen(pf)):
+                    return True
         if frame_after is not None:
-            frames_to_check.append(frame_after)
-        for f in frames_to_check:
-            if not has_structure(f) or is_battle_screen(f):
+            if (
+                not has_structure(frame_after)
+                or is_blank_or_fade_frame(frame_after)
+                or is_battle_screen(frame_after)
+                or is_missing_overworld_player_sprite(frame_after)
+            ):
                 return True
-            if gmap is not None:
+            if gmap is not None and step_status != "moved":
                 try:
-                    if gmap._wipe_closing(f):
+                    if gmap._wipe_closing(frame_after):
                         return True
-                    if getattr(gmap, "pos", None) is not None and gmap._blacks_out(f, gmap.segment, gmap.pos):
+                    if getattr(gmap, "pos", None) is not None and gmap._blacks_out(frame_after, gmap.segment, gmap.pos):
                         return True
                 except Exception:  # noqa: BLE001
                     pass
@@ -11133,6 +11161,12 @@ Press: <one of a, b, start, up, down, left, right>
     def _execute_counted_directional_legs(self, legs: List[Tuple[str, int]]) -> int:
         if self._current_call is None:
             self._begin_scripted("execute counted directional Free legs")
+        if self._agent_state() == AgentState.FREE_ROAM and is_missing_overworld_player_sprite(self._current_frame()):
+            self._settle_after_step(settle_wait=FREE_SETTLE_WAIT)
+            if self._last_terminated:
+                return self._finish(FREE_TERMINATED, "terminated")
+            if self._last_truncated:
+                return self._finish(FREE_TRUNCATED, "truncated")
         for d_leg, n_leg in legs:
             dx, dy = DIRECTIONS[d_leg]
             for _ in range(n_leg):
@@ -11166,6 +11200,77 @@ Press: <one of a, b, start, up, down, left, right>
                     )
                 )
                 after_frame = self._get_state()["core"]["current_frame"]
+                after_place = self._current_map_place()
+                if (
+                    self._agent_state() == AgentState.FREE_ROAM
+                    and taken == 0
+                    and (before_place is None or after_place == before_place)
+                ):
+                    cutscene_locked = (
+                        is_missing_overworld_player_sprite(record.frame_before)
+                        or is_missing_overworld_player_sprite(after_frame)
+                        or is_vertical_screen_shake(record.frame_before, after_frame)
+                        or (
+                            passed is not None
+                            and any(
+                                is_cutscene_frame_changing(record.frame_before, f, ignore_player_box=True)
+                                for f in passed
+                                if f is not None
+                            )
+                        )
+                        or is_cutscene_frame_changing(record.frame_before, after_frame, ignore_player_box=True)
+                    )
+                    if cutscene_locked and not (
+                        has_bottom_dialogue_box(after_frame)
+                        or self._is_top_box_dialogue(after_frame)
+                        or has_emote_bubble(after_frame)
+                        or is_battle_screen(after_frame)
+                    ):
+                        self._settle_after_step(settle_wait=FREE_SETTLE_WAIT)
+                        if self._last_terminated:
+                            self.press_outcomes.append(d_leg)
+                            return self._finish(FREE_TERMINATED, "terminated")
+                        if self._last_truncated:
+                            self.press_outcomes.append(d_leg)
+                            return self._finish(FREE_TRUNCATED, "truncated")
+                        after_frame = self._get_state()["core"]["current_frame"]
+                        after_place = self._current_map_place()
+                        if (
+                            self._agent_state() == AgentState.FREE_ROAM
+                            and (before_place is None or after_place == before_place)
+                            and not has_bottom_dialogue_box(after_frame)
+                            and not self._is_top_box_dialogue(after_frame)
+                            and not has_emote_bubble(after_frame)
+                            and not is_battle_screen(after_frame)
+                        ):
+                            retry_rec = self._take_action(MoveStepsAction, direction=d_leg, steps=1)
+                            if retry_rec is not None:
+                                record = retry_rec
+                                drop_prefix_crops(captured_dialogue_crops([record]), self.dialogue_crops)
+                                if self._last_terminated:
+                                    self.press_outcomes.append(d_leg)
+                                    return self._finish(FREE_TERMINATED, "terminated")
+                                if self._last_truncated:
+                                    self.press_outcomes.append(d_leg)
+                                    return self._finish(FREE_TRUNCATED, "truncated")
+                                action_return = (
+                                    (record.transition_states[-1]["core"].get("action_return") or {})
+                                    if record.transition_states
+                                    else {}
+                                )
+                                taken = int(action_return.get("n_steps_taken", 0) or 0)
+                                step_ev = getattr(self._env, "last_step_event", None)
+                                step_status = getattr(step_ev, "status", None) if step_ev is not None else None
+                                passed = (
+                                    record.transition_states[-1]["core"].get("transition_passed_frames")
+                                    if record.transition_states
+                                    else (
+                                        step_ev.info.get("core", {}).get("transition_passed_frames")
+                                        if (step_ev is not None and step_ev.info)
+                                        else None
+                                    )
+                                )
+                                after_frame = self._get_state()["core"]["current_frame"]
                 if self._agent_state() == AgentState.FREE_ROAM:
                     box_or_emote = (
                         has_bottom_dialogue_box(after_frame)
@@ -11185,12 +11290,27 @@ Press: <one of a, b, start, up, down, left, right>
                 cur_ev = getattr(self._env, "last_step_event", None)
                 cur_status = getattr(cur_ev, "status", None) if cur_ev is not None else step_status
                 wipe_or_transition = self._is_wipe_or_transition_step(after_frame, passed, cur_status)
+                same_seg = (
+                    before_place is not None
+                    and after_place is not None
+                    and after_place[0] == before_place[0]
+                )
+                actual_dx = (after_place[1][0] - before_place[1][0]) if same_seg else 0
+                actual_dy = (after_place[1][1] - before_place[1][1]) if same_seg else 0
+                non_adjacent_jump = same_seg and (actual_dx, actual_dy) not in ((0, 0), (dx, dy), (2 * dx, 2 * dy))
+                seg_changed = (
+                    before_place is not None
+                    and after_place is not None
+                    and after_place[0] != before_place[0]
+                )
                 if before_place is not None and after_place is not None and after_place != before_place:
                     self._clear_blocked_direction(before_place, d_leg)
                     self.press_outcomes.append(f"{d_leg} (moved {before_place[1]} -> {after_place[1]})")
                 elif taken > 0 and before_place is not None:
                     est_after = (before_place[1][0] + dx * taken, before_place[1][1] + dy * taken)
                     self.press_outcomes.append(f"{d_leg} (moved {before_place[1]} -> {est_after})")
+                elif same_seg and (actual_dx, actual_dy) == (0, 0) and taken == 0 and not wipe_or_transition:
+                    self.press_outcomes.append(f"{d_leg} (blocked at {before_place[1]}, 0 steps)")
                 else:
                     self.press_outcomes.append(d_leg)
                 if self._effective_state(after_frame) == AgentState.IN_BATTLE or is_battle_screen(after_frame):
@@ -11198,26 +11318,25 @@ Press: <one of a, b, start, up, down, left, right>
                 if self._is_dialogue_interruption_frame(after_frame):
                     self._capture_current_frame_dialogue_crop(after_frame)
                     return self._finish(FREE_INTERRUPTED, "move_interrupted")
-                if (
-                    before_place is not None
-                    and after_place is not None
-                    and after_place[0] != before_place[0]
-                ):
+                if same_seg and (actual_dx, actual_dy) == (0, 0) and taken == 0 and not wipe_or_transition:
+                    self._record_blocked_direction(before_place, d_leg)
+                    return self._finish(FREE_OUT_OF_STEPS, "out_of_steps")
+                if seg_changed or wipe_or_transition or non_adjacent_jump:
+                    if self._agent_state() == AgentState.FREE_ROAM:
+                        self._settle_after_step(settle_wait=FREE_SETTLE_WAIT)
+                        if self._last_terminated:
+                            return self._finish(FREE_TERMINATED, "terminated")
+                        if self._last_truncated:
+                            return self._finish(FREE_TRUNCATED, "truncated")
+                        settled_place = self._current_map_place()
+                        if (
+                            before_place is not None
+                            and settled_place is not None
+                            and settled_place != before_place
+                            and self.press_outcomes
+                        ):
+                            self.press_outcomes[-1] = f"{d_leg} (moved {before_place[1]} -> {settled_place[1]})"
                     return self._finish(FREE_OK, "termination_met")
-                if wipe_or_transition:
-                    return self._finish(FREE_OK, "termination_met")
-                if (
-                    before_place is not None
-                    and after_place is not None
-                    and after_place[0] == before_place[0]
-                ):
-                    actual_dx = after_place[1][0] - before_place[1][0]
-                    actual_dy = after_place[1][1] - before_place[1][1]
-                    if (actual_dx, actual_dy) == (0, 0) and taken == 0:
-                        self._record_blocked_direction(before_place, d_leg)
-                        return self._finish(FREE_OUT_OF_STEPS, "out_of_steps")
-                    if (actual_dx, actual_dy) not in ((0, 0), (dx, dy), (2 * dx, 2 * dy)):
-                        return self._finish(FREE_OK, "termination_met")
         return self._finish(FREE_OK, "termination_met")
 
     def _execute(self) -> int:

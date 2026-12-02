@@ -415,6 +415,8 @@ def _evaluate_cutscene_frame_change(
         return False, False
     if is_wavy_scanline_wipe_against(earlier, later):
         return True, True
+    if is_vertical_screen_shake(earlier, later):
+        return True, True
     n_rows = (diff.shape[0] // TILE_SIZE) * TILE_SIZE
     n_cols = (diff.shape[1] // TILE_SIZE) * TILE_SIZE
     if n_rows == 0 or n_cols == 0:
@@ -628,11 +630,57 @@ def is_screen_wide_cutscene_change(
     return screen_wide
 
 
+def is_vertical_screen_shake(earlier: np.ndarray, later: np.ndarray) -> bool:
+    """Return True if two overworld frames differ by a 1-2 pixel full-screen vertical screen-shake shift."""
+    if earlier is None or later is None or earlier.shape != later.shape:
+        return False
+    if is_blank_or_fade_frame(earlier) or is_blank_or_fade_frame(later):
+        return False
+    a = _grey_frame(earlier).astype(int)
+    b = _grey_frame(later).astype(int)
+    h = min(a.shape[0], 96)
+    if h <= 16:
+        return False
+    raw = int((np.abs(a[:h, :] - b[:h, :]) > CUTSCENE_DIFF_THRESHOLD).sum())
+    if raw < 1200:
+        return False
+    for d in (1, 2):
+        mis_up = float((np.abs(a[d:h, :] - b[:h - d, :]) > CUTSCENE_DIFF_THRESHOLD).mean())
+        mis_dn = float((np.abs(a[:h - d, :] - b[d:h, :]) > CUTSCENE_DIFF_THRESHOLD).mean())
+        if min(mis_up, mis_dn) <= 0.08:
+            return True
+    return False
+
+
+def is_missing_overworld_player_sprite(frame: np.ndarray) -> bool:
+    """Return True if the overworld player sprite is absent from the center tile [64:80, 64:80] (e.g. during a drop-in warp)."""
+    if frame is None:
+        return False
+    if (
+        is_blank_or_fade_frame(frame)
+        or is_battle_screen(frame)
+        or is_pokedex_or_fullscreen_card_screen(frame)
+        or is_centered_stage_cutscene_screen(frame)
+        or has_bottom_dialogue_box(frame)
+    ):
+        return False
+    a = _grey_frame(frame)
+    if a.shape[0] < 80 or a.shape[1] < 80:
+        return False
+    pbox = a[64:80, 64:80].astype(int)
+    dark_cnt = int((pbox <= 60).sum())
+    bright_cnt = int((pbox >= 190).sum())
+    span = int(pbox.max()) - int(pbox.min())
+    return dark_cnt < 12 or bright_cnt < 8 or span < 160 or float(pbox.std()) < 45.0
+
+
 def is_camera_scroll_change(earlier: np.ndarray, later: np.ndarray) -> bool:
     """Return True if a screen-wide change is a rigid 1D camera scroll rather than a palette flash or battle wipe."""
     if earlier is None or later is None or earlier.shape != later.shape:
         return False
     if is_blank_or_fade_frame(earlier) or is_blank_or_fade_frame(later):
+        return False
+    if is_vertical_screen_shake(earlier, later):
         return False
     a = _grey_frame(earlier).astype(int)
     b = _grey_frame(later).astype(int)

@@ -3783,9 +3783,9 @@ class GlobalMap(StrategistArtifact):
                 continue
             old = seg.get((pos[0] + x, pos[1] + y))
             if old is not None and old.pixels is not None:
-                if (
-                    old.pixels.shape == (GRID_SKIP, GRID_SKIP)
-                    and int(old.pixels[:12, :].max()) <= BLACK_LEVEL < int(old.pixels[12:, :].max())
+                if old.pixels.shape == (GRID_SKIP, GRID_SKIP) and (
+                    int(old.pixels[:12, :].max()) <= BLACK_LEVEL < int(old.pixels[12:, :].max())
+                    or int(old.pixels[4:, :].max()) <= BLACK_LEVEL < int(old.pixels[:4, :].max())
                 ):
                     continue
                 if not _still_lit(piece, old.pixels).all():
@@ -3820,6 +3820,11 @@ class GlobalMap(StrategistArtifact):
                             changed += 1
                         continue
                     new, prior = piece.astype(int), np.squeeze(old.pixels).astype(int)
+                    if prior.shape == (GRID_SKIP, GRID_SKIP) and (
+                        int(prior[:12, :].max()) <= BLACK_LEVEL < int(prior[12:, :].max())
+                        or int(prior[4:, :].max()) <= BLACK_LEVEL < int(prior[:4, :].max())
+                    ):
+                        continue
                     lit = _still_lit(new, prior)
                     if not lit.all():
                         b += 1
