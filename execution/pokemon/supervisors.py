@@ -1096,6 +1096,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             or getattr(gmap, "pending", None) is not None
             or int(getattr(gmap, "lost", 0) or 0) > 0
             or (getattr(gmap, "trail", None) and gmap.trail[-1][0] != getattr(gmap, "step", None))
+            or gmap._blacks_out(frame, gmap.segment, gmap.pos, (0, 0))
         ):
             return
         try:
