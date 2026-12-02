@@ -7925,15 +7925,37 @@ Press: <one of up, down, left, right, confirm, back>
 
     def _task_wants_move_teaching(self) -> bool:
         raw = self._task or ""
-        if not re.search(r"\b(?:teach|learn)\b", raw, re.IGNORECASE):
+        if not raw:
             return False
-        return bool(
-            re.search(
-                r"\b(?:hm\s*\d*|tm\s*\d*|tm\s*pocket|pack|bag|item|move|cut|flash|surf|strength|fly|whirlpool|waterfall|rock\s+smash|headbutt)\b",
+        if (
+            re.search(r"\b(?:advance|dismiss|close)\b", raw, re.IGNORECASE)
+            and re.search(r"\blearned\b", raw, re.IGNORECASE)
+            and not re.search(
+                r"\b(?:teach|use\s+(?:hm|tm)|select\s+(?:hm|tm|no\b)|replace|forget|delete\s+an?\s+old)\b",
                 raw,
                 re.IGNORECASE,
             )
-        )
+        ):
+            return False
+        if re.search(
+            r"\b(?:teach|learn|forget(?:ting)?\s+an?\s+(?:old(?:er)?\s+)?move|delete\s+an?\s+old(?:er)?\s+move|replace\s+(?:move\s+\d+\s*\([^)]+\)|[a-z0-9 -]+)\s+with|in\s+place\s+of|abandon\s+learning|stop\s+learning)\b",
+            raw,
+            re.IGNORECASE,
+        ):
+            return bool(
+                re.search(
+                    r"\b(?:hm\s*\d*|tm\s*\d*|tm\s*pocket|pack|bag|item|move|cut|flash|surf|strength|fly|whirlpool|waterfall|rock\s+smash|headbutt)\b",
+                    raw,
+                    re.IGNORECASE,
+                )
+            )
+        if re.search(r"\b(?:use|select|apply)\b", raw, re.IGNORECASE) and re.search(
+            r"\b(?:hm\s*0?\d|tm\s*\d{1,2}|tm\s*pocket|tm/hm)\b", raw, re.IGNORECASE
+        ):
+            return not bool(
+                re.search(r"\b(?:toss|discard|drop|give|hold|sell|deposit|store)\b", raw, re.IGNORECASE)
+            )
+        return False
 
     def _scan_move_learning_frame(self, frame: Optional[np.ndarray]) -> Optional[Tuple[str, str, str]]:
         if frame is not None and self._party_state is not None:
@@ -8562,7 +8584,7 @@ Press: <one of up, down, left, right, confirm, back>
     ) -> Optional[str]:
         forgotten_move: Optional[str] = None
         awaiting_forget_list: bool = False
-        for _ in range(72):
+        for _ in range(110):
             if self._last_terminated or self._last_truncated:
                 return forgotten_move
             cur_frame = self._get_state()["core"]["current_frame"]
@@ -8705,8 +8727,15 @@ Press: <one of up, down, left, right, confirm, back>
                 if t_code in (code, clean, canon_code):
                     return (idx, clean)
         for idx, clean, code, move_name, canon_code in parsed_rows:
-            if len(move_name) >= 3 and re.search(r"\b" + re.escape(move_name) + r"\b", up_task):
+            if (
+                move_name != code
+                and not is_tm_hm_item_name(move_name)
+                and len(move_name) >= 3
+                and re.search(r"\b" + re.escape(move_name) + r"\b", up_task)
+            ):
                 return (idx, clean)
+        if ordered_target_codes and not (self._saw_bag_top and self._saw_bag_bottom):
+            return None
         for idx, clean, code, move_name, canon_code in parsed_rows:
             if (
                 is_tm_hm_item_name(clean)
@@ -8866,7 +8895,11 @@ Press: <one of up, down, left, right, confirm, back>
             return
         frame = self._get_state()["core"]["current_frame"]
         if is_party_menu_screen(frame):
-            if read_party_move_forget_list(frame) is not None or has_party_subbox(frame):
+            if (
+                read_party_move_forget_list(frame) is not None
+                or has_party_subbox(frame)
+                or (has_bottom_dialogue_box(frame) and not is_party_menu_selection_screen(frame))
+            ):
                 self._advance_party_move_learning_and_forget(
                     "party Pokemon",
                     tm_label=self._active_menu_item or self._pending_bag_item,
@@ -9013,7 +9046,7 @@ Press: <one of up, down, left, right, confirm, back>
                 self._begin_scripted("select TM/HM item in ITEM list")
             self._tm_hm_scrolled_in_opening = True
             target_label: Optional[str] = None
-            for _ in range(16):
+            for _ in range(24):
                 if self._last_terminated or self._last_truncated:
                     return
                 cur_frame = self._get_state()["core"]["current_frame"]
@@ -9045,6 +9078,8 @@ Press: <one of up, down, left, right, confirm, back>
                         )
                     elif cur_more and not self._saw_bag_bottom:
                         step_dir = "down"
+                    elif not self._saw_bag_top:
+                        step_dir = "up"
                     else:
                         break
                 self._bag_scrolled_in_opening = True
@@ -9059,6 +9094,31 @@ Press: <one of up, down, left, right, confirm, back>
                 drop_prefix_crops(captured_dialogue_crops([step_rec]), self.dialogue_crops)
                 self.presses.append(step_dir)
                 self.press_outcomes.append(step_dir)
+                if self._last_terminated or self._last_truncated:
+                    return
+                after_fr = self._get_state()["core"]["current_frame"]
+                after_info = self._scan_bag_frame(after_fr)
+                if after_info is None:
+                    break
+                after_items, after_more = after_info
+                after_cursor = read_bag_cursor_row(after_fr, tracked_index=self._bag_cursor_idx)
+                if step_dir == "down" and (
+                    not after_more
+                    or (after_items == cur_vis and after_cursor == cur_row)
+                    or is_same_battle_frame(step_rec.frame_before, step_rec.frame_after)
+                ):
+                    self._saw_bag_bottom = True
+                    if self._party_state is not None:
+                        self._party_state.saw_bottom = True
+                    self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
+                elif step_dir == "up" and (
+                    (after_items == cur_vis and after_cursor == cur_row)
+                    or is_same_battle_frame(step_rec.frame_before, step_rec.frame_after)
+                ):
+                    self._saw_bag_top = True
+                    if self._party_state is not None:
+                        self._party_state.saw_top = True
+                    self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
             if self._last_terminated or self._last_truncated or not target_label:
                 return
             self._active_menu_item = target_label
@@ -9084,7 +9144,14 @@ Press: <one of up, down, left, right, confirm, back>
             break
 
     def _auto_scroll_bag_for_status_item(self) -> None:
-        if self._task_wants_tm_hm_pocket() and self._task_wants_move_teaching():
+        if self._completed_tm_hm_party_attempt or self._task_wants_move_teaching():
+            return
+        clause = self._task_bag_clause()
+        if (
+            re.search(r"\b(?:close|exit|return\s+to\s+(?:the\s+)?overworld)\b", clause, re.IGNORECASE)
+            and not re.search(r"\b(?:use|heal|restore|potion|select|apply|check|find)\b", clause, re.IGNORECASE)
+            and not self._task_wants_status_heal()
+        ):
             return
         for _ in range(3):
             if self._last_terminated or self._last_truncated:
@@ -9880,6 +9947,28 @@ Press: <one of up, down, left, right, confirm, back>
             raw = self._task or ""
             if re.search(r"\b(?:field\s+move|use\s+cut\s+from\s+the\s+party)\b", raw, re.IGNORECASE):
                 return
+        init_frame = self._get_state()["core"]["current_frame"]
+        if is_party_menu_screen(init_frame) and (
+            has_bottom_dialogue_box(init_frame)
+            or has_party_subbox(init_frame)
+            or read_party_move_forget_list(init_frame) is not None
+        ):
+            if self._completed_tm_hm_party_attempt:
+                if self._current_call is None:
+                    self._begin_scripted("advance completed move-teaching dialogue and close menus")
+                self._advance_party_move_learning_and_forget(
+                    "party Pokemon",
+                    tm_label=self._active_menu_item or self._pending_bag_item,
+                )
+                if self._last_terminated or self._last_truncated:
+                    return
+                init_frame = self._get_state()["core"]["current_frame"]
+            if is_party_menu_screen(init_frame) and (
+                has_bottom_dialogue_box(init_frame)
+                or has_party_subbox(init_frame)
+                or read_party_move_forget_list(init_frame) is not None
+            ):
+                return
         if self._current_call is None:
             self._begin_scripted("close Pack/Item and Start menus to return to overworld")
         for _ in range(4):
@@ -9887,6 +9976,12 @@ Press: <one of up, down, left, right, confirm, back>
                 return
             cur_frame = self._get_state()["core"]["current_frame"]
             if self._effective_menu_state(cur_frame) != AgentState.IN_MENU:
+                return
+            if is_party_menu_screen(cur_frame) and (
+                has_bottom_dialogue_box(cur_frame)
+                or has_party_subbox(cur_frame)
+                or read_party_move_forget_list(cur_frame) is not None
+            ):
                 return
             if not (
                 is_pack_screen(cur_frame)
@@ -9962,6 +10057,8 @@ Press: <one of up, down, left, right, confirm, back>
         consecutive_invalid = 0
         for _ in range(self._max_steps):
             frame = self._get_state()["core"]["current_frame"]
+            self._scan_move_learning_frame(frame)
+            self._scan_field_move_rejection_frame(frame)
             state = self._effective_menu_state(frame)
             if state != AgentState.IN_MENU:
                 code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
@@ -10212,6 +10309,8 @@ Press: <one of up, down, left, right, confirm, back>
             if (
                 press == "confirm"
                 and self._pending_bag_item
+                and not is_tm_hm_item_name(self._pending_bag_item)
+                and not self._task_wants_move_teaching()
                 and (
                     is_party_menu_screen(after_frame)
                     or has_quantity_selector_box(after_frame)
