@@ -1914,6 +1914,17 @@ AVOID_MARKER_PATTERN = re.compile(
     r"|bypass(?:ing)?"
     r"|skip(?:ping)?"
     r"|ignor(?:e|ing)"
+    r"|blocked\s+by"
+    r"|dead[- ]end"
+    r")\b",
+    re.IGNORECASE,
+)
+
+POST_COORD_AVOID_PREDICATE_PATTERN = re.compile(
+    r"^\s*(?:as\s+well\s+as\s+[^.;!?\n]*?\s+)?"
+    r"\b(?:has|have|had|is|are|was|were)\s+(?:"
+    r"already\s+(?:been\s+)?(?:spoken|talked|explored|visited|checked|entered|cleared|defeated|battled|inspected|opened|collected|taken)"
+    r"|(?:a\s+)?dead[- ]end"
     r")\b",
     re.IGNORECASE,
 )
@@ -1988,6 +1999,11 @@ def classify_task_cells(text: Optional[str]) -> Tuple[List[Cell], List[Cell]]:
                     is_avoided = not bool(COMPLETED_AVOID_OBJECT_THEN_ROUTE_PATTERN.search(after_avoid))
                 else:
                     is_avoided = False
+
+        if not is_avoided:
+            sentence_tail = re.split(r"[.;!?\n]", text[match.end():])[0]
+            if POST_COORD_AVOID_PREDICATE_PATTERN.search(sentence_tail):
+                is_avoided = True
 
         prev_avoided = is_avoided
         if is_avoided:

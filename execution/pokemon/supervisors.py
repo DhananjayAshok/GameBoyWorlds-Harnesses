@@ -4979,16 +4979,35 @@ class PokemonPlayThroughSupervisor(Supervisor):
         subgoal_and_task = self._normalize_ascii_text(
             scoped_plan_text if self.plan else f"{self._task or ''} {subgoal or ''}"
         )
+        pass_by_coord_re = re.compile(
+            r"\b(?:"
+            r"past\s+(?:(?:the|a|an)\s+)?(?:[a-z0-9_-]+\s+){0,4}?(?:(?:at|near|around|by)\s+)?"
+            r"|via\s+(?:the\s+)?(?:top|bottom|left|right|north|south|east|west|upper|lower)\s+(?:screen\s+)?edge\s+(?:at\s+)?"
+            r"(?:\(\s*-?\d+\s*,\s*-?\d+\s*\)\s*(?:or|and)\s*)?"
+            r")\s*$",
+            re.IGNORECASE,
+        )
+        full_coord_text = f"{self._task or ''} {self._guidance or ''} {subgoal or ''} {rem_plan_text}"
+        pass_by_coords: set = set()
+        non_pass_by_positive_coords: set = set()
+        for m_c in re.finditer(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", full_coord_text):
+            c_val = (int(m_c.group(1)), int(m_c.group(2)))
+            pref_c = full_coord_text[max(0, m_c.start() - 80):m_c.start()]
+            if pass_by_coord_re.search(pref_c):
+                pass_by_coords.add(c_val)
+            else:
+                non_pass_by_positive_coords.add(c_val)
+        pass_by_only_coords = pass_by_coords - (non_pass_by_positive_coords - set(parse_avoided_cells(full_coord_text)))
         coord_context = f"{subgoal or ''} {next_portal_sg}".strip() if self.plan else raw_context
-        mentioned_coords = {c for c in parse_all_cells(coord_context) if c != (0, 0)}
-        positive_task_plan_coords = set(parse_all_cells(f"{self._task or ''} {scoped_plan_text}"))
+        mentioned_coords = {c for c in parse_all_cells(coord_context) if c != (0, 0)} - pass_by_only_coords
+        positive_task_plan_coords = set(parse_all_cells(f"{self._task or ''} {scoped_plan_text}")) - pass_by_only_coords
         avoided_coords = (
-            set(parse_avoided_cells(f"{self._task or ''} {self._guidance or ''} {subgoal or ''} {rem_plan_text}"))
+            set(parse_avoided_cells(full_coord_text))
             - positive_task_plan_coords
             - mentioned_coords
         )
-        task_coords = set(parse_all_cells(f"{self._task or ''} {self._guidance or ''}"))
-        active_task_coords = positive_task_plan_coords - avoided_coords
+        task_coords = set(parse_all_cells(f"{self._task or ''} {self._guidance or ''}")) - pass_by_only_coords
+        active_task_coords = (positive_task_plan_coords | task_coords) - avoided_coords - {(0, 0)}
         prior_subgoals_text = " ".join(self.plan[:subgoal_index]) if (self.plan and subgoal_index > 0) else ""
         completed_prior_coords = set(parse_all_cells(prior_subgoals_text)) - mentioned_coords
         start_seg = gmap.resolve(self._start_place[0], self._start_place[1])[0] if self._start_place is not None else None
@@ -5145,6 +5164,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         w for w in primary_words
                         if w not in {"city", "town", "route", "island", "building", "house", "room"}
                     ] or primary_words
+                    generic_door_words = {
+                        "city", "town", "route", "island", "building", "house", "room", "cabin",
+                        "pokemon", "north", "south", "east", "west", "northern", "southern", "eastern", "western",
+                        "path", "road", "street", "corridor", "hallway", "passage", "main",
+                        "entrance", "exit", "door", "doorway", "gate", "gatehouse",
+                        "side", "front", "back", "top", "bottom", "left", "right", "upper", "lower",
+                        "first", "second", "third", "fourth", "from", "near", "with",
+                    }
+                    distinguishing_words = [w for w in specific_words if w not in generic_door_words]
                     is_pass_by_only = bool(
                         specific_words
                         and not task_door_coord_matched
@@ -5167,21 +5195,28 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     )
                     if is_pass_by_only:
                         continue
-                    if (primary_words and all(w in subgoal_and_task for w in primary_words)) or (
-                        task_door_coord_matched
-                        and not is_corridor_reveal_sg
-                        and (
-                            len(active_task_coords - completed_prior_coords) == 1
-                            or len(resolved_active_task_coords) == 1
-                            or (specific_words and all(w in subgoal_and_task for w in specific_words))
+                    if (
+                        (primary_words and all(w in subgoal_and_task for w in primary_words))
+                        or (distinguishing_words and len(specific_words) >= 2 and all(w in subgoal_and_task for w in specific_words))
+                        or (
+                            task_door_coord_matched
+                            and not is_corridor_reveal_sg
+                            and (
+                                len(active_task_coords - completed_prior_coords) == 1
+                                or len(resolved_active_task_coords) == 1
+                                or (specific_words and all(w in subgoal_and_task for w in specific_words))
+                            )
                         )
                     ):
                         priority = 1
-                    elif task_door_coord_matched or (primary_words and any(w in subgoal_and_task for w in primary_words)):
+                    elif task_door_coord_matched or (
+                        distinguishing_words and all(w in subgoal_and_task for w in distinguishing_words)
+                    ):
                         priority = 2
-                    elif all_words and any(w in combined for w in all_words):
-                        priority = 3
-                    elif any(k in combined for k in ("gatehouse", "door", "entrance", "exit", "route", "town", "city")):
+                    elif (self._is_portal_entry_subgoal(active_sg_str) or bool(next_portal_sg)) and (
+                        (distinguishing_words and any(w in combined for w in distinguishing_words))
+                        or any(k in active_subgoal_text for k in ("gatehouse", "door", "entrance", "exit"))
+                    ):
                         priority = 3
                 except Exception:  # noqa: BLE001
                     if task_door_coord_matched:
@@ -5264,12 +5299,22 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         continue
                     if cand_goal in visited_here:
                         continue
-                if (
-                    b_pos is not None
-                    and abs(cand_goal[0] - b_pos[0]) + abs(cand_goal[1] - b_pos[1]) <= 2
-                    and abs(cand_goal[0] - a_pos[0]) + abs(cand_goal[1] - a_pos[1])
-                    > abs(cand_goal[0] - b_pos[0]) + abs(cand_goal[1] - b_pos[1])
-                ):
+                prior_positions = set(visited_here)
+                if start_pos is not None:
+                    prior_positions.add(start_pos)
+                if b_pos is not None:
+                    prior_positions.add(b_pos)
+                cur_goal_dist = abs(cand_goal[0] - a_pos[0]) + abs(cand_goal[1] - a_pos[1])
+                prev_leg_dist = (
+                    (abs(cand_goal[0] - b_pos[0]) + abs(cand_goal[1] - b_pos[1]))
+                    if b_pos is not None
+                    else cur_goal_dist
+                )
+                min_prior_dist = min(
+                    (abs(cand_goal[0] - vp[0]) + abs(cand_goal[1] - vp[1]) for vp in prior_positions),
+                    default=999,
+                )
+                if min_prior_dist <= 2 and cur_goal_dist > min_prior_dist and cur_goal_dist >= prev_leg_dist:
                     continue
                 dx, dy = cand_goal[0] - a_pos[0], cand_goal[1] - a_pos[1]
                 if (
@@ -5856,9 +5901,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         continue
                     if start_seg == a_seg and start_pos is not None and abs(abs_c[0] - start_pos[0]) + abs(abs_c[1] - start_pos[1]) <= 2:
                         continue
-                    if is_outdoor_seg and (
+                    if (
                         abs_c in entered_door_cells
-                        or in_bounds((abs_c[0] - b_pos[0], abs_c[1] - b_pos[1]))
+                        or any(abs(abs_c[0] - ed[0]) + abs(abs_c[1] - ed[1]) <= 1 for ed in entered_door_cells)
+                        or (is_outdoor_seg and in_bounds((abs_c[0] - b_pos[0], abs_c[1] - b_pos[1])))
                     ):
                         continue
                     if shortest_path(after_kinds, (0, 0), [(lx, ly)], people=after_people) is not None:
@@ -6015,6 +6061,36 @@ class PokemonPlayThroughSupervisor(Supervisor):
         wants_frontier_exploration = bool(
             re.search(r"\b(?:explore|reveal|sweep|unexplored)\b", combined_goal_text, re.IGNORECASE)
         )
+        if not has_explicit_offscreen_target and not is_corridor_reveal_sg:
+            if subgoal_dirs and move_dir not in subgoal_dirs:
+                return None
+            if (
+                not wants_frontier_exploration
+                and re.search(r"\baround\s+the\b", subgoal or "", re.IGNORECASE)
+            ):
+                return None
+
+        is_1d_corridor_screen = set(open_runs_by_dir.keys()) <= {move_dir, opposite_dir}
+        dx_walked, dy_walked = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
+
+        def _turn_reverses_walked_axis(cand_d: Optional[str], cand_arg_str: Optional[str]) -> bool:
+            if has_explicit_offscreen_target or cand_d == move_dir or not cand_arg_str:
+                return False
+            c_exit = parse_cell(cand_arg_str)
+            if c_exit is None:
+                return False
+            opp_dx_c, opp_dy_c = DIRECTIONS[opposite_dir]
+            return bool(
+                (opp_dx_c > 0 and c_exit[0] > 0)
+                or (opp_dx_c < 0 and c_exit[0] < 0)
+                or (opp_dy_c > 0 and c_exit[1] > 0)
+                or (opp_dy_c < 0 and c_exit[1] < 0)
+                or (dx_walked > 0 and c_exit[0] < 0)
+                or (dx_walked < 0 and c_exit[0] > 0)
+                or (dy_walked > 0 and c_exit[1] < 0)
+                or (dy_walked < 0 and c_exit[1] > 0)
+            )
+
         effective_subgoal_dirs = list(subgoal_dirs)
         if (
             len(effective_subgoal_dirs) > 1
@@ -6030,13 +6106,14 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 (cand_dir in open_runs_by_dir or (door_priority in (0, 1) and bool(edge_cells(after_kinds, cand_dir))))
                 and cand_dir != opposite_dir
                 and (not effective_subgoal_dirs or cand_dir in effective_subgoal_dirs or door_priority in (0, 1))
+                and not _turn_reverses_walked_axis(cand_dir, door_arg)
             ):
                 next_dir = cand_dir
                 mapped_next_arg = door_arg
             elif has_explicit_offscreen_target:
                 return None
 
-        if mapped_next_arg is None:
+        if mapped_next_arg is None and (wants_frontier_exploration or is_corridor_reveal_sg or is_1d_corridor_screen):
             for t in targets:
                 n_leg = t.get("next_leg") or ""
                 if n_leg.startswith("MoveOff(") and not t.get("on_screen"):
@@ -6060,6 +6137,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     cand_dir in open_runs_by_dir
                     and cand_dir != opposite_dir
                     and (not effective_subgoal_dirs or cand_dir in effective_subgoal_dirs)
+                    and not _turn_reverses_walked_axis(cand_dir, cand_arg)
                 ):
                     next_dir = cand_dir
                     mapped_next_arg = cand_arg
@@ -6071,13 +6149,18 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 cand_dir in open_runs_by_dir
                 and cand_dir != opposite_dir
                 and (not effective_subgoal_dirs or cand_dir in effective_subgoal_dirs or door_priority in (0, 1))
+                and not _turn_reverses_walked_axis(cand_dir, door_arg)
             ):
                 next_dir = cand_dir
                 mapped_next_arg = door_arg
 
         if mapped_next_arg is None and move_dir in open_runs_by_dir:
             open_runs = open_runs_by_dir[move_dir]
-            if (not subgoal_dirs or move_dir in subgoal_dirs) and (len(open_runs) == 1 or bool(targets)):
+            if (
+                (not subgoal_dirs or move_dir in subgoal_dirs)
+                and (wants_frontier_exploration or is_corridor_reveal_sg or is_1d_corridor_screen)
+                and (len(open_runs) == 1 or (bool(targets) and (wants_frontier_exploration or is_corridor_reveal_sg)))
+            ):
                 best_target = self._best_open_edge_target(move_dir, after_kinds)
                 if best_target is not None:
                     next_dir = move_dir
@@ -6094,16 +6177,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if (not subgoal_dirs or turn_dir in subgoal_dirs) and len(turn_runs) == 1:
                     best_target = self._best_open_edge_target(turn_dir, after_kinds)
                     if best_target is not None:
-                        opp_dx, opp_dy = DIRECTIONS[opposite_dir]
-                        reverses_axis = (
-                            (opp_dx > 0 and best_target[0] > 0)
-                            or (opp_dx < 0 and best_target[0] < 0)
-                            or (opp_dy > 0 and best_target[1] > 0)
-                            or (opp_dy < 0 and best_target[1] < 0)
-                        )
-                        if not reverses_axis:
+                        cand_turn_arg = f"{turn_dir} via {best_target}"
+                        if not _turn_reverses_walked_axis(turn_dir, cand_turn_arg):
                             next_dir = turn_dir
-                            mapped_next_arg = f"{turn_dir} via {best_target}"
+                            mapped_next_arg = cand_turn_arg
 
         if mapped_next_arg is None or next_dir is None:
             return None
