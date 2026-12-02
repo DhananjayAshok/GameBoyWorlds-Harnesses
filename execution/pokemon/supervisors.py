@@ -121,11 +121,19 @@ def _parse_count_token(token: str) -> int:
     return _FREE_NUM_WORD_MAP.get(t, 1)
 
 
+_FREE_DEST_SUMMARY_SPLIT_RE = re.compile(
+    r"\b(?:to\s+(?:stand|be\s+standing|end\s+up)|so\s+that\s+the\s+player\s+is\s+(?:standing|at)|and\s+is\s+standing)\b",
+    re.IGNORECASE,
+)
+
+
 def parse_free_directional_legs(instruction: str, *, counted_only: bool = False) -> List[Tuple[str, int]]:
+    head_instruction = _FREE_DEST_SUMMARY_SPLIT_RE.split(instruction, maxsplit=1)[0]
+    scan_instruction = head_instruction if _FREE_COUNTED_DIR_PATTERN.search(head_instruction) else instruction
     legs: List[Tuple[str, int]] = []
     last_end: Optional[int] = None
     last_dc: Optional[Tuple[str, int]] = None
-    for m in _FREE_COUNTED_DIR_PATTERN.finditer(instruction):
+    for m in _FREE_COUNTED_DIR_PATTERN.finditer(scan_instruction):
         d_raw = m.group("dir1") or m.group("dir2")
         c_raw = m.group("cnt1") or m.group("cnt2")
         if d_raw and c_raw:
@@ -133,7 +141,7 @@ def parse_free_directional_legs(instruction: str, *, counted_only: bool = False)
             c = _parse_count_token(c_raw)
             if c > 0:
                 if legs and legs[-1][0] == d:
-                    between = instruction[last_end:m.start()].strip().lower() if last_end is not None else ""
+                    between = scan_instruction[last_end:m.start()].strip().lower() if last_end is not None else ""
                     if last_dc == (d, c) and re.match(
                         r"^(?:to\s+(?:walk|move|step|go|head|reach)|in\s+order\s+to\b|\()",
                         between,
@@ -2241,6 +2249,61 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 return "MoveOff", f"{legs[0][0]} via {target}"
         return None
 
+    def _coerce_moveto_navigation_decision(
+        self,
+        argument: Optional[str],
+        subgoal: str,
+        frame,
+    ) -> Optional[Tuple[str, str]]:
+        if not argument or not subgoal:
+            return None
+        if (
+            self._effective_state(frame) != AgentState.FREE_ROAM
+            or self._is_in_dialogue(frame)
+            or has_bottom_dialogue_box(frame)
+            or has_top_dialogue_box(frame)
+            or has_emote_bubble(frame)
+            or is_blank_or_fade_frame(frame)
+            or has_menu_cursor(frame)
+            or is_battle_screen(frame)
+        ):
+            return None
+        coords = parse_all_cells(argument)
+        if len(coords) != 1:
+            return None
+        target = coords[0]
+        if target == (0, 0) or not in_bounds(target):
+            return None
+        if re.search(
+            r"\b(?:door(?:way)?|stair(?:s|case)?|ladder|entrance|exit|elevator|sign(?:post)?|person|npc|trainer|leader|clerk|nurse|guide|item|ball|statue|trash|bin|book|shelf|pc|computer)\b",
+            argument,
+            re.IGNORECASE,
+        ):
+            return None
+        local_kinds = self._current_local_kinds()
+        if not local_kinds:
+            return None
+        legs = parse_free_directional_legs(subgoal, counted_only=True)
+        if not legs:
+            return None
+        cur = (0, 0)
+        hits_blocked_on_trace = False
+        warps = warp_cells(identified=self._identified, global_map=self._global_map())
+        for d_leg, n_leg in legs:
+            dx_l, dy_l = DIRECTIONS[d_leg]
+            for _ in range(n_leg):
+                nxt = (cur[0] + dx_l, cur[1] + dy_l)
+                if not in_bounds(nxt) or local_kinds.get(nxt) != WALKABLE or nxt in warps:
+                    hits_blocked_on_trace = True
+                cur = nxt
+        if cur != target:
+            return None
+        if not hits_blocked_on_trace and local_kinds.get(target) == WALKABLE:
+            return None
+        steps_str = ", ".join(f"{d} {n}" for d, n in legs)
+        clean_sg = subgoal.strip().rstrip(".")
+        return "Free", f"walk the exact step sequence {steps_str}; stop when: {clean_sg}"
+
     def _decide(self, subgoal: str, attempts: List[str], frame) -> Tuple[Optional[Tuple[str, Optional[str]]], str]:
         attempts_block = ""
         effective_attempts = list(attempts)
@@ -2294,6 +2357,16 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     records[-1].response = re.sub(
                         r"(?im)^(\s*Action\s*:\s*).*$",
                         f"\1{coerced[0]}({coerced[1]})",
+                        str(records[-1].response),
+                    )
+        elif decision[0] == "MoveTo":
+            coerced = self._coerce_moveto_navigation_decision(decision[1], subgoal, frame)
+            if coerced is not None:
+                decision = coerced
+                if records:
+                    records[-1].response = re.sub(
+                        r"(?im)^(\s*Action\s*:\s*).*$",
+                        f"\\1{coerced[0]}({coerced[1]})",
                         str(records[-1].response),
                     )
         self.report.event_log.extend(records)

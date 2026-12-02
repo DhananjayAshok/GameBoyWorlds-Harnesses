@@ -2620,6 +2620,64 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
             return True
         return self._task_targets_warp()
 
+    def _target_is_interactable_or_named_entity(self, target: Tuple[int, int]) -> bool:
+        if _is_npc_target_cell(target, self.identified, self._people_now()):
+            return True
+        if self.identified is not None:
+            for q in ("top_left", "top_right", "bottom_left", "bottom_right"):
+                t = self.identified.get((target[0], target[1], q))
+                if t is not None and getattr(t, "tag", None) in (
+                    "interactable object",
+                    "sign",
+                    "item",
+                    "npc",
+                    "counter",
+                    "entrance",
+                    "staircase",
+                    "elevator",
+                ):
+                    return True
+        gmap = getattr(self._env, "_map", None)
+        if gmap is not None and getattr(gmap, "pos", None) is not None and getattr(gmap, "current", None) is not None:
+            try:
+                si, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
+                mc = gmap.segments[si].get((px + target[0], py + target[1]))
+                if mc is not None:
+                    if getattr(mc, "kind", None) == "occupied":
+                        return True
+                    if bool(
+                        set(getattr(mc, "tags", ()) or ())
+                        & {"interactable object", "sign", "item", "npc", "counter", "entrance", "staircase", "elevator"}
+                    ):
+                        return True
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    def _target_requires_stepping_onto_blocked_cell(self, target: Tuple[int, int]) -> bool:
+        if target == (0, 0) or (self.cell_kinds is not None and self.cell_kinds.get(target) == WALKABLE):
+            return False
+        if self._target_is_blocked_warp_or_doorway(target) or self._target_is_interactable_or_named_entity(target):
+            return False
+        task_str = (self._task or "").strip()
+        sub_str = (self._subgoal or "").strip()
+        adj_pat = r"\b(?:next\s+to|beside|in\s+front\s+of|adjacent\s+to|near|approach(?:ed|ing)?)\b"
+        if re.search(adj_pat, f"{task_str} {sub_str}", re.IGNORECASE):
+            return False
+        if re.match(
+            r"^(?:(?:walk|move|step|go|head)\s+(?:to|onto|into)\s+)?\(\s*-?\d+\s*,\s*-?\d+\s*\)\s*$",
+            task_str,
+            re.IGNORECASE,
+        ):
+            return True
+        if sub_str and re.search(
+            r"\b(?:to\s+stand|is\s+standing|stand(?:s|ing)?\s+(?:at|on)|step(?:ped|ping)?\s+onto|walk(?:ed|ing)?\s+.*\bonto\s+the\s+(?:invisible|dark)\s+floor)\b",
+            sub_str,
+            re.IGNORECASE,
+        ):
+            return True
+        return False
+
     def _execute(self) -> int:
         self._last_terminated = False
         self._last_truncated = False
@@ -2652,6 +2710,7 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
                 side_door_dir = None
         exit_dir = None
         blocked_warp_target = False
+        blocked_exact_floor_target = False
         if target == (0, 0) or self.cell_kinds.get(target) == WALKABLE:
             exit_dir = boundary_exit_direction(
                 self.cell_kinds, self.identified, target, global_map=gmap
@@ -2669,6 +2728,8 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
                 exit_dir = side_door_dir
             elif self._target_is_blocked_warp_or_doorway(target):
                 blocked_warp_target = True
+            elif self._target_requires_stepping_onto_blocked_cell(target):
+                blocked_exact_floor_target = True
         if target == (0, 0) and exit_dir is None:
             return MOVE_OK
         before_walk_place = self._current_map_place()
@@ -2678,7 +2739,7 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
             code = self._walk(goals)
             if code is not None:
                 return code
-        if exit_dir is None and blocked_warp_target:
+        if exit_dir is None and (blocked_warp_target or blocked_exact_floor_target):
             rem_step = (target[0] - self._displacement[0], target[1] - self._displacement[1])
             for d_name, d_vec in DIRECTIONS.items():
                 if d_vec == rem_step:
@@ -2690,7 +2751,7 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
             and self._get_state()["pokemon_core"]["agent_state"] == AgentState.FREE_ROAM
         ):
             exit_code = self._step(exit_dir, 1)
-            if exit_code is not None and exit_code != MOVE_BLOCKED:
+            if exit_code is not None and (exit_code != MOVE_BLOCKED or blocked_exact_floor_target):
                 return exit_code
         state = self._settle_free_roam()
         if self._last_terminated:
@@ -2700,6 +2761,16 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
         interrupted = self._check_post_settle_interruption(state, f"at target {target}")
         if interrupted is not None:
             return interrupted
+        if (
+            blocked_exact_floor_target
+            and self._displacement != target
+            and not self._has_warped_since(before_walk_place)
+        ):
+            return self._fail(
+                MOVE_BLOCKED,
+                "move_blocked",
+                f"Blocked at {self._displacement} when trying to step onto {target}",
+            )
         self.report.termination_reason = "arrived"
         self.report.notes = f"Moved to the target at {target}"
         return MOVE_OK
