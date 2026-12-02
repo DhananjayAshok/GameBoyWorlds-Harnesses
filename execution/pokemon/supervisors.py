@@ -1451,9 +1451,17 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         return None
             except Exception:  # noqa: BLE001
                 pass
-        if any(d.get("leads_to") is None for d in gmap.reachable_door_list(cur_seg)):
+        unentered_doors = [
+            d for d in gmap.reachable_door_list(cur_seg)
+            if d.get("leads_to") is None and d.get("cells")
+        ]
+        if unentered_doors and not re.search(
+            r"\b(?:explore|reveal)\b[^.]*\b(?:corridors?|edges?|sections?)\b",
+            text or "",
+            re.IGNORECASE,
+        ):
             return None
-        if not re.search(r"\bexplore\b", text or "", re.IGNORECASE):
+        if not re.search(r"\b(?:explore|reveal)\b", text or "", re.IGNORECASE):
             return None
         frontier_cells = gmap.frontier()
         if not (1 <= len(frontier_cells) <= 16):
@@ -1472,6 +1480,256 @@ class PokemonPlayThroughSupervisor(Supervisor):
             f"(nearest at ({nearest['dx']}, {nearest['dy']}), {nearest['steps']} steps {nearest['sector']}{route_str}) "
             f"— walk to reveal the remaining unexplored edge squares before finishing"
         )
+
+    def _unfinished_subgoal_interactable_object_note(
+        self,
+        subgoal: str,
+        local_kinds: Optional[Dict[Tuple[int, int], str]] = None,
+        *,
+        identified: Optional[Dict[Any, Any]] = None,
+        people: Optional[Dict[Tuple[int, int], str]] = None,
+    ) -> Optional[str]:
+        if not subgoal or max(0, self._max_steps - self._calls) < 1:
+            return None
+        if self._agent_state() != AgentState.FREE_ROAM or self._is_in_dialogue():
+            return None
+        m_obj = re.search(
+            r"\b(?:inspect(?:ed|ing)?|check(?:ed|ing)?|search(?:ed|ing)?|examin(?:e|ed|ing)|interact(?:ed|ing)?\s+with)\b"
+            r"[^.;]*?\b(trash\s+cans?|bins?|bookshelves?|bookshelf|shelves|pc|computers?|machines?|statues?|posters?|clipboards?|notebooks?|journals?|cabinets?|stoves?|sinks?)\b"
+            r"|\b(trash\s+cans?|bins?)\b[^.;]*?\b(?:inspect(?:ed|ing)?|check(?:ed|ing)?|search(?:ed|ing)?|examin(?:e|ed|ing))\b",
+            subgoal,
+            re.IGNORECASE,
+        )
+        if not m_obj:
+            return None
+        raw_obj = (m_obj.group(1) or m_obj.group(2) or "").strip().lower()
+        gmap = self._global_map()
+        place = self._current_map_place()
+        if gmap is None or place is None:
+            return None
+        cur_seg, cur_pos = place
+        if not (0 <= cur_seg < len(gmap.segments)):
+            return None
+        seg_cells = gmap.segments[cur_seg]
+        tile_lookup = getattr(gmap, "_tile_lookup", None) or {}
+        if "trash" in raw_obj or "bin" in raw_obj:
+            kw_re = re.compile(r"\b(?:trash|bin|can)\b", re.IGNORECASE)
+            label_noun = "trash can"
+        elif "book" in raw_obj or "shelf" in raw_obj or "shelves" in raw_obj:
+            kw_re = re.compile(r"\b(?:book|shelf|shelves)\b", re.IGNORECASE)
+            label_noun = "bookshelf"
+        elif "pc" in raw_obj or "computer" in raw_obj:
+            kw_re = re.compile(r"\b(?:pc|computer)\b", re.IGNORECASE)
+            label_noun = "PC"
+        else:
+            stem = re.sub(r"s$", "", raw_obj.split()[-1])
+            kw_re = re.compile(r"\b" + re.escape(stem), re.IGNORECASE)
+            label_noun = raw_obj
+        interacted_here: set = set()
+        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
+            try:
+                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
+                if r_seg == cur_seg:
+                    interacted_here.add(r_pos)
+            except Exception:  # noqa: BLE001
+                pass
+        npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
+        if npc_reg is not None:
+            for sign in (getattr(npc_reg, "signs", None) or {}).values():
+                try:
+                    r_seg, r_sq = gmap.resolve(sign.segment, sign.square)
+                    if r_seg == cur_seg:
+                        interacted_here.add(r_sq)
+                except Exception:  # noqa: BLE001
+                    pass
+            for conv in (getattr(npc_reg, "conversations", None) or {}).values():
+                try:
+                    if getattr(conv, "episode", None) == self._episode_number and getattr(conv, "target", None) is not None:
+                        r_seg, r_sq = gmap.resolve(conv.segment, conv.target)
+                        if r_seg == cur_seg:
+                            interacted_here.add(r_sq)
+                except Exception:  # noqa: BLE001
+                    pass
+        matching_squares: List[Tuple[int, int]] = []
+        for pos, mc in seg_cells.items():
+            if getattr(mc, "kind", None) == WALKABLE:
+                continue
+            descs = [
+                str(getattr(tile_lookup.get(h), "description", "") or "")
+                for h in (getattr(mc, "hashes", None) or ())
+                if h is not None
+            ]
+            if any(kw_re.search(d) for d in descs):
+                matching_squares.append(pos)
+        ident_map = identified if identified is not None else (self._identified or {})
+        for key, info in (ident_map or {}).items():
+            if not isinstance(key, tuple) or len(key) < 2:
+                continue
+            lx, ly = key[0], key[1]
+            desc = str(getattr(info, "description", "") or "")
+            if kw_re.search(desc):
+                abs_p = (cur_pos[0] + lx, cur_pos[1] + ly)
+                if abs_p not in matching_squares:
+                    matching_squares.append(abs_p)
+        if not matching_squares:
+            return None
+        if any(
+            any(abs(ms[0] - ip[0]) + abs(ms[1] - ip[1]) <= 0 for ip in interacted_here)
+            for ms in matching_squares
+        ):
+            return None
+        from execution.strategist.pokemon.global_map.routes import _snap, path_in_segment, walked_squares
+        from execution.strategist.pokemon.global_map.text import project_route_next_leg
+
+        walked = walked_squares(gmap, cur_seg)
+        seg_blocked = self._current_segment_blocked_moves()
+        kinds_now = local_kinds if local_kinds is not None else (self._current_local_kinds() or {})
+        people_now = people if people is not None else self._people_now()
+        best_cand = None
+        for ms in sorted(matching_squares, key=lambda p: abs(p[0] - cur_pos[0]) + abs(p[1] - cur_pos[1])):
+            rel = (ms[0] - cur_pos[0], ms[1] - cur_pos[1])
+            if in_bounds(rel) and kinds_now:
+                goals = approach_cells(kinds_now, rel, identified=ident_map, people=people_now)
+                if goals:
+                    if (0, 0) in goals:
+                        best_cand = (0, ms, rel, f"Interact({label_noun} at {rel})")
+                        break
+                    sp = shortest_path(kinds_now, (0, 0), goals, people=people_now)
+                    if sp is not None:
+                        cand = (len(sp), ms, rel, f"Interact({label_noun} at {rel})")
+                        if best_cand is None or cand[0] < best_cand[0]:
+                            best_cand = cand
+                        continue
+            snapped = _snap(gmap, cur_seg, ms, walked)
+            if snapped is not None:
+                found = path_in_segment(gmap, cur_seg, cur_pos, snapped, walked, blocked_moves=seg_blocked)
+                if found is not None and found[1]:
+                    n_leg = project_route_next_leg(gmap, found[1], local_kinds=kinds_now, goal_rel=None)
+                    cand = (found[0], ms, rel, n_leg)
+                    if best_cand is None or cand[0] < best_cand[0]:
+                        best_cand = cand
+        if best_cand is None:
+            ms = min(matching_squares, key=lambda p: abs(p[0] - cur_pos[0]) + abs(p[1] - cur_pos[1]))
+            rel = (ms[0] - cur_pos[0], ms[1] - cur_pos[1])
+            return (
+                f"the subgoal also requires checking/inspecting the {label_noun} (at relative {rel}, area coordinate {ms}), "
+                f"which has not been interacted with yet"
+            )
+        dist, ms, rel, n_leg = best_cand
+        leg_hint = f" (next action: {n_leg})" if n_leg else ""
+        return (
+            f"the subgoal also requires checking/inspecting the {label_noun} at relative {rel} (area coordinate {ms}), "
+            f"which has not been interacted with yet{leg_hint} — interact with the {label_noun} before completing this subgoal"
+        )
+
+    def _unfinished_task_clauses_note(
+        self,
+        local_kinds: Optional[Dict[Tuple[int, int], str]] = None,
+    ) -> Optional[str]:
+        remaining_calls = max(0, self._max_steps - self._calls)
+        if remaining_calls < 2:
+            return None
+        if self._agent_state() != AgentState.FREE_ROAM or self._is_in_dialogue():
+            return None
+        gmap = self._global_map()
+        place = self._current_map_place()
+        if gmap is None or place is None or self._start_place is None:
+            return None
+        cur_seg, cur_pos = place
+        s_seg, s_pos = gmap.resolve(self._start_place[0], self._start_place[1])
+        if cur_seg != s_seg:
+            return None
+        task_text = self._task or ""
+        from execution.strategist.pokemon.global_map.routes import _snap, path_in_segment, walked_squares
+        from execution.strategist.pokemon.global_map.text import project_route_next_leg
+
+        walked = walked_squares(gmap, cur_seg)
+        seg_blocked = self._current_segment_blocked_moves()
+        kinds_now = local_kinds if local_kinds is not None else (self._current_local_kinds() or {})
+        people_now = self._people_now()
+        interacted_here: set = set()
+        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
+            try:
+                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
+                if r_seg == cur_seg:
+                    interacted_here.add(r_pos)
+            except Exception:  # noqa: BLE001
+                pass
+
+        # 1. If the task asks to talk to or battle people found inside, check if any untalked-to NPC in this area was skipped.
+        if re.search(
+            r"\b(?:talk(?:s|ed|ing)?|speak(?:s|ing)?|spoke|battl(?:e|es|ed|ing)|interact(?:s|ed|ing)?)\b[^.]*\b(?:person|people|anyone|occupants?|trainers?|chefs?|clerks?|residents?)\b",
+            task_text,
+            re.IGNORECASE,
+        ):
+            npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
+            if npc_reg is not None and hasattr(npc_reg, "map_people"):
+                try:
+                    marks = list(npc_reg.map_people(gmap, cur_seg))
+                except Exception:  # noqa: BLE001
+                    marks = []
+                talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"} | interacted_here
+                for tm in marks:
+                    if getattr(tm, "talked", "no") != "no":
+                        for esq in (getattr(tm, "earlier", None) or ()):
+                            talked_squares.add(esq)
+                is_indoor = (
+                    gmap.is_indoor_building_segment(cur_seg)
+                    if hasattr(gmap, "is_indoor_building_segment")
+                    else (gmap.info(cur_seg).kind == "building")
+                )
+                cap_reached = (
+                    is_indoor
+                    and len(talked_squares) >= 3
+                    and not gmap.frontier(cur_seg)
+                    and len(gmap.reachable_door_list(cur_seg)) <= 1
+                )
+                if not cap_reached:
+                    for m in marks:
+                        if getattr(m, "talked", "no") != "no":
+                            continue
+                        sq = m.square
+                        if any(abs(sq[0] - ts[0]) + abs(sq[1] - ts[1]) <= 1 for ts in talked_squares):
+                            continue
+                        rel_npc = (sq[0] - cur_pos[0], sq[1] - cur_pos[1])
+                        snapped = _snap(gmap, cur_seg, sq, walked)
+                        if snapped is not None:
+                            found = path_in_segment(gmap, cur_seg, cur_pos, snapped, walked, blocked_moves=seg_blocked)
+                            if found is not None and found[0] <= 15:
+                                return (
+                                    f"the task requires talking to or battling people found in this area, and an untalked-to person "
+                                    f"is still present at relative {rel_npc} (area coordinate {sq}) — talk to or battle them before finishing"
+                                )
+
+        # 2. If the task asks to inspect/check a specific object (e.g. trash can) or collect items, check if an uninspected target remains.
+        obj_note = self._unfinished_subgoal_interactable_object_note(
+            task_text, kinds_now, identified=self._identified, people=people_now
+        )
+        if obj_note is not None:
+            return obj_note
+
+        # 3. If the task asks to enter an unentered staircase or doorway in this area, check if an unentered door/staircase is already discovered and reachable.
+        if re.search(
+            r"\b(?:enter|take|step\s+onto|go\s+(?:up|down|into|through)|descend|ascend|climb)\b[^.]*\b(?:stair(?:s|case)?|door(?:way)?|ladder|exit)\b",
+            task_text,
+            re.IGNORECASE,
+        ):
+            unentered_doors = [
+                d for d in gmap.reachable_door_list(cur_seg)
+                if d.get("leads_to") is None and d.get("cells")
+            ]
+            for d in unentered_doors:
+                goal_cell = min(d["cells"], key=lambda g: abs(g[0] - cur_pos[0]) + abs(g[1] - cur_pos[1]))
+                rel_d = (goal_cell[0] - cur_pos[0], goal_cell[1] - cur_pos[1])
+                snapped = _snap(gmap, cur_seg, goal_cell, walked)
+                if snapped is not None:
+                    found = path_in_segment(gmap, cur_seg, cur_pos, snapped, walked, blocked_moves=seg_blocked)
+                    if found is not None and found[0] <= 20:
+                        return (
+                            f"the task requires entering an unentered staircase or doorway in this area, and an unentered doorway/staircase "
+                            f"is reachable at relative {rel_d} (area coordinate {goal_cell}) — enter it before finishing"
+                        )
+        return None
 
     def _fill_prompt(
         self,
@@ -2245,11 +2503,26 @@ class PokemonPlayThroughSupervisor(Supervisor):
             unreached_coord_note = self._unreached_explicit_coordinate_subgoal_note(
                 subgoal, after_kinds, subgoal_index=subgoal_index, reached_index=reached_index
             )
+            unfinished_obj_note = (
+                None
+                if unreached_coord_note
+                else self._unfinished_subgoal_interactable_object_note(
+                    subgoal,
+                    after_kinds,
+                    identified=after_identified,
+                    people=after_people,
+                )
+            )
             if unreached_coord_note:
                 complete = False
                 reached_index = subgoal_index
                 replan_needed = True
                 summary = f"{summary} [Note: {unreached_coord_note}.]"
+            elif unfinished_obj_note:
+                complete = False
+                reached_index = subgoal_index
+                replan_needed = False
+                summary = f"{summary} [Note: {unfinished_obj_note}.]"
             elif re.search(
                 r"\b(?:item(?:\s+ball)?|poke\s*ball|pick(?:ed|ing)?\s+up|collect(?:ed|ing)?)\b",
                 subgoal or "",
@@ -2886,6 +3159,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if local_kinds is None:
             local_kinds = self._current_local_kinds()
         unfinished_note = self._unfinished_room_exploration_note(self._task, local_kinds)
+        if unfinished_note is None:
+            unfinished_note = self._unfinished_task_clauses_note(local_kinds)
         if unfinished_note is None:
             unfinished_note = self._unfinished_corridor_traversal_note(
                 local_kinds,
