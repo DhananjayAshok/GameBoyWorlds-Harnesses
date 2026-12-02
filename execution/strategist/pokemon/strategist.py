@@ -765,6 +765,81 @@ def sanitize_stale_notepad_routes(
             flags=re.IGNORECASE,
         )
         text = re.sub(r"\bcuttable\s+tree\b", "fruit-bearing tree", text, flags=re.IGNORECASE)
+    elif has_live_cuttable and re.search(r"\b(?:cuttable|small\s+tree|small\s+bush|use\s+cut|cut\s+down\s+the\s+tree)\b", text, re.IGNORECASE):
+        from execution.strategist.pokemon.global_map.text import cuttable_obstacle_info
+
+        cut_items = cuttable_obstacle_info(gmap, blocked_moves=blocked_moves)
+        if cut_items:
+            primary = cut_items[0]
+            c_pos = primary["pos"]
+            cdx, cdy = primary["dx"], primary["dy"]
+            ba = primary["best_approach"]
+            a_cell = ba["cell"]
+            adx, ady = ba["dx"], ba["dy"]
+            face_dir = ba["face_dir"]
+            p_steps = ba["path_steps"]
+            p_moves = ba["path_moves"]
+            leg_note = f" [next on-screen leg: {ba['next_leg']}]" if ba.get("next_leg") else ""
+            route_note = f" (mapped route, {p_steps} moves: {p_moves}{leg_note})" if p_moves else ""
+            door_note = ""
+            if primary.get("unlocked_doors"):
+                ud = primary["unlocked_doors"][0]
+                door_note = f", blocking unentered door at ({ud['dx']}, {ud['dy']}) [area {ud['goal_cell']}]"
+            valid_coords = {c_pos, (cdx, cdy), a_cell, (adx, ady)}
+            for ap in primary.get("approaches", ()):
+                if not ap.get("suspect_unwalked_hedge"):
+                    valid_coords.add(ap["cell"])
+                    valid_coords.add((ap["dx"], ap["dy"]))
+            cut_lines: List[str] = []
+            for line in text.splitlines():
+                if re.search(r"\b(?:cuttable|small\s+tree|small\s+bush|use\s+cut|cut\s+down\s+the\s+tree)\b", line, re.IGNORECASE):
+                    coords_in_line = [
+                        (int(m.group(1)), int(m.group(2)))
+                        for m in re.finditer(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", line)
+                    ]
+                    bad_coords = [c for c in coords_in_line if c not in valid_coords]
+                    if bad_coords:
+                        m_step1 = re.match(r"^(\s*1\.\s+)(?:Walk|Stand|Go|Head|Follow)\b.*", line, re.IGNORECASE)
+                        if m_step1:
+                            if (px, py) == a_cell:
+                                line = (
+                                    f"{m_step1.group(1)}Stand at current tile (0, 0) [area {a_cell}] facing {face_dir} toward the "
+                                    f"cuttable tree/bush at ({cdx}, {cdy}) [area {c_pos}], open Start -> POKéMON -> select your Pokémon with CUT -> use CUT."
+                                )
+                            else:
+                                line = (
+                                    f"{m_step1.group(1)}Walk to the walkable approach tile at ({adx}, {ady}) [area {a_cell}] "
+                                    f"adjacent to the cuttable tree/bush at ({cdx}, {cdy}) [area {c_pos}]{route_note}, face {face_dir}, "
+                                    f"and use CUT from the POKéMON menu."
+                                )
+                        elif (
+                            re.match(r"^\s*2\.\s+.*", line)
+                            and re.search(r"\b(?:walk|route)\b", line, re.IGNORECASE)
+                            and not re.search(r"\b(?:start|pok[eé]mon\s+menu|use\s+cut)\b", line, re.IGNORECASE)
+                        ):
+                            line = (
+                                f"  2. Walk along the mapped route to ({adx}, {ady}) [area {a_cell}] "
+                                f"adjacent to the cuttable tree/bush at ({cdx}, {cdy}) [area {c_pos}]{route_note}."
+                            )
+                        elif re.match(r"^\s*2\.\s+Stand\s+at\b.*", line, re.IGNORECASE):
+                            line = (
+                                f"  2. Stand at ({adx}, {ady}) [area {a_cell}] facing {face_dir} toward the cuttable tree/bush "
+                                f"at ({cdx}, {cdy}) [area {c_pos}], open Start -> POKéMON -> use CUT to clear the tree."
+                            )
+                        elif re.search(r"\bNearest\s+unexplored\s+edge\b.*\btoward\s+the\s+small\s+tree\b", line, re.IGNORECASE):
+                            line = (
+                                f"  - Cuttable tree/bush in this area: relative ({cdx}, {cdy}) [area {c_pos}]{door_note}; "
+                                f"walkable approach tile at ({adx}, {ady}) [area {a_cell}] (face {face_dir} to use CUT){route_note}."
+                            )
+                        elif re.match(r"^\s*-\s*Latest\s*\(episode\s+\d+\b", line, re.IGNORECASE):
+                            line = re.sub(
+                                r"\b(?:small\s+(?:cuttable\s+)?tree\s+and\s+sign|sign\s+and\s+small\s+(?:cuttable\s+)?tree|small\s+(?:cuttable\s+)?tree)\b",
+                                "sign and bollards (no cuttable tree at this coordinate)",
+                                line,
+                                flags=re.IGNORECASE,
+                            )
+                cut_lines.append(line)
+            text = "\n".join(cut_lines)
     text = _reconcile_notepad_branches_with_global_map(text, gmap)
     return text
 
@@ -1897,15 +1972,37 @@ class PokemonStrategist:
     def _sanitize_episode_summary(self, summary: Optional[str]) -> Optional[str]:
         if not summary or not self.global_map.current:
             return summary
-        if "cuttable tree" not in summary.lower():
+        low = summary.lower()
+        if "cuttable tree" not in low and "small tree" not in low:
             return summary
         has_live_cuttable = any(
             "interactable object" in getattr(c, "tags", ())
             for c in self.global_map.current.values()
             if getattr(c, "kind", None) == "blocked"
         )
-        if not has_live_cuttable:
+        if not has_live_cuttable and "cuttable tree" in low:
             return re.sub(r"\bcuttable\s+tree\b", "fruit-bearing tree", summary, flags=re.IGNORECASE)
+        if has_live_cuttable and re.search(r"\b(?:arriving|reached|at|to)\b.*\b(?:small\s+(?:cuttable\s+)?tree|cuttable\s+tree)\b", summary, re.IGNORECASE):
+            from execution.strategist.pokemon.global_map.text import cuttable_obstacle_info
+
+            cut_items = cuttable_obstacle_info(self.global_map, blocked_moves=self._current_segment_blocked_moves())
+            if cut_items:
+                primary = cut_items[0]
+                valid_coords = {primary["pos"], (primary["dx"], primary["dy"])}
+                for ap in primary.get("approaches", ()):
+                    if not ap.get("suspect_unwalked_hedge"):
+                        valid_coords.add(ap["cell"])
+                        valid_coords.add((ap["dx"], ap["dy"]))
+                m_to = re.search(r"\b(?:to|at)\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", summary, re.IGNORECASE)
+                if m_to:
+                    c_mentioned = (int(m_to.group(1)), int(m_to.group(2)))
+                    if c_mentioned not in valid_coords:
+                        return re.sub(
+                            r"\b(?:small\s+(?:cuttable\s+)?tree\s+and\s+sign|sign\s+and\s+small\s+(?:cuttable\s+)?tree|small\s+(?:cuttable\s+)?tree|cuttable\s+tree)\b",
+                            "sign and bollards (no cuttable tree at this coordinate)",
+                            summary,
+                            flags=re.IGNORECASE,
+                        )
         return summary
 
     def _recent_block(self) -> str:
@@ -3630,6 +3727,34 @@ class PokemonStrategist:
                     f"to the remaining people inside."
                 )
                 notepad_text = f"{notepad_text}\n{g_note}".strip() if notepad_text else g_note
+        if self.global_map.current and subtree is not None:
+            g_desc_full = f"{subtree.root.description or ''} {subtree.root.details or ''} {notepad_text}".lower()
+            if any(k in g_desc_full for k in ("cuttable", "small tree", "small bush", "use cut", "hm01")):
+                from execution.strategist.pokemon.global_map.text import cuttable_obstacle_info
+
+                cut_items = cuttable_obstacle_info(self.global_map, blocked_moves=self._current_segment_blocked_moves())
+                if cut_items:
+                    cit = cut_items[0]
+                    ba = cit["best_approach"]
+                    leg_note = f" [next on-screen leg: {ba['next_leg']}]" if ba.get("next_leg") else ""
+                    r_note = (
+                        f" (mapped route, {ba['path_steps']} moves: {ba['path_moves']}{leg_note})"
+                        if ba.get("path_moves")
+                        else " (you are currently standing on this approach tile)"
+                        if ba.get("steps") == 0
+                        else ""
+                    )
+                    d_note = ""
+                    if cit.get("unlocked_doors"):
+                        ud = cit["unlocked_doors"][0]
+                        d_note = f" (blocking unentered door at ({ud['dx']}, {ud['dy']}) [area {ud['goal_cell']}]{ud.get('cues') or ''})"
+                    c_note = (
+                        f"- Verified cuttable tree/bush target in this area: The cuttable tree/bush is at relative "
+                        f"({cit['dx']}, {cit['dy']}) [area {cit['pos']}]{d_note}. To clear it, walk to the walkable "
+                        f"approach tile at ({ba['dx']}, {ba['dy']}) [area {ba['cell']}]{r_note}, face {ba['face_dir']}, "
+                        f"and open Start -> POKéMON to use CUT."
+                    )
+                    notepad_text = f"{notepad_text}\n{c_note}".strip() if notepad_text else c_note
         goal_text = frontier_text(self.goals)
         if self.global_map.current:
             goal_text = sanitize_unentered_indoor_door_coords_in_text(goal_text, self.global_map)

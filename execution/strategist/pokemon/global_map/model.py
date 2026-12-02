@@ -392,6 +392,32 @@ class GlobalMap(StrategistArtifact):
             return "Gym sign"
         return None
 
+    def door_facility_facade_label(self, segment: Optional[int], door_cells: Sequence[Cell]) -> Optional[str]:
+        lookup = getattr(self, "_tile_lookup", None)
+        if not lookup or not door_cells:
+            return None
+        si = self.segment if segment is None else segment
+        si = self.resolve(si, (0, 0))[0]
+        seg = self.segments[si] if 0 <= si < len(self.segments) else {}
+        if not seg:
+            return None
+        for dc in door_cells:
+            for ox in range(-3, 4):
+                for oy in range(0, 3):
+                    if (ox, oy) == (0, 0):
+                        continue
+                    c = seg.get((dc[0] + ox, dc[1] + oy))
+                    if c is None or c.kind != BLOCKED or not c.hashes:
+                        continue
+                    for h in c.hashes:
+                        t = lookup.get(h) if h else None
+                        desc = (getattr(t, "description", "") or "").lower()
+                        if "gym" in desc and any(
+                            w in desc for w in ("building", "sign", "roof", "wall", "exterior", "facade")
+                        ):
+                            return "Gym sign"
+        return None
+
     GUARD_REFUSAL_DIALOGUE_PATTERN = re.compile(
         r"\b(?:"
         r"off[-\s]+limits"

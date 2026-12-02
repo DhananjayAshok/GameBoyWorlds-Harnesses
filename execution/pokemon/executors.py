@@ -10289,7 +10289,26 @@ Press: <one of up, down, left, right, confirm, back>
                             f"{press} (used on party Pokemon, settled healing/effect text, and returned to item menu — press back to close the item and Start menus)"
                         )
                 elif was_party_menu:
-                    self.press_outcomes[-1] = f"{press} (settled party text)"
+                    if (
+                        is_party_menu_screen(after_settle)
+                        and re.search(
+                            r"\b(?:use\s+cut|select\s+cut|clear\s+the\s+(?:small\s+)?(?:tree|bush)|cut\s+down|chop\s+down)\b",
+                            self._task or "",
+                            re.IGNORECASE,
+                        )
+                        and not self._task_wants_move_teaching()
+                    ):
+                        self.press_outcomes[-1] = (
+                            f"{press} (field move failed with 'There isn't anything to CUT!' and returned to party screen — press back to close the party and Start menus)"
+                        )
+                        self._auto_close_completed_overworld_menu()
+                        if self._last_terminated:
+                            return self._finish(MENU_TERMINATED, "terminated")
+                        if self._last_truncated:
+                            return self._finish(MENU_TRUNCATED, "truncated")
+                        after_settle = self._get_state()["core"]["current_frame"]
+                    else:
+                        self.press_outcomes[-1] = f"{press} (settled party text)"
                 elif was_quantity_box and self._shop_purchases:
                     last_nm, last_qty, last_cost = self._shop_purchases[-1]
                     rem_m = self._last_shop_money if self._last_shop_money is not None else 0

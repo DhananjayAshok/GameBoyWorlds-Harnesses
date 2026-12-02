@@ -1526,6 +1526,55 @@ class PokemonPlayThroughSupervisor(Supervisor):
             re.IGNORECASE,
         )
         if not m_obj:
+            if (
+                re.search(
+                    r"\b(?:small\s+(?:cuttable\s+)?(?:tree|bush)|cuttable\s+(?:tree|bush)|cut\s+bush)\b",
+                    subgoal,
+                    re.IGNORECASE,
+                )
+                and not self._is_move_teaching_subgoal(subgoal)
+                and not re.search(
+                    r"\b(?:used\s+cut|cut\s+down|chopped\s+down|cleared\s+the\s+(?:small\s+)?(?:tree|bush)|entered\s+the)\b",
+                    subgoal,
+                    re.IGNORECASE,
+                )
+            ):
+                from execution.strategist.pokemon.global_map.text import cuttable_obstacle_info, is_cuttable_obstacle_cell
+
+                gmap_c = self._global_map()
+                place_c = self._current_map_place()
+                if gmap_c is not None and place_c is not None:
+                    cur_seg_c, cur_pos_c = place_c
+                    ident_c = identified if identified is not None else (self._identified or {})
+                    adj_cuttable = any(
+                        is_cuttable_obstacle_cell(gmap_c, cur_seg_c, (cur_pos_c[0] + ox, cur_pos_c[1] + oy))
+                        for ox, oy in DIRECTIONS.values()
+                    ) or any(
+                        isinstance(k, tuple)
+                        and len(k) >= 2
+                        and abs(k[0]) + abs(k[1]) == 1
+                        and getattr(inf, "tag", None) == "interactable object"
+                        and re.search(r"\b(?:cuttable|tree|bush|shrub|sapling)\b", str(getattr(inf, "description", "") or ""), re.IGNORECASE)
+                        for k, inf in (ident_c or {}).items()
+                    )
+                    if not adj_cuttable:
+                        cut_items_now = cuttable_obstacle_info(
+                            gmap_c,
+                            local_kinds=local_kinds,
+                            blocked_moves=self._current_segment_blocked_moves(),
+                            segment=cur_seg_c,
+                        )
+                        if cut_items_now:
+                            cit = cut_items_now[0]
+                            ba = cit["best_approach"]
+                            leg_h = f" (next action: {ba['next_leg']})" if ba.get("next_leg") else ""
+                            return (
+                                f"there is no cuttable tree or bush adjacent to the player's current position {cur_pos_c} "
+                                f"(adjacent tiles here are non-cuttable obstacles/signs); the actual cuttable tree/bush is "
+                                f"at relative ({cit['dx']}, {cit['dy']}) [area {cit['pos']}], with walkable approach tile at "
+                                f"relative ({ba['dx']}, {ba['dy']}) [area {ba['cell']}] (face {ba['face_dir']}){leg_h} — "
+                                f"walk to ({ba['dx']}, {ba['dy']}) before using CUT"
+                            )
             return None
         raw_obj = (m_obj.group(1) or m_obj.group(2) or "").strip().lower()
         gmap = self._global_map()
@@ -5222,6 +5271,48 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if n_leg and n_leg.startswith("MoveOff("):
                     candidates.append((cand_prio, len(found[1]), n_leg[len("MoveOff("):-1]))
 
+        wants_cut_tree_target = bool(
+            re.search(
+                r"\b(?:cuttable|small\s+tree|small\s+bush|cut\s+bush|use\s+cut|clear\s+the\s+(?:small\s+)?(?:tree|bush)|chop\s+down)\b",
+                subgoal_and_task or combined,
+                re.IGNORECASE,
+            )
+        )
+        if wants_cut_tree_target and 0 <= a_seg < len(gmap.segments):
+            from execution.strategist.pokemon.global_map.text import cuttable_obstacle_info
+
+            prev_seg_c, prev_pos_c = getattr(gmap, "segment", a_seg), getattr(gmap, "pos", a_pos)
+            try:
+                gmap.segment = a_seg
+                gmap.pos = a_pos
+                cut_items_c = cuttable_obstacle_info(gmap, local_kinds=after_kinds, blocked_moves=seg_blocked, segment=a_seg)
+            except Exception:  # noqa: BLE001
+                cut_items_c = []
+            finally:
+                gmap.segment = prev_seg_c
+                gmap.pos = prev_pos_c
+            for c_it in cut_items_c:
+                c_pos = c_it.get("pos")
+                ba = c_it.get("best_approach") or {}
+                a_cell = ba.get("cell")
+                if c_pos is None or a_cell is None:
+                    continue
+                cdx, cdy = c_pos[0] - a_pos[0], c_pos[1] - a_pos[1]
+                adx, ady = a_cell[0] - a_pos[0], a_cell[1] - a_pos[1]
+                p_steps_c = ba.get("path_steps")
+                c_prio = 0 if c_it.get("unlocked_doors") else 1
+                if (adx, ady) == (0, 0) or (
+                    in_bounds((cdx, cdy))
+                    and in_bounds((adx, ady))
+                    and after_kinds.get((adx, ady)) == WALKABLE
+                    and shortest_path(after_kinds, (0, 0), [(adx, ady)], people=after_people) is not None
+                ):
+                    best_reached_priority = min(best_reached_priority, c_prio)
+                    continue
+                n_leg_c = ba.get("next_leg") or ""
+                if n_leg_c.startswith("MoveOff(") and p_steps_c is not None:
+                    candidates.append((c_prio, int(p_steps_c), n_leg_c[len("MoveOff("):-1]))
+
         cur_is_portal_sg = self._is_portal_entry_subgoal(active_sg_str)
         wants_walkway_crossing = bool(
             re.search(
@@ -5963,8 +6054,16 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if (not subgoal_dirs or turn_dir in subgoal_dirs) and len(turn_runs) == 1:
                     best_target = self._best_open_edge_target(turn_dir, after_kinds)
                     if best_target is not None:
-                        next_dir = turn_dir
-                        mapped_next_arg = f"{turn_dir} via {best_target}"
+                        opp_dx, opp_dy = DIRECTIONS[opposite_dir]
+                        reverses_axis = (
+                            (opp_dx > 0 and best_target[0] > 0)
+                            or (opp_dx < 0 and best_target[0] < 0)
+                            or (opp_dy > 0 and best_target[1] > 0)
+                            or (opp_dy < 0 and best_target[1] < 0)
+                        )
+                        if not reverses_axis:
+                            next_dir = turn_dir
+                            mapped_next_arg = f"{turn_dir} via {best_target}"
 
         if mapped_next_arg is None or next_dir is None:
             return None

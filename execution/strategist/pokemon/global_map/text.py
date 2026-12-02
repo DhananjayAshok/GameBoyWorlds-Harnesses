@@ -735,6 +735,10 @@ def _unentered_door_cues(
             cues.append(f"adjacent {facility_label} at ({nearest[0] - px}, {nearest[1] - py})")
         else:
             cues.append(f"adjacent signpost at ({nearest[0] - px}, {nearest[1] - py})")
+    elif hasattr(gmap, "door_facility_facade_label"):
+        facade_label = gmap.door_facility_facade_label(gmap.segment, door_cells)
+        if facade_label:
+            cues.append(f"adjacent {facade_label}")
     if unmapped_above:
         cues.append("upper roof/facade above doorway not yet seen")
     return ("; " + "; ".join(cues)) if cues else ""
@@ -884,11 +888,23 @@ def door_lines(
         )
         cues = _unentered_door_cues(gmap, door["cells"], ctx=ctx) if leads_to is None else ""
         tier = _door_priority_tier(gmap, leads_to, door["cells"], cues, ctx, gmap.segment)
-        doors.append((tier, abs(dx) + abs(dy), dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, door["cells"], goal_cell))
+        doors.append((tier, abs(dx) + abs(dy), dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, door["cells"], goal_cell, None))
+    cut_items = cuttable_obstacle_info(gmap, local_kinds=local_kinds, blocked_moves=blocked_moves)
+    seen_door_goals = {d[12] for d in doors}
+    for cit in cut_items:
+        for ud in cit.get("unlocked_doors", ()):
+            goal_cell = ud["goal_cell"]
+            if goal_cell in seen_door_goals:
+                continue
+            seen_door_goals.add(goal_cell)
+            dx, dy = ud["dx"], ud["dy"]
+            cues = ud.get("cues") or ""
+            tier = _door_priority_tier(gmap, None, ud["cells"], cues, ctx, gmap.segment)
+            doors.append((tier, abs(dx) + abs(dy), dx, dy, None, None, None, None, False, None, cues, ud["cells"], goal_cell, cit))
     if not doors:
         return []
     lines = ["Doors and stairs in this area (x = steps to the right, y = steps up, measured from you):"]
-    for _tier, steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, d_cells, goal_cell in sorted(doors, key=lambda d: d[:4])[:MAX_DOOR_LINES]:
+    for _tier, steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, d_cells, goal_cell, cut_gate in sorted(doors, key=lambda d: d[:4])[:MAX_DOOR_LINES]:
         behind = (_leads_to_description(gmap, leads_to, door_cells=d_cells)
                   if leads_to is not None else f"NOT entered yet{cues}")
         leg_note = f" [next on-screen leg: {next_leg}]" if next_leg else ""
@@ -916,6 +932,20 @@ def door_lines(
                 d, edge_cell = leave_edge
                 parts.append(f"shortest route around mapped obstacles leaves screen {d} via {edge_cell}")
             route_suffix = " (" + "; ".join(parts) + ")"
+        elif cut_gate is not None:
+            ba = cut_gate["best_approach"]
+            a_leg_note = f" [next on-screen leg: {ba['next_leg']}]" if ba.get("next_leg") else ""
+            a_route = (
+                f"; mapped route to approach tile ({ba['dx']}, {ba['dy']}) [area ({ba['cell'][0]}, {ba['cell'][1]})], "
+                f"{ba['path_steps']} moves: {ba['path_moves']}{a_leg_note}"
+                if ba.get("path_moves")
+                else (f"; currently standing at approach tile (0, 0) [area ({ba['cell'][0]}, {ba['cell'][1]})]" if ba.get("steps") == 0 else "")
+            )
+            route_suffix = (
+                f" (gated behind cuttable tree/bush at ({cut_gate['dx']}, {cut_gate['dy']}) "
+                f"[area ({cut_gate['pos'][0]}, {cut_gate['pos'][1]})] — stand at ({ba['dx']}, {ba['dy']}) "
+                f"[area ({ba['cell'][0]}, {ba['cell'][1]})] facing {ba['face_dir']} and use CUT from the POKéMON menu{a_route})"
+            )
         elif on_screen_blocked:
             route_suffix = " (separated by obstacle barrier on current screen — no direct mapped path yet)"
         else:
@@ -1080,4 +1110,256 @@ def elsewhere_lines(gmap: GlobalMap, groups: List[Dict[str, Any]]) -> List[str]:
             continue
         lines.append(f"{i}. " + "; ".join(areas) + ".")
         lines.append("   " + render_plan(gmap, [g["target"]], g["plan"]).splitlines()[-1])
+    return lines
+
+
+_CUTTABLE_TREE_DESC_RE = __import__("re").compile(r"\b(?:cuttable|tree|bush|shrub|sapling)\b", __import__("re").IGNORECASE)
+_NON_GROUND_APPROACH_DESC_RE = __import__("re").compile(r"\b(?:hedge|fence|wall|tree|bush|barrier)\b", __import__("re").IGNORECASE)
+
+
+def is_cuttable_obstacle_cell(
+    gmap: GlobalMap,
+    segment: int,
+    cell: Cell,
+    mc: Optional[MapCell] = None,
+) -> bool:
+    seg = gmap.segments[segment] if 0 <= segment < len(gmap.segments) else {}
+    c = seg.get(cell) if mc is None else mc
+    if c is None or c.kind != BLOCKED:
+        return False
+    tags = set(c.tags or ())
+    if "interactable object" not in tags or bool(tags & {"npc", "item", "sign"}):
+        return False
+    lookup = getattr(gmap, "_tile_lookup", None) or {}
+    if lookup and c.hashes:
+        descs = [
+            str(getattr(lookup.get(h), "description", "") or "")
+            for h in c.hashes
+            if h and h in lookup
+        ]
+        if any(_CUTTABLE_TREE_DESC_RE.search(d) for d in descs):
+            return True
+        if descs:
+            return False
+    return gmap.info(segment).kind == "outdoors" and "obstacle" not in tags
+
+
+def cuttable_obstacle_info(
+    gmap: GlobalMap,
+    local_kinds: Optional[Dict[Cell, str]] = None,
+    blocked_moves: Optional[Dict[Cell, Iterable[str]]] = None,
+    segment: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    from collections import deque
+    from execution.perception.pokemon.navigation import in_bounds, shortest_path
+    from .model import DIRECTIONS
+    from .routes import compress_moves, path_in_segment, walked_squares
+
+    if not gmap.segments:
+        return []
+    si = gmap.segment if segment is None else segment
+    si = gmap.resolve(si, (0, 0))[0]
+    seg = gmap.segments[si] if 0 <= si < len(gmap.segments) else {}
+    if not seg:
+        return []
+    cur_seg, (px, py) = (
+        gmap.resolve(gmap.segment, gmap.pos)
+        if getattr(gmap, "pos", None) is not None
+        else (si, (0, 0))
+    )
+    if cur_seg != si:
+        px, py = (0, 0)
+    cuttable_cells = [
+        pos for pos, mc in sorted(seg.items())
+        if is_cuttable_obstacle_cell(gmap, si, pos, mc)
+    ]
+    if not cuttable_cells:
+        return []
+    reach = gmap.reachable_cells(si)
+    walked = walked_squares(gmap, si)
+    visits = gmap.visits[si] if 0 <= si < len(getattr(gmap, "visits", ())) else {}
+    eff_moves = (
+        gmap.segment_blocked_moves(si, blocked_moves)
+        if hasattr(gmap, "segment_blocked_moves")
+        else (blocked_moves or {})
+    )
+    blocked_targets = blocked_target_cells(gmap, si, eff_moves)
+    lookup = getattr(gmap, "_tile_lookup", None) or {}
+    cuttable_set = set(cuttable_cells)
+    all_doors = gmap.door_list(si)
+    reach_door_keys = {tuple(d["cells"]) for d in gmap.reachable_door_list(si, reach)}
+    unreachable_unentered = [
+        d for d in all_doors
+        if tuple(d["cells"]) not in reach_door_keys and d.get("leads_to") is None and d.get("cells")
+    ]
+    ctx = _outdoor_town_door_context(gmap, si, doors=all_doors)
+
+    items: List[Dict[str, Any]] = []
+    for c_pos in cuttable_cells:
+        approaches: List[Dict[str, Any]] = []
+        for face_dir, (ox, oy) in (("down", (0, 1)), ("up", (0, -1)), ("right", (-1, 0)), ("left", (1, 0))):
+            nb = (c_pos[0] + ox, c_pos[1] + oy)
+            if nb in blocked_targets:
+                continue
+            nb_c = seg.get(nb)
+            if nb_c is None or nb_c.kind != WALKABLE or (reach and nb not in reach):
+                continue
+            adx, ady = nb[0] - px, nb[1] - py
+            if cur_seg == si and local_kinds is not None and in_bounds((adx, ady)):
+                if local_kinds.get((adx, ady)) != WALKABLE:
+                    continue
+                if (adx, ady) != (0, 0) and shortest_path(local_kinds, (0, 0), [(adx, ady)]) is None:
+                    continue
+            found = (
+                path_in_segment(gmap, si, (px, py), nb, walked, blocked_moves=eff_moves)
+                if nb != (px, py)
+                else (0, [])
+            )
+            p_steps = len(found[1]) if (found is not None and found[1]) else (0 if nb == (px, py) else None)
+            p_moves = compress_moves(found[1]) if (found is not None and found[1]) else None
+            next_leg = (
+                project_route_next_leg(
+                    gmap,
+                    found[1],
+                    local_kinds=local_kinds if cur_seg == si else None,
+                    goal_rel=(adx, ady),
+                )
+                if (found is not None and found[1])
+                else None
+            )
+            is_walked = visits.get(nb, 0) > 0 or (cur_seg == si and nb == (px, py))
+            w_nbrs = sum(
+                1 for nx_o, ny_o in DIRECTIONS.values()
+                if seg.get((nb[0] + nx_o, nb[1] + ny_o)) is not None
+                and seg[(nb[0] + nx_o, nb[1] + ny_o)].kind == WALKABLE
+            )
+            nb_descs = [
+                str(getattr(lookup.get(h), "description", "") or "")
+                for h in (nb_c.hashes or ())
+                if h and h in lookup
+            ]
+            suspect_unwalked_hedge = (
+                not is_walked
+                and w_nbrs <= 1
+                and any(_NON_GROUND_APPROACH_DESC_RE.search(d) for d in nb_descs)
+            )
+            approaches.append({
+                "cell": nb,
+                "dx": adx,
+                "dy": ady,
+                "steps": abs(adx) + abs(ady),
+                "face_dir": face_dir,
+                "is_walked": is_walked,
+                "w_nbrs": w_nbrs,
+                "suspect_unwalked_hedge": suspect_unwalked_hedge,
+                "path_steps": p_steps,
+                "path_moves": p_moves,
+                "next_leg": next_leg,
+            })
+        if not approaches:
+            continue
+        approaches.sort(key=lambda a: (
+            a["path_steps"] is None,
+            a["suspect_unwalked_hedge"],
+            not a["is_walked"] and a["w_nbrs"] <= 1,
+            a["path_steps"] if a["path_steps"] is not None else a["steps"],
+            a["steps"],
+        ))
+        unlocked_doors: List[Dict[str, Any]] = []
+        if unreachable_unentered:
+            q = deque([(c_pos, 0)])
+            seen_bfs = {c_pos}
+            while q:
+                cur, dist = q.popleft()
+                if dist > 20:
+                    continue
+                for dx_b, dy_b in DIRECTIONS.values():
+                    nb = (cur[0] + dx_b, cur[1] + dy_b)
+                    if nb in seen_bfs or nb in blocked_targets:
+                        continue
+                    mc_nb = seg.get(nb)
+                    if mc_nb is not None and (
+                        mc_nb.kind == WALKABLE or nb in cuttable_set or is_door(mc_nb)
+                    ):
+                        seen_bfs.add(nb)
+                        q.append((nb, dist + 1))
+                    elif mc_nb is None and dist < 8:
+                        seen_bfs.add(nb)
+                        q.append((nb, dist + 1))
+            for ud in unreachable_unentered:
+                if any(
+                    dc in seen_bfs
+                    or any((dc[0] + dx_d, dc[1] + dy_d) in seen_bfs for dx_d, dy_d in DIRECTIONS.values())
+                    for dc in ud["cells"]
+                ):
+                    goal_cell = min(ud["cells"], key=lambda g: abs(g[0] - px) + abs(g[1] - py))
+                    ddx, ddy = goal_cell[0] - px, goal_cell[1] - py
+                    cues = _unentered_door_cues(gmap, ud["cells"], ctx=ctx)
+                    unlocked_doors.append({
+                        "cells": list(ud["cells"]),
+                        "goal_cell": goal_cell,
+                        "dx": ddx,
+                        "dy": ddy,
+                        "steps": abs(ddx) + abs(ddy),
+                        "sector": sector(ddx, ddy) if (ddx or ddy) else "here",
+                        "cues": cues,
+                    })
+        cdx, cdy = c_pos[0] - px, c_pos[1] - py
+        csteps = abs(cdx) + abs(cdy)
+        best_a = approaches[0]
+        items.append({
+            "pos": c_pos,
+            "dx": cdx,
+            "dy": cdy,
+            "steps": csteps,
+            "sector": sector(cdx, cdy) if csteps else "here",
+            "best_approach": best_a,
+            "approaches": approaches,
+            "unlocked_doors": unlocked_doors,
+        })
+    items.sort(key=lambda it: (
+        not bool(it["unlocked_doors"]),
+        it["best_approach"]["path_steps"] is None,
+        it["best_approach"]["path_steps"] if it["best_approach"]["path_steps"] is not None else it["steps"],
+        it["steps"],
+    ))
+    return items
+
+
+def cuttable_obstacle_lines(
+    gmap: GlobalMap,
+    local_kinds: Optional[Dict[Cell, str]] = None,
+    blocked_moves: Optional[Dict[Cell, Iterable[str]]] = None,
+) -> List[str]:
+    items = cuttable_obstacle_info(gmap, local_kinds=local_kinds, blocked_moves=blocked_moves)
+    if not items:
+        return []
+    lines = [
+        "Cuttable trees/bushes in this area (x = steps to the right, y = steps up, measured from you):"
+    ]
+    for it in items[:4]:
+        cx, cy = it["pos"]
+        ba = it["best_approach"]
+        ax, ay = ba["cell"]
+        leg_note = f" [next on-screen leg: {ba['next_leg']}]" if ba.get("next_leg") else ""
+        if ba.get("path_moves"):
+            route_note = f" (mapped route to approach tile ({ba['dx']}, {ba['dy']}), {ba['path_steps']} moves: {ba['path_moves']}{leg_note})"
+        elif ba.get("steps") == 0:
+            route_note = " (you are currently standing on this approach tile)"
+        else:
+            route_note = ""
+        unlock_note = ""
+        if it.get("unlocked_doors"):
+            ud = it["unlocked_doors"][0]
+            ugx, ugy = ud["goal_cell"]
+            unlock_note = (
+                f", blocking unentered door/stairs at ({ud['dx']}, {ud['dy']}) "
+                f"[area ({ugx}, {ugy})]{ud.get('cues') or ''}"
+            )
+        lines.append(
+            f"- ({it['dx']}, {it['dy']}) [area ({cx}, {cy})], {it['steps']} steps {it['sector']}: "
+            f"cuttable tree/bush{unlock_note} — walkable approach tile at ({ba['dx']}, {ba['dy']}) "
+            f"[area ({ax}, {ay})] (stand at ({ba['dx']}, {ba['dy']}) facing {ba['face_dir']} and use CUT "
+            f"from the POKéMON menu){route_note}"
+        )
     return lines

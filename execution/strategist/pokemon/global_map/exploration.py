@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 from .routes import _snap, compress_moves, path_in_segment, plan_route, walked_squares
 from .text import (LEGEND, _door_priority_tier, _mapped_paths_from_start, _obstacle_detour_info,
                    _outdoor_town_door_context, _unentered_door_cues, ascii_window, blocked_moves_lines,
-                   door_lines, elsewhere_lines, frontier_targets, project_route_next_leg, route_lines, sector,
-                   traversed_walkway_lines)
+                   cuttable_obstacle_lines, door_lines, elsewhere_lines, frontier_targets, project_route_next_leg,
+                   route_lines, sector, traversed_walkway_lines)
 
 if TYPE_CHECKING:
     from .model import Cell, GlobalMap
@@ -62,6 +62,7 @@ def explore_text(
     here, lines = gmap.area_label(gmap.segment), []
     lines += blocked_moves_lines(gmap, blocked_moves)
     lines += traversed_walkway_lines(gmap, local_kinds, blocked_moves=blocked_moves)
+    lines += cuttable_obstacle_lines(gmap, local_kinds, blocked_moves=blocked_moves)
     edge = len(gmap.frontier())
     doors = gmap.reachable_door_list()
     unentered = sum(door["leads_to"] is None for door in doors)
@@ -251,6 +252,7 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
     ]
     lines += blocked_moves_lines(gmap, blocked_moves)
     lines += traversed_walkway_lines(gmap, local_kinds, blocked_moves=blocked_moves)
+    lines += cuttable_obstacle_lines(gmap, local_kinds, blocked_moves=blocked_moves)
     lines += door_lines(gmap, local_kinds, blocked_moves=blocked_moves)
     lines += route_lines(gmap)
     if targets:
