@@ -793,10 +793,14 @@ class GlobalMap(StrategistArtifact):
         for si in range(len(self.segments)):
             self._heal_drift_swaths(si)
         self._heal_aliased_merged_doors()
+        self._heal_subcell_merged_overwrites()
         for si in range(len(self.segments)):
             self._heal_visited_ground(si)
         self._heal_aliased_merged_doors()
         self._clean_warps()
+        for k in ("_refresh_seg_sigs", "_refresh_known_hashes", "_refresh_global_sig", "_consolidate_sig"):
+            self.__dict__.pop(k, None)
+        self._invalidate_query_caches()
 
     def _sanitize_cross_floor_corridor_grafts(self) -> int:
         changed = 0
@@ -2734,6 +2738,14 @@ class GlobalMap(StrategistArtifact):
                     or (old.kind == WALKABLE and "obstacle" not in (old.tags or ()) and not is_door(old))
                 ):
                     self._learn_walkable(old)
+                if (
+                    old.kind == BLOCKED
+                    and g not in seg_blocked
+                    and not is_door(old)
+                    and self._is_traversed_dark_walkway_cell(self.segment, g, old)
+                ):
+                    old.kind = WALKABLE
+                    old.tags = ("ground",)
                 continue
             if (x, y) == (0, 1):
                 if kind == WALKABLE:
@@ -3978,6 +3990,36 @@ class GlobalMap(StrategistArtifact):
         if self.segment == target and self.pos != target_pos:
             self.pos = target_pos
 
+    def _heal_subcell_merged_overwrites(self) -> int:
+        healed = 0
+        for si, seg_t in enumerate(self.segments):
+            if not seg_t or si in self.merged_into:
+                continue
+            by_ls: Dict[int, List[Tuple[Cell, MapCell, Tuple[Any, ...]]]] = {}
+            for g, c in seg_t.items():
+                pr = getattr(c, "prior", None)
+                if pr is not None and len(pr) >= 6 and c.first_seen == c.last_seen and int(pr[4]) < c.first_seen:
+                    by_ls.setdefault(c.last_seen, []).append((g, c, pr))
+            for t_cand, items in by_ls.items():
+                if len(items) < 20:
+                    continue
+                matches_pr = sum(1 for _, c, pr in items if _cells_match(c.hashes, c.pixels, MapCell(*pr[:6])))
+                if matches_pr < 0.25 * len(items):
+                    for g, _c, pr in items:
+                        seg_t[g] = MapCell(*pr[:6])
+                        healed += 1
+                    for g, c in list(seg_t.items()):
+                        if (
+                            c.first_seen == t_cand
+                            and c.last_seen == t_cand
+                            and getattr(c, "prior", None) is None
+                            and self.visits[si].get(g, 0) == 0
+                        ):
+                            seg_t.pop(g, None)
+        if healed:
+            self._invalidate_query_caches()
+        return healed
+
     def _merge(self, source: int, target: int, offset: Cell) -> None:
         dx, dy = offset
         src, dst = self.segments[source], self.segments[target]
@@ -3985,14 +4027,39 @@ class GlobalMap(StrategistArtifact):
             self.blocked_cells.append(set())
         while len(self.blocked_moves) <= max(source, target):
             self.blocked_moves.append({})
+        reg_ov = self.overlap(source, target)
+        is_subcell_source = (
+            len(src) <= 95
+            and len(self.visits[source]) <= 1
+            and (reg_ov is None or reg_ov.get("matches", 0) < 15)
+        )
         for (x, y), c in src.items():
             g = (x + dx, y + dy)
             old = dst.get(g)
+            if is_subcell_source and old is not None and old.kind not in (OCCUPIED, UNKNOWN):
+                continue
             if old is not None and (is_door(old) or old.kind != OCCUPIED) and (
                 c.kind in (OCCUPIED, UNKNOWN) or not c.tags or "player" in c.tags
             ):
                 continue
-            if old is None or old.kind in (OCCUPIED, UNKNOWN) or c.last_seen >= old.last_seen:
+            if (
+                old is not None
+                and old.kind == WALKABLE
+                and self.visits[target].get(g, 0) > 0
+                and c.kind == BLOCKED
+                and self.visits[source].get((x, y), 0) == 0
+                and self._is_traversed_dark_walkway_cell(target, g, old)
+            ):
+                continue
+            promote_visited_dark = (
+                old is not None
+                and old.kind == BLOCKED
+                and self.visits[target].get(g, 0) == 0
+                and c.kind == WALKABLE
+                and self.visits[source].get((x, y), 0) > 0
+                and self._is_traversed_dark_walkway_cell(source, (x, y), c)
+            )
+            if old is None or old.kind in (OCCUPIED, UNKNOWN) or c.last_seen >= old.last_seen or promote_visited_dark:
                 if (
                     old is not None
                     and old.kind not in (OCCUPIED, UNKNOWN)
@@ -4045,6 +4112,7 @@ class GlobalMap(StrategistArtifact):
         if self.segment == source:
             self.segment, self.pos = target, (self.pos[0] + dx, self.pos[1] + dy)
         self._clean_warps()
+        self._heal_visited_ground(target)
         self.stats["merged"] += 1
 
     def _clean_warps(self) -> None:
@@ -4805,7 +4873,7 @@ class GlobalMap(StrategistArtifact):
     def _warp_anchored_overlap(self, source: int, target: int) -> Optional[Dict[str, Any]]:
         src_seg = self.segments[source] if 0 <= source < len(self.segments) else {}
         dst_seg = self.segments[target] if 0 <= target < len(self.segments) else {}
-        if not src_seg or not dst_seg or self.info(source).name is not None:
+        if not src_seg or not dst_seg or self.names_differ(source, target):
             return None
         cand_list = self._warp_anchored_candidates_by_pair().get((source, target))
         if not cand_list:
@@ -5556,6 +5624,7 @@ class GlobalMap(StrategistArtifact):
         self._sanitize_post_defeat_state()
         self._sanitize_unplaced_post_warp_state()
         self._sanitize_cross_floor_corridor_grafts()
+        self._heal_subcell_merged_overwrites()
         self._heal_post_defeat_shifts()
         for si in range(len(self.segments)):
             self._heal_drift_swaths(si)
@@ -6223,9 +6292,23 @@ class GlobalMap(StrategistArtifact):
                 c_dst = dst_seg.get(g_dst)
                 if c_dst is None:
                     continue
-                if c_src.kind == WALKABLE and v_src.get(g, 0) > 0 and c_dst.kind == BLOCKED and not is_door(c_dst):
+                if (
+                    c_src.kind == WALKABLE
+                    and v_src.get(g, 0) > 0
+                    and c_dst.kind == BLOCKED
+                    and not is_door(c_dst)
+                    and not self._is_traversed_dark_walkway_cell(target, g_dst, c_dst)
+                    and not self._is_traversed_dark_walkway_cell(source, g, c_src)
+                ):
                     visited_blocked += 1
-                elif c_dst.kind == WALKABLE and v_dst.get(g_dst, 0) > 0 and c_src.kind == BLOCKED and not is_door(c_src):
+                elif (
+                    c_dst.kind == WALKABLE
+                    and v_dst.get(g_dst, 0) > 0
+                    and c_src.kind == BLOCKED
+                    and not is_door(c_src)
+                    and not self._is_traversed_dark_walkway_cell(source, g, c_src)
+                    and not self._is_traversed_dark_walkway_cell(target, g_dst, c_dst)
+                ):
                     visited_blocked += 1
                 if visited_blocked >= 2:
                     return True

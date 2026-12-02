@@ -1125,6 +1125,17 @@ def cell_kinds(
                     continue
                 if cell in confirmed_occupied or cell in empirical_blocked:
                     continue
+                abs_cell = (px + cell[0], py + cell[1])
+                if abs_cell in seg_blocked:
+                    continue
+                mc = seg.get(abs_cell)
+                is_traversed_dark = (
+                    mc is not None
+                    and getattr(mc, "kind", None) == WALKABLE
+                    and visits.get(abs_cell, 0) > 0
+                    and hasattr(global_map, "_is_traversed_dark_walkway_cell")
+                    and global_map._is_traversed_dark_walkway_cell(si, abs_cell, mc)
+                )
                 cell_q_now = quarter_tags.get(cell, {})
                 cap_unknown_at_01 = (
                     cell == (0, 1)
@@ -1132,22 +1143,19 @@ def cell_kinds(
                     and cell_q_now.get("top_right") in WALKABLE_TAGS
                     and (cell_tags - {"unknown"}) <= WALKABLE_TAGS
                 )
-                if (cell_tags - ({"unknown"} if cap_unknown_at_01 else set())) & {
+                dark_top_ok = (
+                    is_traversed_dark
+                    and cell_q_now.get("top_left") in (WALKABLE_TAGS | {"obstacle"})
+                    and cell_q_now.get("top_right") in (WALKABLE_TAGS | {"obstacle"})
+                    and (cell_tags - {"unknown"}) <= (WALKABLE_TAGS | {"obstacle"})
+                )
+                if (cell_tags - ({"unknown"} if (cap_unknown_at_01 or dark_top_ok) else set())) & {
                     "npc", "unknown", "water", "sign", "interactable object", "item", "ledge", "right_ledge", "left_ledge"
                 }:
                     continue
-                abs_cell = (px + cell[0], py + cell[1])
-                if abs_cell in seg_blocked:
-                    continue
-                mc = seg.get(abs_cell)
                 if mc is not None and getattr(mc, "kind", None) == WALKABLE:
                     pattern = tuple(hashes.get(cell, {}).get(q) for q in QUARTERS)
                     mc_hashes = getattr(mc, "hashes", None)
-                    is_traversed_dark = (
-                        visits.get(abs_cell, 0) > 0
-                        and hasattr(global_map, "_is_traversed_dark_walkway_cell")
-                        and global_map._is_traversed_dark_walkway_cell(si, abs_cell, mc)
-                    )
                     if (
                         not cap_unknown_at_01
                         and not is_traversed_dark

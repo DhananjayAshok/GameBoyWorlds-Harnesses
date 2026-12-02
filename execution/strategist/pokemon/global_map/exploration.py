@@ -71,7 +71,15 @@ def explore_text(
         else 0
     )
     if edge:
-        if is_indoor_here and unentered == 0 and len(doors) <= 1 and untalked_here_cnt == 0 and len(visits_here) > 1 and len(gmap.current) >= 120:
+        if (
+            is_indoor_here
+            and unentered == 0
+            and len(doors) <= 1
+            and untalked_here_cnt == 0
+            and len(visits_here) > 1
+            and len(gmap.current) >= 120
+            and "gym" not in here.lower()
+        ):
             lines.append(
                 f"- {here}, where you are: single-door dead-end room already checked (0 unentered interior doors/stairs, "
                 f"enough occupants spoken to; exit via the entrance door/mat to resume exploring the corridor)."
@@ -289,7 +297,14 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                     f"counter clerks inside, and if no unentered interior doorway or staircase is revealed inside, exiting back out the "
                     f"entrance door/mat."
                 )
-        elif is_indoor_here and unentered_here == 0 and len(doors_here) <= 1 and untalked_here == 0 and len(gmap.current) >= 120:
+        elif (
+            is_indoor_here
+            and unentered_here == 0
+            and len(doors_here) <= 1
+            and untalked_here == 0
+            and len(gmap.current) >= 120
+            and "gym" not in (here.name or "").lower()
+        ):
             lines.append(
                 "Important: This is a single-door dead-end room with 0 unentered interior doors/stairs and >= 3 people "
                 "already spoken to. Do not spend another episode sweeping remaining corners or flavor NPCs: task the player "
