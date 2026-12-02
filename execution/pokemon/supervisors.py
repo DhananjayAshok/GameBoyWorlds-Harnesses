@@ -4388,6 +4388,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
             except Exception:  # noqa: BLE001
                 pass
         talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"} | interacted_here
+        if (
+            len(talked_squares) >= 3
+            and not gmap.frontier(cur_seg)
+            and len(gmap.reachable_door_list(cur_seg)) <= 1
+        ):
+            return False
         from execution.strategist.pokemon.global_map.routes import path_in_segment, walked_squares
 
         walked = walked_squares(gmap, cur_seg)

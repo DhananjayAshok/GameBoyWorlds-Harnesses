@@ -559,7 +559,7 @@ def sanitize_stale_notepad_routes(
     cur_num = int(m_num.group(1)) if m_num else cur_seg
 
     loc_match = re.search(
-        r"^\s*-\s*(?:In|Inside|Currently\s+in)\s+area\s+#(\d+)\b(?:[^\n]*?\bat\s+(?:area\s+)?coordinate\s*\((-?\d+),\s*(-?\d+)\))?",
+        r"^\s*-\s*(?:In|Inside|Currently\s+in|(?:Current\s+)?Location\s*:)\s*area\s+#(\d+)\b(?:[^\n]*?\bat\s+(?:area\s+)?(?:coordinate\s*)?\((-?\d+),\s*(-?\d+)\))?",
         text,
         re.IGNORECASE | re.MULTILINE,
     )
@@ -619,14 +619,21 @@ def sanitize_stale_notepad_routes(
             ):
                 continue
         if loc_changed and not in_current_status and not in_immediate_plan:
-            if re.match(r"^\s*-\s*(?:In|Inside|Currently\s+in)\s+area\s+#\d+\b", line, re.IGNORECASE):
+            if re.match(r"^\s*-\s*(?:In|Inside|Currently\s+in|(?:Current\s+)?Location\s*:)\s*area\s+#\d+\b", line, re.IGNORECASE):
                 unentered_cnt = sum(1 for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None)
                 cleaned.append(
-                    f"- In area #{cur_seg} ({cur_label}) at area coordinate ({px}, {py}) "
+                    f"- Current location: area #{cur_seg} ({cur_label}) at area coordinate ({px}, {py}) "
                     f"({len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
                     f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs)."
                 )
                 continue
+            if stale_seg_id is not None and (
+                re.search(rf"\barea\s+#{stale_seg_id}\b", line, re.IGNORECASE)
+                or re.match(r"^\s+-\s+Doors\s+and\s+stairs\s+in\s+this\s+area\s*:", line, re.IGNORECASE)
+            ):
+                continue
+        if stale_seg_id is not None and in_immediate_plan and re.search(rf"\barea\s+#{stale_seg_id}\b", line, re.IGNORECASE):
+            continue
         if stale_seg_id is not None and in_immediate_plan:
             if (
                 cur_label
@@ -1901,7 +1908,9 @@ class PokemonStrategist:
         if not gmap.current:
             return None
         cur_seg, cur_pos = gmap.resolve(gmap.segment, gmap.pos)
-        if gmap.info(cur_seg).kind == "building":
+        if gmap.info(cur_seg).kind == "building" or (
+            hasattr(gmap, "is_indoor_building_segment") and gmap.is_indoor_building_segment(cur_seg)
+        ):
             return None
         doors_here = gmap.reachable_door_list(cur_seg)
         if not doors_here:
@@ -3129,9 +3138,17 @@ class PokemonStrategist:
                 return
 
         terminus = self._route_terminus_unentered_door()
+        is_indoor_here = (
+            gmap.info(cur_seg).kind == "building"
+            or (hasattr(gmap, "is_indoor_building_segment") and gmap.is_indoor_building_segment(cur_seg))
+        )
         if subtree.root.source == "excursion" and terminus is None:
             unentered_here = [d for d in doors_here if d.get("leads_to") is None and d.get("cells")]
-            if (min_entered_dist is not None and min_entered_dist <= 25) or len(unentered_here) >= 2:
+            if (
+                (is_indoor_here and "at the end of the route" in (subtree.root.description or "").lower())
+                or (min_entered_dist is not None and min_entered_dist <= 25)
+                or len(unentered_here) >= 2
+            ):
                 self.goals.set_status(
                     path,
                     "complete",
@@ -4048,8 +4065,9 @@ class PokemonStrategist:
                 prefix = "- Current Goal" if ln.lstrip().startswith("-") else "Goal"
                 lines[idx] = f"{prefix}: {goal_line}."
                 replaced_goal = True
-            elif re.match(r"^\s*-\s*Location\s*:", ln, re.IGNORECASE):
-                lines[idx] = f"- Location: {place}."
+            elif re.match(r"^\s*-\s*(?:Current\s+)?Location\s*:", ln, re.IGNORECASE):
+                prefix_loc = "- Current location" if "current" in ln.lower() else "- Location"
+                lines[idx] = f"{prefix_loc}: {place} at area coordinate {self.global_map.pos}."
         if not replaced_goal and not lines:
             lines.append(f"- Current Goal: {goal_line}.")
         lines.append(latest_line)

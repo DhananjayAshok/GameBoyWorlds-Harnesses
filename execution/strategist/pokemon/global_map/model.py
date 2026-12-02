@@ -5662,11 +5662,16 @@ class GlobalMap(StrategistArtifact):
                 continue
             ra, rpa = self.resolve(a, pa)
             rb, rpb = self.resolve(b, pb)
+            da = self._door_at(ra, rpa)
+            db = self._door_at(rb, rpb)
+            seg_a = self.segments[ra] if 0 <= ra < len(self.segments) else {}
+            seg_b = self.segments[rb] if 0 <= rb < len(self.segments) else {}
+            if (
+                (self._is_phantom_interior_ground_warp_endpoint(ra, rpa) and (da not in seg_a or not is_door(seg_a[da])))
+                or (self._is_phantom_interior_ground_warp_endpoint(rb, rpb) and (db not in seg_b or not is_door(seg_b[db])))
+            ):
+                continue
             if {ra, rb} == {source, target}:
-                da = self._door_at(ra, rpa)
-                db = self._door_at(rb, rpb)
-                seg_a = self.segments[ra] if 0 <= ra < len(self.segments) else {}
-                seg_b = self.segments[rb] if 0 <= rb < len(self.segments) else {}
                 if (
                     (da in seg_a and is_door(seg_a[da]))
                     or (db in seg_b and is_door(seg_b[db]))
@@ -6386,6 +6391,11 @@ class GlobalMap(StrategistArtifact):
             da, db = self._door_at(ra, rpa), self._door_at(rb, rpb)
             seg_a = self.segments[ra] if 0 <= ra < len(self.segments) else {}
             seg_b = self.segments[rb] if 0 <= rb < len(self.segments) else {}
+            if (
+                (self._is_phantom_interior_ground_warp_endpoint(ra, rpa) and (da not in seg_a or not is_door(seg_a[da])))
+                or (self._is_phantom_interior_ground_warp_endpoint(rb, rpb) and (db not in seg_b or not is_door(seg_b[db])))
+            ):
+                continue
             if da == rpa and da in seg_a and not is_door(seg_a[da]):
                 same_a = [
                     p for (s, p), dst in labels.items()
@@ -7330,7 +7340,7 @@ class GlobalMap(StrategistArtifact):
         f_left = [g for g in f_cells if g[0] <= min(-4, w_xmin)]
         f_right = [g for g in f_cells if g[0] >= max(5, w_xmax)]
         f_top = [g for g in f_cells if g[1] >= max(4, w_ymax)]
-        if has_lat_or_north_void and not (f_left and f_right):
+        if has_lat_or_north_void and not (f_left and f_right) and not (f_top and (f_left or f_right)):
             return True
         if (
             len(f_cells) <= 10
@@ -7492,6 +7502,8 @@ class GlobalMap(StrategistArtifact):
             if len(doors) == 2 and not is_gym:
                 return 0
             if is_gym and talked_n >= 2:
+                return 0
+            if len(doors) <= 1 and not is_gym and talked_n >= 3:
                 return 0
         return untalked_n
 

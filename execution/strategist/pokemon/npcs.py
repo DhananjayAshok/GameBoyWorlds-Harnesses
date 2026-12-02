@@ -2822,11 +2822,13 @@ class NPCRegistry(StrategistArtifact):
                     npc_sqs = set(self.squares_in(gmap, npc, rseg)) | {square}
                     is_dup = False
                     for t_npc, t_sqs in talked_here:
-                        if frozenset((npc.id, t_npc.id)) in self.covisible:
-                            continue
                         cand_linked = (t_npc.id in (npc.candidates or ())) or (npc.id in (t_npc.candidates or ()))
-                        if any(_manhattan(a, b) <= 1 for a in npc_sqs for b in t_sqs) or (
-                            cand_linked and any(_manhattan(a, b) <= 2 for a in npc_sqs for b in t_sqs)
+                        if (npc_sqs & t_sqs) or (
+                            frozenset((npc.id, t_npc.id)) not in self.covisible
+                            and (
+                                any(_manhattan(a, b) <= 1 for a in npc_sqs for b in t_sqs)
+                                or (cand_linked and any(_manhattan(a, b) <= 2 for a in npc_sqs for b in t_sqs))
+                            )
                         ):
                             is_dup = True
                             break
@@ -3091,16 +3093,18 @@ class NPCRegistry(StrategistArtifact):
                         m_sqs = [m.square] + list(m.earlier or ())
                         is_dup = False
                         for tm in talked_marks:
-                            if frozenset((m.npc_id, tm.npc_id)) in self.covisible:
-                                continue
                             tm_npc = self.npcs.get(tm.npc_id)
                             tm_sqs = [tm.square] + list(tm.earlier or ())
                             cand_linked = bool(
                                 (m_npc is not None and tm.npc_id in (m_npc.candidates or ()))
                                 or (tm_npc is not None and m.npc_id in (tm_npc.candidates or ()))
                             )
-                            if any(_manhattan(a, b) <= 1 for a in m_sqs for b in tm_sqs) or (
-                                cand_linked and any(_manhattan(a, b) <= 2 for a in m_sqs for b in tm_sqs)
+                            if (set(m_sqs) & set(tm_sqs)) or (
+                                frozenset((m.npc_id, tm.npc_id)) not in self.covisible
+                                and (
+                                    any(_manhattan(a, b) <= 1 for a in m_sqs for b in tm_sqs)
+                                    or (cand_linked and any(_manhattan(a, b) <= 2 for a in m_sqs for b in tm_sqs))
+                                )
                             ):
                                 is_dup = True
                                 break

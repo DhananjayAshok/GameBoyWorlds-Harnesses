@@ -272,8 +272,9 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                     f"({edge_here} reachable unexplored edge square{'s' if edge_here != 1 else ''} remain off screen, nearest at "
                     f"({targets[0]['dx']}, {targets[0]['dy']}), {targets[0]['steps']} steps {targets[0]['sector']}). "
                     f"Upper walls, counters, elevators, staircases, or additional people may lie beyond those unexplored edges. "
-                    f"Task the player with walking into the room to reveal the unexplored edges and talking to the untalked-to people or "
-                    f"counter clerks inside first — do NOT include walking back to the exit door/mat to leave the building in this episode's Task."
+                    f"Task the player with walking into the room to reveal the unexplored edges, talking to up to 2-3 nearby people or "
+                    f"counter clerks inside, and if no unentered interior doorway or staircase is revealed inside, exiting back out the "
+                    f"entrance door/mat."
                 )
         elif is_indoor_here and unentered_here <= 1 and len(doors_here) <= 2 and 1 <= edge_here <= 16 and nearest_dist is not None and nearest_dist <= 15:
             if is_compact_here and untalked_here <= 2 and edge_here <= 10:
