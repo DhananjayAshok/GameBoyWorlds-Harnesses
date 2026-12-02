@@ -1943,6 +1943,9 @@ class GridMoveExecutor(PolicyExecutor):
             si, (px, py) = place
             dx, dy = DIRECTIONS[direction]
             target = (px + dx, py + dy)
+            seg_blocked = gmap.blocked_cells[si] if 0 <= si < len(getattr(gmap, "blocked_cells", ())) else set()
+            if target in seg_blocked:
+                return False
             seg = gmap.segments[si] if 0 <= si < len(gmap.segments) else {}
             c = seg.get(target)
             if c is None:

@@ -1202,8 +1202,6 @@ class GlobalMap(StrategistArtifact):
             return False
         if set(c.tags or ()) & {"sign", "interactable object", "pc", "water", "ledge", "right_ledge", "left_ledge", "item", "npc"}:
             return False
-        if c.kind == WALKABLE:
-            return True
         if c.pixels is None or getattr(c.pixels, "shape", None) != (16, 16):
             return False
         if int(c.pixels[:12, :].min()) != int(c.pixels[:12, :].max()):
@@ -1478,8 +1476,11 @@ class GlobalMap(StrategistArtifact):
                 kept_dirs = {
                     d for d in seg_moves[b_pos]
                     if d in DIRECTIONS
-                    and not self._is_uniform_walk_pattern_cell(
-                        seg.get((b_pos[0] + DIRECTIONS[d][0], b_pos[1] + DIRECTIONS[d][1]))
+                    and (
+                        (b_pos[0] + DIRECTIONS[d][0], b_pos[1] + DIRECTIONS[d][1]) in seg_blocked
+                        or not self._is_uniform_walk_pattern_cell(
+                            seg.get((b_pos[0] + DIRECTIONS[d][0], b_pos[1] + DIRECTIONS[d][1]))
+                        )
                     )
                 }
                 if kept_dirs:
@@ -1622,7 +1623,7 @@ class GlobalMap(StrategistArtifact):
         c = seg.get(target)
         if c is not None and (is_door(c) or c.kind in (LEDGE, LEDGE_LEFT)):
             return None
-        if self._is_uniform_walk_pattern_cell(c):
+        if self._is_uniform_walk_pattern_cell(c) and target not in self.blocked_cells[self.segment]:
             return None
         if self.visits[self.segment].get(target, 0) > 0:
             if (
@@ -1780,14 +1781,18 @@ class GlobalMap(StrategistArtifact):
     ) -> Dict[Cell, set]:
         si = self.segment if segment is None else segment
         seg = self.segments[si] if 0 <= si < len(self.segments) else {}
+        seg_blocked = self.blocked_cells[si] if 0 <= si < len(getattr(self, "blocked_cells", ())) else set()
         out: Dict[Cell, set] = {}
         if 0 <= si < len(getattr(self, "blocked_moves", ())):
             for b_pos, dirs in self.blocked_moves[si].items():
                 valid_dirs = {
                     d for d in dirs
                     if d in DIRECTIONS
-                    and not self._is_uniform_walk_pattern_cell(
-                        seg.get((b_pos[0] + DIRECTIONS[d][0], b_pos[1] + DIRECTIONS[d][1]))
+                    and (
+                        (b_pos[0] + DIRECTIONS[d][0], b_pos[1] + DIRECTIONS[d][1]) in seg_blocked
+                        or not self._is_uniform_walk_pattern_cell(
+                            seg.get((b_pos[0] + DIRECTIONS[d][0], b_pos[1] + DIRECTIONS[d][1]))
+                        )
                     )
                 }
                 if valid_dirs:
@@ -1797,8 +1802,11 @@ class GlobalMap(StrategistArtifact):
                 valid_dirs = {
                     d for d in dirs
                     if d in DIRECTIONS
-                    and not self._is_uniform_walk_pattern_cell(
-                        seg.get((b_pos[0] + DIRECTIONS[d][0], b_pos[1] + DIRECTIONS[d][1]))
+                    and (
+                        (b_pos[0] + DIRECTIONS[d][0], b_pos[1] + DIRECTIONS[d][1]) in seg_blocked
+                        or not self._is_uniform_walk_pattern_cell(
+                            seg.get((b_pos[0] + DIRECTIONS[d][0], b_pos[1] + DIRECTIONS[d][1]))
+                        )
                     )
                 }
                 if valid_dirs:
@@ -2156,7 +2164,25 @@ class GlobalMap(StrategistArtifact):
                     if old.hashes and len(set(old.hashes)) == 1 and None not in old.hashes:
                         old.kind, old.tags = kind, tags
                         continue
-                elif old.kind == WALKABLE and self.visits[self.segment].get(g, 0) > 0 and g not in seg_blocked:
+                elif (
+                    old.kind == WALKABLE
+                    and self.visits[self.segment].get(g, 0) > 0
+                    and g not in seg_blocked
+                    and (
+                        cell_learnable
+                        or self._is_traversed_dark_walkway_cell(self.segment, g, old)
+                        or (
+                            cell_q is not None
+                            and cell_q.get("top_left") in WALKABLE_TAGS
+                            and cell_q.get("top_right") in WALKABLE_TAGS
+                            and bool(hashes)
+                            and len(hashes) >= 2
+                            and bool(old.hashes)
+                            and len(old.hashes) >= 2
+                            and hashes[:2] == old.hashes[:2]
+                        )
+                    )
+                ):
                     continue
             if (
                 old.kind == WALKABLE
