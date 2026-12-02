@@ -59,8 +59,10 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  read_party_menu_members, read_party_menu_status,
                                                  is_pokedex_or_fullscreen_card_screen,
                                                  is_pokemon_stats_screen,
+                                                 read_field_move_rejection_dialogue,
                                                  read_move_learning_dialogue_status,
                                                  read_pack_pocket_kind,
+                                                 read_party_action_subbox,
                                                  read_party_move_forget_list,
                                                  is_shop_item_list_screen,
                                                  is_shop_main_menu_screen,
@@ -7800,6 +7802,8 @@ Press: <one of up, down, left, right, confirm, back>
         self._last_auto_scrolled_confirmed_count: Optional[int] = None
         self._quantity_adjusted_in_box: bool = False
         self._completed_tm_hm_party_attempt: bool = False
+        self._completed_field_move_rejection: bool = False
+        self._last_field_move_rejection: Optional[str] = None
         self._last_move_teaching_outcome: Optional[Tuple[str, str, str]] = None
         self._last_incompatible_tm: Optional[str] = None
         self._overworld_menu_session: bool = bool(is_start_menu)
@@ -7968,6 +7972,16 @@ Press: <one of up, down, left, right, confirm, back>
                 self._last_move_teaching_outcome = (kind, pokemon, move)
             self._completed_tm_hm_party_attempt = False
         return self._last_move_teaching_outcome
+
+    def _scan_field_move_rejection_frame(self, frame: Optional[np.ndarray]) -> Optional[str]:
+        if frame is None or self._task_wants_move_teaching():
+            return None
+        msg = read_field_move_rejection_dialogue(frame)
+        if msg:
+            if not self._last_field_move_rejection or len(msg) > len(self._last_field_move_rejection):
+                self._last_field_move_rejection = msg
+            self._completed_field_move_rejection = True
+        return self._last_field_move_rejection
 
     def _task_bag_clause(self) -> str:
         raw = self._task or ""
@@ -9258,6 +9272,8 @@ Press: <one of up, down, left, right, confirm, back>
             if isinstance(step, EnvironmentStepRecord):
                 self._scan_move_learning_frame(step.frame_before)
                 self._scan_move_learning_frame(step.frame_after)
+                self._scan_field_move_rejection_frame(step.frame_before)
+                self._scan_field_move_rejection_frame(step.frame_after)
         if self.dialogue_text:
             if self._party_state is not None:
                 self._party_state.update_learned_moves_from_text(self.dialogue_text)
@@ -9315,6 +9331,11 @@ Press: <one of up, down, left, right, confirm, back>
             )
         elif self._task_wants_move_teaching():
             notes_lines.append("[No move was taught in menu: menu closed without teaching the move to any party Pokemon]")
+        if self._completed_field_move_rejection:
+            rej_msg = self._last_field_move_rejection or "There isn't anything to CUT!"
+            notes_lines.append(
+                f"[Field move failed in menu: {rej_msg} — there is no cuttable obstacle or valid field-move target adjacent to the player's current position]"
+            )
         if (
             self.is_start_menu
             and re.search(r"\b(?:item|bag|potion|restore\s+hp)\b", self._task or "", re.IGNORECASE)
@@ -9423,13 +9444,32 @@ Press: <one of up, down, left, right, confirm, back>
                 lines.append(
                     "Status: TM/HM move teaching on the party screen is finished and the screen has returned to the menu — do NOT press confirm on the item again; press back to close the Pack/Item and Start menus."
                 )
+        if self._completed_field_move_rejection and (
+            is_party_menu_screen(cur_frame) or is_start_menu_screen(cur_frame)
+        ):
+            rej_msg = self._last_field_move_rejection or "There isn't anything to CUT!"
+            lines.append(
+                f"Status: Field move failed with '{rej_msg}' (there is no valid target adjacent to the player's current position) — do NOT select the Pokemon or field move again; press back to close the party and Start menus to the overworld."
+            )
         forget_info = read_party_move_forget_list(cur_frame)
+        party_action_info = read_party_action_subbox(cur_frame) if forget_info is None else None
         if forget_info is not None:
             f_moves, f_cur = forget_info
             cur_note = f" (currently highlighted: {f_cur})" if f_cur else ""
             lines.append(
                 f"Move-forget selection box open — moves in order: {', '.join(f_moves)}{cur_note}. Press up/down to select the move to forget and press confirm to forget it (do NOT press back)."
             )
+        elif party_action_info is not None:
+            p_opts, p_cur = party_action_info
+            cur_note = f" (currently highlighted: {p_cur})" if p_cur else ""
+            if self._completed_field_move_rejection:
+                lines.append(
+                    f"Party action submenu open{cur_note} — the field move already failed from this tile; press back to close the submenu, party menu, and Start menu."
+                )
+            else:
+                lines.append(
+                    f"Party action submenu open{cur_note} — press up/down to highlight the desired option and press confirm to select it (or press back to cancel)."
+                )
         elif is_party_menu_screen(cur_frame) and has_party_subbox(cur_frame):
             d_l1, _ = read_dialogue_box_lines(cur_frame)
             if d_l1.lower().startswith("stop ") or d_l1.lower().startswith("abandon "):
@@ -9504,7 +9544,10 @@ Press: <one of up, down, left, right, confirm, back>
     def _should_settle_menu_dialogue(self, before_frame: np.ndarray, after_frame: np.ndarray, press: str) -> bool:
         if press not in ("confirm", "back"):
             return False
-        if not (self._has_menu_bottom_box(before_frame) and self._has_menu_bottom_box(after_frame)):
+        before_has_box = self._has_menu_bottom_box(before_frame) or (
+            is_party_menu_screen(before_frame) and has_party_subbox(before_frame)
+        )
+        if not (before_has_box and self._has_menu_bottom_box(after_frame)):
             return False
         if has_menu_cursor(after_frame):
             return False
@@ -9614,6 +9657,7 @@ Press: <one of up, down, left, right, confirm, back>
                 return
             frame = self._get_state()["core"]["current_frame"]
             self._scan_move_learning_frame(frame)
+            self._scan_field_move_rejection_frame(frame)
             self._update_shop_state(frame)
             state = self._effective_menu_state(frame)
             if state != AgentState.IN_MENU:
@@ -9635,6 +9679,7 @@ Press: <one of up, down, left, right, confirm, back>
                 return
             after_wait = self._get_state()["core"]["current_frame"]
             self._scan_move_learning_frame(after_wait)
+            self._scan_field_move_rejection_frame(after_wait)
             self._update_shop_state(after_wait)
             state = self._effective_menu_state(after_wait)
             if (
@@ -9654,10 +9699,13 @@ Press: <one of up, down, left, right, confirm, back>
             drop_prefix_crops(captured_dialogue_crops([dismiss_rec]), self.dialogue_crops)
             self._scan_move_learning_frame(dismiss_rec.frame_before)
             self._scan_move_learning_frame(dismiss_rec.frame_after)
+            self._scan_field_move_rejection_frame(dismiss_rec.frame_before)
+            self._scan_field_move_rejection_frame(dismiss_rec.frame_after)
             if self._last_terminated or self._last_truncated:
                 return
             after_dismiss = self._get_state()["core"]["current_frame"]
             self._scan_move_learning_frame(after_dismiss)
+            self._scan_field_move_rejection_frame(after_dismiss)
             self._update_shop_state(after_dismiss)
             state = self._effective_menu_state(after_dismiss)
             if (
@@ -9820,13 +9868,18 @@ Press: <one of up, down, left, right, confirm, back>
                 self._settle_overworld_menu_transition_dialogue(cur_frame)
 
     def _auto_close_completed_overworld_menu(self) -> None:
-        if not self._overworld_menu_session or not (self._completed_tm_hm_party_attempt or self._confirmed_bag_items):
+        if not self._overworld_menu_session or not (
+            self._completed_tm_hm_party_attempt
+            or self._confirmed_bag_items
+            or self._completed_field_move_rejection
+        ):
             return
-        if any(self._bag_target_matches(it) for it in self._seen_bag_items):
-            return
-        raw = self._task or ""
-        if re.search(r"\b(?:field\s+move|use\s+cut\s+from\s+the\s+party)\b", raw, re.IGNORECASE):
-            return
+        if not self._completed_field_move_rejection:
+            if any(self._bag_target_matches(it) for it in self._seen_bag_items):
+                return
+            raw = self._task or ""
+            if re.search(r"\b(?:field\s+move|use\s+cut\s+from\s+the\s+party)\b", raw, re.IGNORECASE):
+                return
         if self._current_call is None:
             self._begin_scripted("close Pack/Item and Start menus to return to overworld")
         for _ in range(4):
@@ -9918,7 +9971,9 @@ Press: <one of up, down, left, right, confirm, back>
                 return self._finish(MENU_TERMINATED, "terminated")
             if self._last_truncated:
                 return self._finish(MENU_TRUNCATED, "truncated")
-            if self._completed_tm_hm_party_attempt and needs_menu_closed:
+            if (self._completed_tm_hm_party_attempt or self._completed_field_move_rejection) and (
+                needs_menu_closed or self._completed_field_move_rejection
+            ):
                 self._auto_close_completed_overworld_menu()
                 if self._last_terminated:
                     return self._finish(MENU_TERMINATED, "terminated")
@@ -10291,15 +10346,22 @@ Press: <one of up, down, left, right, confirm, back>
                 elif was_party_menu:
                     if (
                         is_party_menu_screen(after_settle)
-                        and re.search(
-                            r"\b(?:use\s+cut|select\s+cut|clear\s+the\s+(?:small\s+)?(?:tree|bush)|cut\s+down|chop\s+down)\b",
-                            self._task or "",
-                            re.IGNORECASE,
-                        )
                         and not self._task_wants_move_teaching()
+                        and (
+                            self._completed_field_move_rejection
+                            or has_party_subbox(frame)
+                            or re.search(
+                                r"\b(?:use\s+cut|select\s+cut|clear\s+the\s+(?:small\s+)?(?:tree|bush)|cut\s+down|chop\s+down|field\s+move)\b",
+                                self._task or "",
+                                re.IGNORECASE,
+                            )
+                        )
                     ):
+                        self._completed_field_move_rejection = True
+                        rej_msg = self._last_field_move_rejection or "There isn't anything to CUT!"
+                        self._last_field_move_rejection = rej_msg
                         self.press_outcomes[-1] = (
-                            f"{press} (field move failed with 'There isn't anything to CUT!' and returned to party screen — press back to close the party and Start menus)"
+                            f"{press} (field move failed with '{rej_msg}' and returned to party screen — press back to close the party and Start menus)"
                         )
                         self._auto_close_completed_overworld_menu()
                         if self._last_terminated:

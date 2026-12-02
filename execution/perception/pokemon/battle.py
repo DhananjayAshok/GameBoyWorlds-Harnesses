@@ -3023,6 +3023,59 @@ def read_move_learning_dialogue_status(frame: np.ndarray) -> Optional[Tuple[str,
     return None
 
 
+def read_party_action_subbox(frame: np.ndarray) -> Optional[Tuple[List[str], Optional[str]]]:
+    """Return (options, highlighted_option) when the party action submenu (e.g. CUT/STATS/SWITCH/CANCEL) is open on a party screen, or None."""
+    if not is_party_menu_screen(frame) or not has_party_subbox(frame):
+        return None
+    if has_bottom_dialogue_box(frame):
+        return None
+    if read_party_move_forget_list(frame) is not None:
+        return None
+    img = _grey_frame(frame)
+    for left_tx in range(8, 14):
+        v_bottom = sum(
+            1 for ty in range(12, 17)
+            if is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, left_tx * TILE_SIZE:(left_tx + 1) * TILE_SIZE])
+        )
+        if v_bottom >= 4:
+            options: List[str] = []
+            cur_opt: Optional[str] = None
+            cursor_tx = left_tx + 1
+            text_tx = left_tx + 2
+            for ty in range(4, 17):
+                name = read_tile_text(img, ty, text_tx, 19)
+                has_cur = is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, cursor_tx * TILE_SIZE:(cursor_tx + 1) * TILE_SIZE])
+                if name or has_cur:
+                    label = name or "OPTION"
+                    options.append(label)
+                    if has_cur:
+                        cur_opt = label
+            if options and not set(options).issubset({"YES", "NO"}):
+                return (options, cur_opt)
+    return None
+
+
+def read_field_move_rejection_dialogue(frame: np.ndarray) -> Optional[str]:
+    """Return the field-move rejection message if a bottom dialogue box displays a field-move or party-action rejection, or None."""
+    if frame is None or not has_bottom_dialogue_box(frame):
+        return None
+    l1, l2 = read_dialogue_box_lines(frame, tx_start=1, tx_end=19)
+    if not l1 and not l2:
+        return None
+    combined = f"{l1} {l2}".strip()
+    low = combined.lower()
+    if (
+        ("there isn't" in low and ("anything" in low or "anyth" in low or l2.lower().startswith("an")))
+        or ("nothing to" in low and ("cut" in low or "here" in low))
+        or ("can't use that" in low)
+        or ("won't have any" in low)
+    ):
+        if "there isn't" in low and ("anything to c" in low or "anything" in low or l2.lower().startswith("an")):
+            return "There isn't anything to CUT!"
+        return combined
+    return None
+
+
 def verify_battle_dag(module_source: Optional[str] = None) -> None:
     """Verify that battle.py defines all screen-state and UI predicates in a strict bottom-up acyclic DAG."""
     if module_source is None:

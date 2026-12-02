@@ -1528,13 +1528,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if not m_obj:
             if (
                 re.search(
-                    r"\b(?:small\s+(?:cuttable\s+)?(?:tree|bush)|cuttable\s+(?:tree|bush)|cut\s+bush)\b",
+                    r"\b(?:small\s+(?:cuttable\s+)?(?:tree|bush)|cuttable\s+(?:tree|bush)|cut\s+bush|use\s+cut|used\s+cut|clear(?:ed)?\s+the\s+(?:small\s+)?(?:tree|bush)|chop(?:ped)?\s+down)\b",
                     subgoal,
                     re.IGNORECASE,
                 )
                 and not self._is_move_teaching_subgoal(subgoal)
                 and not re.search(
-                    r"\b(?:used\s+cut|cut\s+down|chopped\s+down|cleared\s+the\s+(?:small\s+)?(?:tree|bush)|entered\s+the)\b",
+                    r"\bentered\s+the\b",
                     subgoal,
                     re.IGNORECASE,
                 )
@@ -2578,6 +2578,31 @@ class PokemonPlayThroughSupervisor(Supervisor):
             replan_needed = False
             learned_str = ", ".join(self.party_state.format_learned_moves())
             summary = f"{summary} [Note: {learned_str} is already confirmed learned and the menu is closed in free roam.]"
+        elif (
+            after_state == AgentState.FREE_ROAM
+            and request.startswith("Menu(")
+            and (
+                "[Field move failed in menu:" in combined_report_text
+                or re.search(r"there\s+isn't\s+anything\s+to\s+cut|nothing\s+to\s+cut", combined_report_text, re.IGNORECASE)
+            )
+        ):
+            if complete or reached_index > subgoal_index:
+                complete = False
+                reached_index = subgoal_index
+            replan_needed = False
+            cut_approach_note = self._unfinished_subgoal_interactable_object_note(
+                subgoal,
+                after_kinds,
+                identified=after_identified,
+                people=after_people,
+            )
+            if cut_approach_note and cut_approach_note not in summary:
+                summary = f"{summary} [Note: field move failed in menu because {cut_approach_note}.]"
+            elif "[Field move failed in menu:" not in summary:
+                summary = (
+                    f"{summary} [Note: field move failed in menu because there is no valid target adjacent to the player's current position — "
+                    f"do NOT reopen the menu to use the field move from this tile; walk to the tile adjacent to the target obstacle first.]"
+                )
         elif (
             not self._is_pure_move_teaching_subgoal(subgoal)
             and after_state == AgentState.FREE_ROAM
@@ -4134,7 +4159,22 @@ class PokemonPlayThroughSupervisor(Supervisor):
                             f"(active battle instructions: \"{active_battle_instructions}\"){hp_context}"
                         )
                     else:
-                        menu_instruction = "deal with the menu that opened while the player was doing something else"
+                        last_ex = self.last_executor
+                        last_notes = str(getattr(getattr(last_ex, "report", None), "notes", "") or "")
+                        if (
+                            bool(getattr(last_ex, "_completed_field_move_rejection", False))
+                            or "[Field move failed in menu:" in last_notes
+                            or re.search(r"there\s+isn't\s+anything\s+to\s+cut|nothing\s+to\s+cut", last_notes, re.IGNORECASE)
+                        ):
+                            rej_msg = getattr(last_ex, "_last_field_move_rejection", None) or "There isn't anything to CUT!"
+                            menu_instruction = (
+                                f"the field move already failed from the current tile with '{rej_msg}' "
+                                f"(there is no cuttable obstacle or valid field-move target adjacent to the player); "
+                                f"do NOT select the field move or Pokemon again — press B repeatedly to close the submenu, "
+                                f"party menu, and Start menu completely back to the overworld"
+                            )
+                        else:
+                            menu_instruction = "deal with the menu that opened while the player was doing something else"
                     objective, is_start_menu = self._menu_objective(menu_instruction, frame)
                     handled = self.call_executor("menu", objective, is_start_menu=is_start_menu, counted=False)
                 pending_crops = None
