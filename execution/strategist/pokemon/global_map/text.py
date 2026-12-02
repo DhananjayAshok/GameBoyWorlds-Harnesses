@@ -974,18 +974,20 @@ def traversed_walkway_info(
                             comp.add(nb)
                             queue.append(nb)
         best_c = pe
-        for c in sorted(comp):
-            has_occ = any(
-                seg.get((c[0] + ox, c[1] + oy)) is not None and seg[(c[0] + ox, c[1] + oy)].kind == OCCUPIED
-                for ox, oy in DIRECTIONS.values()
-            )
-            has_door = any(
-                seg.get((c[0] + ox, c[1] + oy)) is not None and is_door(seg[(c[0] + ox, c[1] + oy)])
-                for ox in (-1, 0, 1)
-                for oy in (-1, 0, 1)
-            )
-            if has_occ and not has_door:
-                best_c = c
+        comp_has_door = any(
+            seg.get((c[0] + ox, c[1] + oy)) is not None and is_door(seg[(c[0] + ox, c[1] + oy)])
+            for c in comp
+            for ox in (-1, 0, 1)
+            for oy in (-1, 0, 1)
+        )
+        if not comp_has_door:
+            for c in sorted(comp):
+                has_occ = any(
+                    seg.get((c[0] + ox, c[1] + oy)) is not None and seg[(c[0] + ox, c[1] + oy)].kind == OCCUPIED
+                    for ox, oy in DIRECTIONS.values()
+                )
+                if has_occ:
+                    best_c = c
         if best_c not in seen_targets:
             seen_targets.add(best_c)
             endpoints.append((pe, best_c))

@@ -8176,6 +8176,38 @@ class GlobalMap(StrategistArtifact):
                 return 0
         return untalked_n
 
+    def is_cleared_single_door_gym(self, segment: Optional[int] = None) -> bool:
+        si = self.segment if segment is None else segment
+        if not (0 <= si < len(self.segments)) or not self.segments[si]:
+            return False
+        info = self.info(si)
+        cue = (self.parent_entrance_cue(si) or "").lower()
+        name_text = (info.name or "").lower()
+        if "gym" not in name_text and "gym" not in cue:
+            return False
+        visits_si = self.visits[si] if si < len(self.visits) else {}
+        if len(visits_si) < 15:
+            return False
+        reach = self.reachable_cells(si)
+        doors = self.reachable_door_list(si, reach)
+        if len(doors) > 1 or any(d.get("leads_to") is None for d in doors):
+            return False
+        if self._unexplored_indoor_people_count(si) > 0:
+            return False
+        npcs = getattr(self, "_npcs", None)
+        if npcs is not None and hasattr(npcs, "map_people"):
+            try:
+                marks = list(npcs.map_people(self, si))
+            except self.FATAL_PROGRAMMING_ERRORS:
+                raise
+            except Exception:  # noqa: BLE001
+                marks = []
+            talked_n = sum(1 for m in marks if getattr(m, "talked", "no") != "no")
+            if talked_n < 2:
+                return False
+        frontiers = self.frontier(si, reachable=reach)
+        return len(frontiers) <= 4
+
     def _is_phantom_interior_ground_warp_endpoint(self, segment: int, dpos: Cell) -> bool:
         if dpos == (0, 0) or self.info(segment).kind == OUTDOORS:
             return False
@@ -8288,6 +8320,19 @@ class GlobalMap(StrategistArtifact):
             or right_bound[0] in void_cells
         ):
             return False
+        u = (g[0] + dx, g[1] + dy)
+        at_perimeter = (
+            (dx < 0 and u[0] <= w_xmin)
+            or (dx > 0 and u[0] >= w_xmax)
+            or (dy < 0 and u[1] <= w_ymin)
+            or (dy > 0 and u[1] >= w_ymax)
+        )
+        if at_perimeter:
+            for b_pos, _ in (left_bound, right_bound):
+                b_fwd = (b_pos[0] + dx, b_pos[1] + dy)
+                mc_fwd = seg.get(b_fwd)
+                if mc_fwd is not None and mc_fwd.kind == BLOCKED and b_fwd not in void_cells:
+                    return False
         has_perp_void_behind_wall = any(
             (left_bound[0][0] - k * px, left_bound[0][1] - k * py) in void_cells
             or (right_bound[0][0] + k * px, right_bound[0][1] + k * py) in void_cells
@@ -8409,7 +8454,10 @@ class GlobalMap(StrategistArtifact):
                 and si_frontiers <= 8
                 and 0 <= si < len(self.segments)
                 and len(self.segments[si]) >= 120
-                and "gym" not in (self.info(si).name or "").lower()
+                and (
+                    "gym" not in (self.info(si).name or "").lower()
+                    or self.is_cleared_single_door_gym(si)
+                )
             ):
                 si_frontiers = 0
             total_frontiers += si_frontiers
@@ -8611,29 +8659,73 @@ class GlobalMap(StrategistArtifact):
                     if dx != 0:
                         for oy in (-1, 1):
                             c_orth = seg.get((g[0], g[1] + oy))
+                            c_orth2 = seg.get((g[0], g[1] + 2 * oy))
                             c_diag = seg.get((u[0], g[1] - oy))
                             c_diag2 = seg.get((u[0], g[1] - 2 * oy))
-                            if (
+                            c_diag3 = seg.get((u[0], g[1] - 3 * oy))
+                            orth_walled = (
                                 c_orth is not None
-                                and c_orth.kind == BLOCKED
-                                and c_diag is not None
-                                and c_diag.kind == BLOCKED
-                                and (c_diag2 is None or c_diag2.kind == BLOCKED)
-                            ):
+                                and (
+                                    c_orth.kind == BLOCKED
+                                    or (
+                                        c_orth.kind == WALKABLE
+                                        and c_orth2 is not None
+                                        and c_orth2.kind == BLOCKED
+                                    )
+                                )
+                            )
+                            diag_walled = (
+                                (
+                                    c_diag is not None
+                                    and c_diag.kind == BLOCKED
+                                    and (c_diag2 is None or c_diag2.kind == BLOCKED)
+                                )
+                                or (
+                                    c_orth is not None
+                                    and c_orth.kind == BLOCKED
+                                    and (c_diag is None or c_diag.kind == BLOCKED)
+                                    and c_diag2 is not None
+                                    and c_diag2.kind == BLOCKED
+                                    and (c_diag3 is None or c_diag3.kind == BLOCKED)
+                                )
+                            )
+                            if orth_walled and diag_walled:
                                 enclosed_corner = True
                                 break
                     elif dy != 0:
                         for ox in (-1, 1):
                             c_orth = seg.get((g[0] + ox, g[1]))
+                            c_orth2 = seg.get((g[0] + 2 * ox, g[1]))
                             c_diag = seg.get((g[0] - ox, u[1]))
                             c_diag2 = seg.get((g[0] - 2 * ox, u[1]))
-                            if (
+                            c_diag3 = seg.get((g[0] - 3 * ox, u[1]))
+                            orth_walled = (
                                 c_orth is not None
-                                and c_orth.kind == BLOCKED
-                                and c_diag is not None
-                                and c_diag.kind == BLOCKED
-                                and (c_diag2 is None or c_diag2.kind == BLOCKED)
-                            ):
+                                and (
+                                    c_orth.kind == BLOCKED
+                                    or (
+                                        c_orth.kind == WALKABLE
+                                        and c_orth2 is not None
+                                        and c_orth2.kind == BLOCKED
+                                    )
+                                )
+                            )
+                            diag_walled = (
+                                (
+                                    c_diag is not None
+                                    and c_diag.kind == BLOCKED
+                                    and (c_diag2 is None or c_diag2.kind == BLOCKED)
+                                )
+                                or (
+                                    c_orth is not None
+                                    and c_orth.kind == BLOCKED
+                                    and (c_diag is None or c_diag.kind == BLOCKED)
+                                    and c_diag2 is not None
+                                    and c_diag2.kind == BLOCKED
+                                    and (c_diag3 is None or c_diag3.kind == BLOCKED)
+                                )
+                            )
+                            if orth_walled and diag_walled:
                                 enclosed_corner = True
                                 break
                     if enclosed_corner:

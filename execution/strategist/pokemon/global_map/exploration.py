@@ -72,6 +72,11 @@ def explore_text(
         if hasattr(gmap, "_unexplored_indoor_people_count")
         else 0
     )
+    is_cleared_gym_here = (
+        gmap.is_cleared_single_door_gym(gmap.segment)
+        if hasattr(gmap, "is_cleared_single_door_gym")
+        else False
+    )
     if edge:
         if (
             is_indoor_here
@@ -80,7 +85,7 @@ def explore_text(
             and untalked_here_cnt == 0
             and len(visits_here) > 1
             and len(gmap.current) >= 120
-            and "gym" not in here.lower()
+            and ("gym" not in here.lower() or is_cleared_gym_here)
         ):
             lines.append(
                 f"- {here}, where you are: single-door dead-end room already checked (0 unentered interior doors/stairs, "
@@ -306,7 +311,13 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
             and len(doors_here) <= 1
             and untalked_here == 0
             and len(gmap.current) >= 120
-            and "gym" not in (here.name or "").lower()
+            and (
+                "gym" not in (here.name or "").lower()
+                or (
+                    hasattr(gmap, "is_cleared_single_door_gym")
+                    and gmap.is_cleared_single_door_gym(gmap.segment)
+                )
+            )
         ):
             lines.append(
                 "Important: This is a single-door dead-end room with 0 unentered interior doors/stairs and >= 3 people "
