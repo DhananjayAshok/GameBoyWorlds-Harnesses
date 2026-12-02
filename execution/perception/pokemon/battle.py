@@ -699,28 +699,6 @@ def is_screen_wide_cutscene_change(
     )
     return screen_wide
 
-def is_missing_overworld_player_sprite(frame: np.ndarray) -> bool:
-    """Return True if the overworld player sprite is absent from the center tile [64:80, 64:80] (e.g. during a drop-in warp)."""
-    if frame is None:
-        return False
-    if (
-        is_blank_or_fade_frame(frame)
-        or is_battle_screen(frame)
-        or is_pokedex_or_fullscreen_card_screen(frame)
-        or is_centered_stage_cutscene_screen(frame)
-        or has_bottom_dialogue_box(frame)
-    ):
-        return False
-    a = _grey_frame(frame)
-    if a.shape[0] < 80 or a.shape[1] < 80:
-        return False
-    pbox = a[64:80, 64:80].astype(int)
-    dark_cnt = int((pbox <= 60).sum())
-    bright_cnt = int((pbox >= 190).sum())
-    span = int(pbox.max()) - int(pbox.min())
-    return dark_cnt < 12 or bright_cnt < 8 or span < 160 or float(pbox.std()) < 45.0
-
-
 def is_camera_scroll_change(earlier: np.ndarray, later: np.ndarray) -> bool:
     """Return True if a screen-wide change is a rigid 1D camera scroll rather than a palette flash or battle wipe."""
     if earlier is None or later is None or earlier.shape != later.shape:
@@ -2857,19 +2835,73 @@ def has_party_subbox(frame: np.ndarray) -> bool:
     if not is_party_menu_screen(frame):
         return False
     img = _grey_frame(frame)
-    right_v = sum(
-        1 for ty in range(3, 12)
-        if is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 19 * TILE_SIZE:20 * TILE_SIZE])
-    )
-    if right_v < 3:
+    for top_ty in range(2, 11):
+        for left_tx in range(4, 15):
+            if not all(
+                is_horizontal_border_tile(img[top_ty * TILE_SIZE:(top_ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+                for tx in range(left_tx + 1, 19)
+            ):
+                continue
+            if all(
+                is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, left_tx * TILE_SIZE:(left_tx + 1) * TILE_SIZE])
+                and is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 19 * TILE_SIZE:20 * TILE_SIZE])
+                for ty in range(top_ty + 1, top_ty + 4)
+            ):
+                return True
+    return False
+
+
+def is_missing_overworld_player_sprite(frame: np.ndarray) -> bool:
+    """Return True if the overworld player sprite is absent from the center tile [64:80, 64:80] (e.g. during a drop-in warp)."""
+    if frame is None:
         return False
-    return any(
-        all(
-            is_horizontal_border_tile(img[top_ty * TILE_SIZE:(top_ty + 1) * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
-            for tx in range(15, 19)
+    if (
+        is_blank_or_fade_frame(frame)
+        or is_battle_screen(frame)
+        or is_pokedex_or_fullscreen_card_screen(frame)
+        or is_centered_stage_cutscene_screen(frame)
+        or has_bottom_dialogue_box(frame)
+    ):
+        return False
+    a = _grey_frame(frame)
+    if a.shape[0] < 80 or a.shape[1] < 80:
+        return False
+    pbox = a[64:80, 64:80].astype(int)
+    dark_cnt = int((pbox <= 60).sum())
+    bright_cnt = int((pbox >= 190).sum())
+    span = int(pbox.max()) - int(pbox.min())
+    return dark_cnt < 12 or bright_cnt < 8 or span < 160 or float(pbox.std()) < 45.0
+
+
+def read_start_menu_options(frame: np.ndarray) -> Optional[Tuple[List[str], Optional[str]]]:
+    """Return (options, highlighted_option) when the right-hand overworld Start menu box is open, or None."""
+    if not is_start_menu_screen(frame):
+        return None
+    img = _grey_frame(frame)
+    for left_tx in (9, 10):
+        x0 = left_tx * TILE_SIZE
+        n_left_v = sum(
+            is_vertical_border_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, x0:x0 + TILE_SIZE])
+            for ty in range(1, 15)
         )
-        for top_ty in range(2, 9)
-    )
+        if n_left_v >= 10:
+            cursor_tx = left_tx + 1
+            text_tx = left_tx + 2
+            options: List[str] = []
+            cur_opt: Optional[str] = None
+            for ty in range(1, 16):
+                has_cur = is_cursor_tile(
+                    img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, cursor_tx * TILE_SIZE:(cursor_tx + 1) * TILE_SIZE]
+                )
+                name = read_tile_text(img, ty, text_tx, 19)
+                if name or has_cur:
+                    label = name or "OPTION"
+                    options.append(label)
+                    if has_cur:
+                        cur_opt = label
+            if options:
+                return (options, cur_opt)
+    return None
 
 
 def read_party_move_forget_list(frame: np.ndarray) -> Optional[Tuple[List[str], Optional[str]]]:

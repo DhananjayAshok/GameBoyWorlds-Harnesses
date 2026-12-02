@@ -71,6 +71,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  read_quantity_selector_value,
                                                  read_shop_item_prices,
                                                  read_shop_money,
+                                                 read_start_menu_options,
                                                  read_tm_hm_pocket_rows)
 from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE,
                                                      _is_npc_target_cell, approach_cells,
@@ -7778,6 +7779,23 @@ Press: <one of up, down, left, right, confirm, back>
         "MIRACLEBERRY",
     )
 
+    OVERWORLD_FIELD_MOVE_NAMES = (
+        "ROCK SMASH",
+        "SWEET SCENT",
+        "SOFTBOILED",
+        "MILK DRINK",
+        "WHIRLPOOL",
+        "WATERFALL",
+        "STRENGTH",
+        "TELEPORT",
+        "HEADBUTT",
+        "FLASH",
+        "SURF",
+        "CUT",
+        "DIG",
+        "FLY",
+    )
+
     def __init__(
         self,
         env,
@@ -7811,6 +7829,7 @@ Press: <one of up, down, left, right, confirm, back>
         self._quantity_adjusted_in_box: bool = False
         self._completed_tm_hm_party_attempt: bool = False
         self._completed_field_move_rejection: bool = False
+        self._attempted_party_field_move: bool = False
         self._last_field_move_rejection: Optional[str] = None
         self._last_move_teaching_outcome: Optional[Tuple[str, str, str]] = None
         self._last_incompatible_tm: Optional[str] = None
@@ -7964,6 +7983,69 @@ Press: <one of up, down, left, right, confirm, back>
                 re.search(r"\b(?:toss|discard|drop|give|hold|sell|deposit|store)\b", raw, re.IGNORECASE)
             )
         return False
+
+    def _extract_requested_field_move(self) -> Optional[str]:
+        raw = (self._task or "").strip()
+        if not raw or not self._overworld_menu_session or self._task_wants_move_teaching():
+            return None
+        norm = raw.upper().replace("É", "E")
+        if re.search(r"\b(?:HM\s*0?\d|TM\s*\d{1,2}|TM\s*POCKET|TM/HM|FORGET|REPLACE|DELETE\s+AN?\s+OLD)\b", norm):
+            return None
+        if re.search(r"\b(?:BUY|SELL|SHOP|MART|TOSS|DISCARD|DEPOSIT|WITHDRAW)\b", norm):
+            return None
+        if (
+            re.search(r"\b(?:CLOSE|DISMISS|CANCEL|EXIT)\b", norm)
+            and not re.search(r"\b(?:OPEN|SELECT|CHOOSE|USE)\b", norm)
+        ):
+            return None
+        if (
+            re.search(r"\b(?:ITEM|PACK|BAG)\b", norm)
+            and not re.search(r"\b(?:POKEMON|PARTY|SUBMENU)\b", norm)
+        ):
+            return None
+        for mv in self.OVERWORLD_FIELD_MOVE_NAMES:
+            if re.search(r"\b" + re.escape(mv) + r"\b", norm):
+                if re.search(
+                    r"\b(?:POKEMON|PARTY|SUBMENU|FIELD\s+MOVE|START\s+MENU|SELECT|CHOOSE|USE)\b",
+                    norm,
+                ):
+                    return mv
+        return None
+
+    def _task_wants_overworld_party_field_move(self) -> bool:
+        return self._extract_requested_field_move() is not None
+
+    def _infer_start_menu_entry(self) -> Optional[str]:
+        raw = (self._task or "").strip()
+        if not raw:
+            return None
+        if self._task_wants_overworld_party_field_move():
+            return "pokemon"
+        if self._task_wants_move_teaching():
+            return "bag"
+        norm = raw.upper().replace("É", "E")
+        wants_bag = bool(
+            re.search(
+                r"\b(?:SELECT|OPEN|CHOOSE|GO\s+TO|ENTER)\s+(?:THE\s+)?(?:ITEM|PACK|BAG)(?:\s+MENU)?\b",
+                norm,
+            )
+            or (
+                re.search(r"\b(?:ITEM|PACK|BAG)\b", norm)
+                and not re.search(r"\b(?:POKEMON\s+MENU|SELECT\s+POKEMON|OPEN\s+(?:THE\s+)?POKEMON|POKEDEX)\b", norm)
+            )
+        )
+        wants_pokemon = bool(
+            re.search(
+                r"\b(?:SELECT|OPEN|CHOOSE|GO\s+TO|ENTER)\s+(?:THE\s+)?(?:POKEMON|PARTY)(?:\s+MENU)?\b",
+                norm,
+            )
+            and not re.search(r"\b(?:ITEM|PACK|BAG|POKEDEX)\b", norm)
+        )
+        if wants_bag and not wants_pokemon:
+            return "bag"
+        if wants_pokemon and not wants_bag:
+            return "pokemon"
+        return None
 
     def _scan_move_learning_frame(self, frame: Optional[np.ndarray]) -> Optional[Tuple[str, str, str]]:
         if frame is not None and self._party_state is not None:
@@ -8649,6 +8731,34 @@ Press: <one of up, down, left, right, confirm, back>
                 wait_rec = self._take_action(WaitAction)
                 drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
                 continue
+            if has_bottom_dialogue_box(cur_frame) and not has_party_subbox(cur_frame) and not has_menu_cursor(cur_frame):
+                broke_to_subbox = False
+                for _ in range(4):
+                    if self._last_terminated or self._last_truncated:
+                        return forgotten_move
+                    w_rec = self._take_action(WaitAction)
+                    drop_prefix_crops(captured_dialogue_crops([w_rec]), self.dialogue_crops)
+                    self._scan_move_learning_frame(w_rec.frame_before)
+                    self._scan_move_learning_frame(w_rec.frame_after)
+                    if self._last_terminated or self._last_truncated:
+                        return forgotten_move
+                    after_w = w_rec.frame_after
+                    if (
+                        is_tm_hm_pack_pocket(after_w)
+                        or is_gen1_item_list_screen(after_w)
+                        or is_start_menu_screen(after_w)
+                        or self._effective_menu_state(after_w) != AgentState.IN_MENU
+                        or read_party_move_forget_list(after_w) is not None
+                        or (is_party_menu_screen(after_w) and has_party_subbox(after_w))
+                        or (is_party_menu_selection_screen(after_w) and not has_bottom_dialogue_box(after_w))
+                    ):
+                        broke_to_subbox = True
+                        break
+                    w_l1, w_l2 = read_dialogue_box_lines(after_w)
+                    if not is_bottom_dialogue_text_changing(w_rec.frame_before, w_rec.frame_after) and (w_l1 or w_l2):
+                        break
+                if broke_to_subbox:
+                    continue
             adv_rec = self._take_action(MenuAction, menu_action="confirm")
             drop_prefix_crops(captured_dialogue_crops([adv_rec]), self.dialogue_crops)
             self._scan_move_learning_frame(adv_rec.frame_before)
@@ -8782,6 +8892,29 @@ Press: <one of up, down, left, right, confirm, back>
                 wait_rec = self._take_action(WaitAction)
                 drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
                 continue
+            if (
+                has_bottom_dialogue_box(cur_frame)
+                and not has_menu_cursor(cur_frame)
+                and not is_tm_hm_pack_pocket(cur_frame)
+                and not is_gen1_item_list_screen(cur_frame)
+            ):
+                reached_prompt = False
+                for _ in range(4):
+                    if self._last_terminated or self._last_truncated:
+                        return False
+                    w_rec = self._take_action(WaitAction)
+                    drop_prefix_crops(captured_dialogue_crops([w_rec]), self.dialogue_crops)
+                    if self._last_terminated or self._last_truncated:
+                        return False
+                    after_w = w_rec.frame_after
+                    if is_party_menu_screen(after_w) or has_menu_cursor(after_w):
+                        reached_prompt = is_party_menu_screen(after_w)
+                        break
+                    w_l1, w_l2 = read_dialogue_box_lines(after_w)
+                    if not is_bottom_dialogue_text_changing(w_rec.frame_before, w_rec.frame_after) and (w_l1 or w_l2):
+                        break
+                if reached_prompt:
+                    continue
             rec = self._take_action(MenuAction, menu_action="confirm")
             drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
         return is_party_menu_screen(self._get_state()["core"]["current_frame"])
@@ -9151,8 +9284,218 @@ Press: <one of up, down, left, right, confirm, back>
                     continue
             break
 
+    def _auto_navigate_overworld_party_field_move(self) -> None:
+        if (
+            self._attempted_party_field_move
+            or self._completed_field_move_rejection
+            or self._completed_tm_hm_party_attempt
+        ):
+            return
+        field_move = self._extract_requested_field_move()
+        if not field_move:
+            return
+        frame = self._get_state()["core"]["current_frame"]
+        if is_start_menu_screen(frame):
+            start_info = read_start_menu_options(frame)
+            if start_info is not None:
+                s_opts, s_cur = start_info
+                poke_idx = next(
+                    (i for i, opt in enumerate(s_opts) if opt.startswith("POK") and not opt.startswith("POKED")),
+                    None,
+                )
+                if poke_idx is not None:
+                    if self._current_call is None:
+                        self._begin_scripted(f"open POKEMON menu and use {field_move}")
+                    for _ in range(len(s_opts) + 1):
+                        if self._last_terminated or self._last_truncated:
+                            return
+                        cur_fr = self._get_state()["core"]["current_frame"]
+                        if not is_start_menu_screen(cur_fr):
+                            break
+                        cur_info = read_start_menu_options(cur_fr)
+                        if cur_info is None:
+                            break
+                        c_opts, c_cur = cur_info
+                        if c_cur and c_cur.startswith("POK") and not c_cur.startswith("POKED"):
+                            break
+                        c_idx = c_opts.index(c_cur) if c_cur in c_opts else 0
+                        p_idx = next(
+                            (i for i, opt in enumerate(c_opts) if opt.startswith("POK") and not opt.startswith("POKED")),
+                            poke_idx,
+                        )
+                        step_dir = "down" if p_idx > c_idx else "up"
+                        rec = self._take_action(MenuAction, menu_action=step_dir)
+                        drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
+                        self.presses.append(step_dir)
+                        self.press_outcomes.append(step_dir)
+                    if self._last_terminated or self._last_truncated:
+                        return
+                    cur_fr = self._get_state()["core"]["current_frame"]
+                    cur_info = read_start_menu_options(cur_fr)
+                    if (
+                        cur_info is not None
+                        and cur_info[1]
+                        and cur_info[1].startswith("POK")
+                        and not cur_info[1].startswith("POKED")
+                    ):
+                        rec = self._take_action(MenuAction, menu_action="confirm")
+                        drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
+                        self.presses.append("confirm")
+                        self.press_outcomes.append("confirm (opened POKEMON menu)")
+                        if self._last_terminated or self._last_truncated:
+                            return
+                        for _ in range(3):
+                            if self._last_terminated or self._last_truncated:
+                                return
+                            frame = self._get_state()["core"]["current_frame"]
+                            if is_party_menu_screen(frame) and (
+                                is_party_menu_selection_screen(frame) or read_party_action_subbox(frame) is not None
+                            ):
+                                break
+                            w_rec = self._take_action(WaitAction)
+                            drop_prefix_crops(captured_dialogue_crops([w_rec]), self.dialogue_crops)
+        frame = self._get_state()["core"]["current_frame"]
+        if not is_party_menu_screen(frame):
+            return
+        for _ in range(3):
+            if self._last_terminated or self._last_truncated:
+                return
+            frame = self._get_state()["core"]["current_frame"]
+            if read_party_action_subbox(frame) is not None or is_party_menu_selection_screen(frame):
+                break
+            w_rec = self._take_action(WaitAction)
+            drop_prefix_crops(captured_dialogue_crops([w_rec]), self.dialogue_crops)
+        frame = self._get_state()["core"]["current_frame"]
+        sub_info = read_party_action_subbox(frame)
+        target_poke_name: Optional[str] = None
+        if sub_info is None:
+            if not is_party_menu_selection_screen(frame) or has_party_subbox(frame):
+                return
+            members = read_party_menu_members(frame)
+            if not members:
+                return
+            up_task = (self._task or "").upper().replace("É", "E")
+            matched_members = [
+                (idx, nm)
+                for idx, nm, _ in members
+                if nm and len(nm) >= 3 and re.search(r"\b" + re.escape(nm.upper()) + r"\b", up_task)
+            ]
+            if matched_members:
+                target_slot, target_poke_name = matched_members[0]
+            elif len(members) == 1:
+                target_slot, target_poke_name = members[0][0], members[0][1]
+            else:
+                cur_slot = read_party_menu_cursor_slot(frame)
+                if cur_slot is None:
+                    return
+                slot_map = {idx: nm for idx, nm, _ in members}
+                if cur_slot not in slot_map:
+                    return
+                target_slot, target_poke_name = cur_slot, slot_map[cur_slot]
+            if self._current_call is None:
+                self._begin_scripted(f"select {target_poke_name} and use {field_move}")
+            for _ in range(6):
+                if self._last_terminated or self._last_truncated:
+                    return
+                cur_fr = self._get_state()["core"]["current_frame"]
+                if not is_party_menu_screen(cur_fr) or has_party_subbox(cur_fr):
+                    return
+                cur_slot = read_party_menu_cursor_slot(cur_fr)
+                if cur_slot is None or cur_slot == target_slot:
+                    break
+                step_dir = "down" if target_slot > cur_slot else "up"
+                rec = self._take_action(MenuAction, menu_action=step_dir)
+                drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
+                self.presses.append(step_dir)
+                self.press_outcomes.append(step_dir)
+            if self._last_terminated or self._last_truncated:
+                return
+            sel_rec = self._take_action(MenuAction, menu_action="confirm")
+            drop_prefix_crops(captured_dialogue_crops([sel_rec]), self.dialogue_crops)
+            self.presses.append("confirm")
+            self.press_outcomes.append(f"confirm (selected {target_poke_name})")
+            if self._last_terminated or self._last_truncated:
+                return
+            for _ in range(3):
+                if self._last_terminated or self._last_truncated:
+                    return
+                frame = self._get_state()["core"]["current_frame"]
+                sub_info = read_party_action_subbox(frame)
+                if sub_info is not None:
+                    break
+                w_rec = self._take_action(WaitAction)
+                drop_prefix_crops(captured_dialogue_crops([w_rec]), self.dialogue_crops)
+        if sub_info is None:
+            return
+        options, cur_opt = sub_info
+        target_opt_idx = next(
+            (
+                i
+                for i, opt in enumerate(options)
+                if opt == field_move or field_move.startswith(opt) or opt.startswith(field_move)
+            ),
+            None,
+        )
+        if target_opt_idx is None:
+            return
+        if self._current_call is None:
+            self._begin_scripted(f"select {field_move} from party action submenu")
+        for _ in range(len(options) + 1):
+            if self._last_terminated or self._last_truncated:
+                return
+            cur_fr = self._get_state()["core"]["current_frame"]
+            cur_sub = read_party_action_subbox(cur_fr)
+            if cur_sub is None:
+                return
+            c_opts, c_hi = cur_sub
+            if c_hi and (c_hi == field_move or field_move.startswith(c_hi) or c_hi.startswith(field_move)):
+                break
+            c_idx = c_opts.index(c_hi) if c_hi in c_opts else 0
+            t_idx = next(
+                (
+                    i
+                    for i, opt in enumerate(c_opts)
+                    if opt == field_move or field_move.startswith(opt) or opt.startswith(field_move)
+                ),
+                target_opt_idx,
+            )
+            step_dir = "down" if t_idx > c_idx else "up"
+            rec = self._take_action(MenuAction, menu_action=step_dir)
+            drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
+            self.presses.append(step_dir)
+            self.press_outcomes.append(step_dir)
+        if self._last_terminated or self._last_truncated:
+            return
+        self._attempted_party_field_move = True
+        before_confirm = self._get_state()["core"]["current_frame"]
+        act_rec = self._take_action(MenuAction, menu_action="confirm")
+        drop_prefix_crops(captured_dialogue_crops([act_rec]), self.dialogue_crops)
+        self.presses.append("confirm")
+        self.press_outcomes.append(f"confirm (selected {field_move})")
+        self._scan_field_move_rejection_frame(act_rec.frame_before)
+        self._scan_field_move_rejection_frame(act_rec.frame_after)
+        if self._last_terminated or self._last_truncated:
+            return
+        after_confirm = self._get_state()["core"]["current_frame"]
+        state = self._effective_menu_state(after_confirm)
+        if state != AgentState.IN_MENU:
+            self._settle_overworld_menu_transition_dialogue(before_confirm)
+            return
+        if self._should_settle_menu_dialogue(before_confirm, after_confirm, "confirm"):
+            self._settle_menu_dialogue()
+            if self._last_terminated or self._last_truncated:
+                return
+            after_settle = self._get_state()["core"]["current_frame"]
+            self._scan_field_move_rejection_frame(after_settle)
+            if self._effective_menu_state(after_settle) != AgentState.IN_MENU:
+                self._settle_overworld_menu_transition_dialogue(before_confirm)
+
     def _auto_scroll_bag_for_status_item(self) -> None:
-        if self._completed_tm_hm_party_attempt or self._task_wants_move_teaching():
+        if (
+            self._completed_tm_hm_party_attempt
+            or self._task_wants_move_teaching()
+            or self._task_wants_overworld_party_field_move()
+        ):
             return
         clause = self._task_bag_clause()
         if (
@@ -9444,13 +9787,15 @@ Press: <one of up, down, left, right, confirm, back>
         return self._get_state()["pokemon_core"]["agent_state"]
 
     def _open_main_menu(self) -> Optional[int]:
-        frame = self._get_state()["core"]["current_frame"]
-        output = self._vlm_call(self.OPEN_TAG, texts=self.OPEN_PROMPT.replace("[TASK]", self._task.strip()),
-                                images=[frame], max_new_tokens=self.MAX_NEW_TOKENS)
-        entry = (parse_key_value(output, "Entry") or "").strip().lower()
-        entry = next((option for option in OpenMenuAction.options if option in entry), None)
+        entry = self._infer_start_menu_entry()
         if entry is None:
-            return self._fail(MENU_OPEN_FAILED, "menu_entry_unreadable", output)
+            frame = self._get_state()["core"]["current_frame"]
+            output = self._vlm_call(self.OPEN_TAG, texts=self.OPEN_PROMPT.replace("[TASK]", self._task.strip()),
+                                    images=[frame], max_new_tokens=self.MAX_NEW_TOKENS)
+            entry_raw = (parse_key_value(output, "Entry") or "").strip().lower()
+            entry = next((option for option in OpenMenuAction.options if option in entry_raw), None)
+            if entry is None:
+                return self._fail(MENU_OPEN_FAILED, "menu_entry_unreadable", output)
         record = self._take_action(OpenMenuAction, option=entry)
         drop_prefix_crops(captured_dialogue_crops([record]), self.dialogue_crops)
         if self._last_terminated:
@@ -9949,7 +10294,7 @@ Press: <one of up, down, left, right, confirm, back>
             or self._completed_field_move_rejection
         ):
             return
-        if not self._completed_field_move_rejection:
+        if not self._completed_field_move_rejection and not self._completed_tm_hm_party_attempt:
             if any(self._bag_target_matches(it) for it in self._seen_bag_items):
                 return
             raw = self._task or ""
@@ -10064,6 +10409,18 @@ Press: <one of up, down, left, right, confirm, back>
         )
         consecutive_invalid = 0
         for _ in range(self._max_steps):
+            frame = self._get_state()["core"]["current_frame"]
+            self._scan_move_learning_frame(frame)
+            self._scan_field_move_rejection_frame(frame)
+            state = self._effective_menu_state(frame)
+            if state != AgentState.IN_MENU:
+                code, reason = LEFT_MENU_OUTCOMES.get(state, (MENU_OK, "menu_closed"))
+                return self._finish(code, reason)
+            self._auto_navigate_overworld_party_field_move()
+            if self._last_terminated:
+                return self._finish(MENU_TERMINATED, "terminated")
+            if self._last_truncated:
+                return self._finish(MENU_TRUNCATED, "truncated")
             frame = self._get_state()["core"]["current_frame"]
             self._scan_move_learning_frame(frame)
             self._scan_field_move_rejection_frame(frame)

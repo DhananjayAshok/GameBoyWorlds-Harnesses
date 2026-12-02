@@ -4336,6 +4336,20 @@ class PokemonStrategist:
                         p_seg = gmap.resolve(doors_cur[0]["leads_to"], (0, 0))[0]
                         if gmap.frontier(p_seg) or any(d.get("leads_to") is None for d in gmap.reachable_door_list(p_seg)):
                             return True
+            if len(new_warps) == 1 and not any(k in desc_low for k in ("exit", "leave", "return to")):
+                raw_from = new_warps[0][1]
+                from_seg = gmap.resolve(raw_from[0] if isinstance(raw_from, (tuple, list)) else int(raw_from), (0, 0))[0]
+                is_indoor_from = (
+                    gmap.is_indoor_building_segment(from_seg)
+                    if hasattr(gmap, "is_indoor_building_segment")
+                    else (gmap.info(from_seg).kind == "building")
+                )
+                if (
+                    is_indoor_from
+                    and len(gmap.reachable_door_list(from_seg)) <= 1
+                    and gmap.branch_exploration(cur_seg, from_seg)["exhausted"]
+                ):
+                    return True
             if seg_kind == "building" and new_warps:
                 parent_seg = gmap.parent(cur_seg)
                 if (

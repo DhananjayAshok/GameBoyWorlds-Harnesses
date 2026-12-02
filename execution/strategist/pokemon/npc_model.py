@@ -111,6 +111,10 @@ DECLINED_TRADE_PATTERN = re.compile(
 POKEMON_CRY_DIALOGUE_PATTERN = re.compile(
     r"^\s*([A-Z0-9♂♀.'\-]{2,12}):\s*([A-Za-z0-9!'’.,\-\s]{1,25}[!?.])\s*$"
 )
+EMPTY_CONTAINER_FLAVOR_PATTERN = re.compile(
+    r"\b(?:only\s+trash(?:\s+here)?|nothing\s+in\s+here|nothing\s+inside|it's\s+empty|is\s+empty)\b",
+    re.IGNORECASE,
+)
 HUMAN_SPEECH_TOKENS = frozenset({
     "hey", "wait", "hi", "hello", "yo", "what", "who", "where", "why", "how",
     "this", "that", "there", "here", "you", "me", "my", "we", "our", "your",
@@ -224,6 +228,17 @@ def _match_pokemon_cry_summary(text: str) -> Optional[Tuple[str, str]]:
     return (f'{mon_name} makes its cry ("{cry_body}").', "other")
 
 
+def _match_empty_container_summary(text: str) -> Optional[Tuple[str, str]]:
+    if not text or not text.strip():
+        return None
+    if GIFT_OR_QUEST_PATTERN.search(text) or ACTIONABLE_DIALOGUE_PATTERN.search(text):
+        return None
+    joined = " ".join(_clean_dialogue_lines(text))
+    if not EMPTY_CONTAINER_FLAVOR_PATTERN.search(joined):
+        return None
+    return (f'The player checked a container and found nothing useful ("{joined[:120]}").', "info")
+
+
 def is_routine_service_text(text: str) -> bool:
     if not text or not text.strip():
         return False
@@ -233,6 +248,7 @@ def is_routine_service_text(text: str) -> bool:
         _match_item_pickup(text) is not None
         or _match_declined_trade_summary(text) is not None
         or _match_pokemon_cry_summary(text) is not None
+        or _match_empty_container_summary(text) is not None
     ):
         return True
     return bool(HEALING_SERVICE_PATTERN.search(text) or SHOP_SERVICE_PATTERN.search(text))
@@ -251,6 +267,9 @@ def routine_service_summary(text: str) -> Optional[Tuple[str, str]]:
     cry_summary = _match_pokemon_cry_summary(text)
     if cry_summary is not None:
         return cry_summary
+    empty_summary = _match_empty_container_summary(text)
+    if empty_summary is not None:
+        return empty_summary
     if HEALING_SERVICE_PATTERN.search(text):
         return ("The Pokémon Center nurse welcomed the player and healed their Pokémon to full health.", "other")
     if SHOP_SERVICE_PATTERN.search(text):
