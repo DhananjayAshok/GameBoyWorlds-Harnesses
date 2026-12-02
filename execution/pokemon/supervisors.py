@@ -51,7 +51,13 @@ from execution.pokemon.prompts import (PLAYTHROUGH_ACHIEVABLE_PROMPT, PLAYTHROUG
 from execution.strategist.pokemon.global_map.model import OCCUPIED, UNKNOWN, is_door
 from execution.strategist.pokemon.global_map.routes import blocked_target_cells
 from execution.strategist.pokemon.party_state import PartyInventoryState
-from execution.strategist.pokemon.global_map.text import LEGEND, ascii_window, door_lines, frontier_targets
+from execution.strategist.pokemon.global_map.text import (
+    LEGEND,
+    ascii_window,
+    door_lines,
+    frontier_targets,
+    traversed_walkway_lines,
+)
 from execution.report import ExecutorReport
 from execution.supervisors.base import Supervisor
 from utils import log_error, log_warn, parse_int, parse_key_value, parse_list, parse_yes_no
@@ -1023,6 +1029,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if blocked_lines:
             lines.append("Blocked movement directions recorded in this area during this episode (do NOT repeat these from the same coordinate):")
             lines.extend(blocked_lines)
+        lines += traversed_walkway_lines(gmap, local_kinds, blocked_moves=seg_blocked_moves)
         lines += door_lines(gmap, local_kinds, blocked_moves=seg_blocked_moves)
         frontier_count = len(gmap.frontier())
         targets, _ = frontier_targets(gmap, local_kinds, blocked_moves=seg_blocked_moves)

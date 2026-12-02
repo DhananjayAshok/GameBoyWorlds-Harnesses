@@ -695,6 +695,63 @@ def sanitize_stale_notepad_routes(
                 continue
         cleaned.append(line)
     text = "\n".join(cleaned)
+    placeholder_re = re.compile(
+        r"`?route\s+blocked\s+by\s+wall\s+[—-]\s+use\s+live\s+mapped\s+routes\s+below`?",
+        re.IGNORECASE,
+    )
+    if placeholder_re.search(text):
+        from execution.strategist.pokemon.global_map.text import traversed_walkway_info
+
+        walkway_items = traversed_walkway_info(gmap, blocked_moves=blocked_moves)
+        primary_walkway = walkway_items[0] if walkway_items else None
+        raw_lines = text.splitlines()
+        repaired_lines: List[str] = []
+        idx_r = 0
+        while idx_r < len(raw_lines):
+            ln_r = raw_lines[idx_r]
+            ind_r = len(ln_r) - len(ln_r.lstrip())
+            if re.match(r"^\s*-\s+", ln_r) and ind_r >= 4:
+                j_r = idx_r
+                sub_bullets: List[str] = []
+                while j_r < len(raw_lines):
+                    cand_ln = raw_lines[j_r]
+                    cand_ind = len(cand_ln) - len(cand_ln.lstrip())
+                    if cand_ind == ind_r and re.match(r"^\s*-\s+", cand_ln):
+                        sub_bullets.append(cand_ln)
+                        j_r += 1
+                    else:
+                        break
+                if sum(1 for sb in sub_bullets if placeholder_re.search(sb)) >= 2 and primary_walkway is not None:
+                    w_moves = primary_walkway["path_moves"]
+                    w_dx, w_dy = primary_walkway["dx"], primary_walkway["dy"]
+                    w_tx, w_ty = primary_walkway["target"]
+                    repaired_lines.append(
+                        f"{' ' * ind_r}- `{w_moves}` to `({w_dx}, {w_dy})` [area `({w_tx}, {w_ty})`]"
+                    )
+                    idx_r = j_r
+                    continue
+            if placeholder_re.search(ln_r):
+                if primary_walkway is not None:
+                    ln_r = placeholder_re.sub(f"`{primary_walkway['path_moves']}`", ln_r)
+                else:
+                    m_to_coord = re.search(r"\bto\s+`?\((-?\d+),\s*(-?\d+)\)`?", ln_r, re.IGNORECASE)
+                    repaired_coord = False
+                    if m_to_coord:
+                        tx_c, ty_c = int(m_to_coord.group(1)), int(m_to_coord.group(2))
+                        for goal_cand in ((px + tx_c, py + ty_c), (tx_c, ty_c)):
+                            found_c = path_in_segment(
+                                gmap, cur_seg, (px, py), goal_cand, blocked_moves=blocked_moves
+                            )
+                            if found_c is not None and found_c[1]:
+                                ln_r = placeholder_re.sub(f"`{compress_moves(found_c[1])}`", ln_r)
+                                repaired_coord = True
+                                break
+                    if not repaired_coord:
+                        idx_r += 1
+                        continue
+            repaired_lines.append(ln_r)
+            idx_r += 1
+        text = "\n".join(repaired_lines)
     has_live_cuttable = any(
         "interactable object" in getattr(c, "tags", ())
         for c in seg.values()
@@ -1278,6 +1335,18 @@ class PokemonStrategist:
             init_kwargs=self._run_config(),
             episodes=self._load_prior_episodes(),
         )
+        if self.notepad.text.strip() and self.global_map.current:
+            init_notes = sanitize_stale_notepad_routes(
+                self.notepad.text,
+                self.global_map,
+                self._current_segment_blocked_moves(),
+            )
+            init_notes = sanitize_stale_notepad_bag_status(
+                init_notes,
+                self._healing_bag_empty,
+            )
+            if init_notes != self.notepad.text:
+                self.notepad.update(init_notes, episode_number=self.start_episode)
         self._write_provenance()
         self.save_all(self.start_episode)
 

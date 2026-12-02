@@ -924,6 +924,132 @@ def door_lines(
     return lines
 
 
+def traversed_walkway_info(
+    gmap: GlobalMap,
+    local_kinds: Optional[Dict[Cell, str]] = None,
+    blocked_moves: Optional[Dict[Cell, Iterable[str]]] = None,
+) -> List[Dict[str, Any]]:
+    from .model import DIRECTIONS
+    from .routes import compress_moves
+
+    if not gmap.current or not hasattr(gmap, "_is_traversed_dark_walkway_cell"):
+        return []
+    cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
+    seg = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else gmap.current
+    visits_here = gmap.visits[cur_seg] if 0 <= cur_seg < len(getattr(gmap, "visits", ())) else {}
+    dark_visited = {
+        pos
+        for pos, cnt in visits_here.items()
+        if cnt > 0
+        and seg.get(pos) is not None
+        and seg[pos].kind == WALKABLE
+        and gmap._is_traversed_dark_walkway_cell(cur_seg, pos, seg.get(pos))
+    }
+    if len(dark_visited) < 3:
+        return []
+    platform_entries_set = set()
+    for dpos in sorted(dark_visited):
+        for ox, oy in DIRECTIONS.values():
+            nb = (dpos[0] + ox, dpos[1] + oy)
+            if nb not in dark_visited and visits_here.get(nb, 0) > 0:
+                mc = seg.get(nb)
+                if mc is not None and mc.kind == WALKABLE:
+                    platform_entries_set.add(nb)
+    platform_entries = sorted(platform_entries_set)
+    if not platform_entries:
+        return []
+    endpoints: List[Tuple[Cell, Cell]] = []
+    seen_targets = set()
+    for pe in platform_entries:
+        comp = {pe}
+        queue = [pe]
+        while queue:
+            cur = queue.pop(0)
+            for ox, oy in DIRECTIONS.values():
+                nb = (cur[0] + ox, cur[1] + oy)
+                if nb not in comp and nb not in dark_visited and visits_here.get(nb, 0) > 0:
+                    if abs(nb[0] - pe[0]) + abs(nb[1] - pe[1]) <= 2:
+                        mc = seg.get(nb)
+                        if mc is not None and mc.kind == WALKABLE:
+                            comp.add(nb)
+                            queue.append(nb)
+        best_c = pe
+        for c in sorted(comp):
+            has_occ = any(
+                seg.get((c[0] + ox, c[1] + oy)) is not None and seg[(c[0] + ox, c[1] + oy)].kind == OCCUPIED
+                for ox, oy in DIRECTIONS.values()
+            )
+            has_door = any(
+                seg.get((c[0] + ox, c[1] + oy)) is not None and is_door(seg[(c[0] + ox, c[1] + oy)])
+                for ox in (-1, 0, 1)
+                for oy in (-1, 0, 1)
+            )
+            if has_occ and not has_door:
+                best_c = c
+        if best_c not in seen_targets:
+            seen_targets.add(best_c)
+            endpoints.append((pe, best_c))
+    previous = _mapped_paths_from_start(gmap, blocked_moves=blocked_moves, local_kinds=local_kinds)
+    items: List[Dict[str, Any]] = []
+    for pe, target_c in endpoints:
+        if target_c == (px, py) or pe == (px, py):
+            continue
+        moves = _reconstruct_moves(previous, target_c)
+        if not moves:
+            continue
+        cx, cy = px, py
+        dark_cnt = 0
+        for d, m in moves:
+            dx_step, dy_step = DIRECTIONS[d]
+            step = 2 if m == "jump" else 1
+            cx, cy = cx + dx_step * step, cy + dy_step * step
+            if (cx, cy) in dark_visited:
+                dark_cnt += 1
+        if dark_cnt == 0:
+            continue
+        dx, dy = target_c[0] - px, target_c[1] - py
+        steps = abs(dx) + abs(dy)
+        p_moves = compress_moves(moves)
+        p_steps = len(moves)
+        next_leg = project_route_next_leg(gmap, moves, local_kinds=local_kinds, goal_rel=(dx, dy))
+        items.append({
+            "entry": pe,
+            "target": target_c,
+            "dx": dx,
+            "dy": dy,
+            "steps": steps,
+            "sector": sector(dx, dy) if steps else "here",
+            "dark_steps": dark_cnt,
+            "path_steps": p_steps,
+            "path_moves": p_moves,
+            "next_leg": next_leg,
+        })
+    items.sort(key=lambda it: (-it["dark_steps"], -it["path_steps"], it["steps"]))
+    return items
+
+
+def traversed_walkway_lines(
+    gmap: GlobalMap,
+    local_kinds: Optional[Dict[Cell, str]] = None,
+    blocked_moves: Optional[Dict[Cell, Iterable[str]]] = None,
+) -> List[str]:
+    items = traversed_walkway_info(gmap, local_kinds=local_kinds, blocked_moves=blocked_moves)
+    if not items:
+        return []
+    lines = [
+        "Traversed walkway path across dark/invisible floor in this area "
+        "(x = steps to the right, y = steps up, measured from you):"
+    ]
+    for it in items:
+        tx, ty = it["target"]
+        leg_note = f" [next on-screen leg: {it['next_leg']}]" if it.get("next_leg") else ""
+        lines.append(
+            f"- to ({it['dx']}, {it['dy']}) [area ({tx}, {ty})], {it['steps']} steps {it['sector']}: "
+            f"mapped route ({it['path_steps']} moves): {it['path_moves']}{leg_note}"
+        )
+    return lines
+
+
 def elsewhere_lines(gmap: GlobalMap, groups: List[Dict[str, Any]]) -> List[str]:
     lines = []
     for i, g in enumerate(groups, 1):
