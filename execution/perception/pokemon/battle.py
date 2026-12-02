@@ -393,17 +393,40 @@ def is_wavy_scanline_wipe_against(ref_frame: np.ndarray, cur_frame: np.ndarray) 
     return False
 
 
-def _evaluate_cutscene_frame_change(
+def is_vertical_screen_shake(earlier: np.ndarray, later: np.ndarray) -> bool:
+    """Return True if two overworld frames differ by a 1-2 pixel full-screen vertical screen-shake shift."""
+    if earlier is None or later is None or earlier.shape != later.shape:
+        return False
+    if is_blank_or_fade_frame(earlier) or is_blank_or_fade_frame(later):
+        return False
+    a = _grey_frame(earlier).astype(int)
+    b = _grey_frame(later).astype(int)
+    h = min(a.shape[0], 96)
+    if h <= 16:
+        return False
+    raw = int((np.abs(a[:h, :] - b[:h, :]) > CUTSCENE_DIFF_THRESHOLD).sum())
+    if raw < 1200:
+        return False
+    for d in (1, 2):
+        mis_up = float((np.abs(a[d:h, :] - b[:h - d, :]) > CUTSCENE_DIFF_THRESHOLD).mean())
+        mis_dn = float((np.abs(a[:h - d, :] - b[d:h, :]) > CUTSCENE_DIFF_THRESHOLD).mean())
+        if min(mis_up, mis_dn) <= 0.08:
+            return True
+    return False
+
+
+def _evaluate_single_cutscene_frame_change(
     earlier: np.ndarray,
     later: np.ndarray,
     ignore_player_box: bool = False,
     seen_frames: Optional[List[np.ndarray]] = None,
-) -> Tuple[bool, bool]:
-    """Return (is_changing, is_screen_wide) between two overworld frames."""
+    active_tile_mask: Optional[np.ndarray] = None,
+) -> Tuple[bool, bool, Optional[np.ndarray]]:
+    """Return (is_changing, is_screen_wide, raw_active_tile_mask) between two overworld frames."""
     if earlier is None or later is None or earlier.shape != later.shape:
-        return False, False
+        return False, False, None
     if np.array_equal(earlier, later):
-        return False, False
+        return False, False, None
     a = _grey_frame(earlier).astype(int)
     b = _grey_frame(later).astype(int)
     diff = np.abs(a - b) > CUTSCENE_DIFF_THRESHOLD
@@ -412,16 +435,16 @@ def _evaluate_cutscene_frame_change(
         diff[56:80, 64:80] = False
     raw_sum = int(diff.sum())
     if raw_sum < CUTSCENE_DIFF_MIN_PIXELS:
-        return False, False
+        return False, False, None
     if is_wavy_scanline_wipe_against(earlier, later):
-        return True, True
+        return True, True, None
     if is_vertical_screen_shake(earlier, later):
-        return True, True
+        return True, True, None
     n_rows = (diff.shape[0] // TILE_SIZE) * TILE_SIZE
     n_cols = (diff.shape[1] // TILE_SIZE) * TILE_SIZE
     if n_rows == 0 or n_cols == 0:
         changing = raw_sum >= CUTSCENE_DIFF_MIN_PIXELS
-        return changing, raw_sum >= CUTSCENE_SCREEN_WIDE_MIN_PIXELS
+        return changing, raw_sum >= CUTSCENE_SCREEN_WIDE_MIN_PIXELS, None
     ty, tx = n_rows // TILE_SIZE, n_cols // TILE_SIZE
 
     a_tiles = a[:n_rows, :n_cols].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
@@ -504,9 +527,10 @@ def _evaluate_cutscene_frame_change(
         diff = diff & ~bg_mask
 
     if int(diff.sum()) < CUTSCENE_DIFF_MIN_PIXELS:
-        return False, False
+        return False, False, None
 
     t_raw = diff[:n_rows, :n_cols].reshape(ty, TILE_SIZE, tx, TILE_SIZE).sum(axis=(1, 3))
+    raw_active_mask = t_raw >= CUTSCENE_TILE_MIN_PIXELS
     t_min = t_raw.copy()
     b_in_a_h = np.zeros_like(diff)
     a_in_b_h = np.zeros_like(diff)
@@ -550,22 +574,24 @@ def _evaluate_cutscene_frame_change(
             td = diff_d[:n_rows, :n_cols].reshape(ty, TILE_SIZE, tx, TILE_SIZE).sum(axis=(1, 3))
             t_min = np.minimum(t_min, np.minimum(tu, td))
             b_in_a_v[d:, :] |= np.abs(b[d:, :] - a[:-d, :]) <= CUTSCENE_DIFF_THRESHOLD
-            b_in_a_v[:-d, :] |= np.abs(b[:-d, :] - a[d:, :]) <= CUTSCENE_DIFF_THRESHOLD
+            b_in_a_v[:-d] |= np.abs(b[:-d, :] - a[d:, :]) <= CUTSCENE_DIFF_THRESHOLD
             a_in_b_v[d:, :] |= np.abs(a[d:, :] - b[:-d, :]) <= CUTSCENE_DIFF_THRESHOLD
-            a_in_b_v[:-d, :] |= np.abs(a[:-d, :] - b[d:, :]) <= CUTSCENE_DIFF_THRESHOLD
+            a_in_b_v[:-d] |= np.abs(a[:-d, :] - b[d:, :]) <= CUTSCENE_DIFF_THRESHOLD
 
     dh = diff & ~(b_in_a_h & a_in_b_h)
     dv = diff & ~(b_in_a_v & a_in_b_v)
     th = dh[:n_rows, :n_cols].reshape(ty, TILE_SIZE, tx, TILE_SIZE).sum(axis=(1, 3))
     tv = dv[:n_rows, :n_cols].reshape(ty, TILE_SIZE, tx, TILE_SIZE).sum(axis=(1, 3))
     t_min = np.minimum(t_min, np.minimum(th, tv))
+    if active_tile_mask is not None and active_tile_mask.shape == t_min.shape:
+        t_min = np.where(active_tile_mask, t_min, 0)
 
     sig_tiles = t_min >= CUTSCENE_TILE_MIN_PIXELS
     n_sig_tiles = int(sig_tiles.sum())
     sig_sum = int(t_min[sig_tiles].sum())
     changing = sig_sum >= CUTSCENE_DIFF_MIN_PIXELS
     adj_sprite_wiggle = False
-    if not changing and not ignore_player_box:
+    if not changing and active_tile_mask is None and not ignore_player_box:
         player_tiles = t_raw[7:10, 8:10]
         if int(player_tiles[player_tiles >= CUTSCENE_TILE_MIN_PIXELS].sum()) >= CUTSCENE_PLAYER_SPIN_MIN_PIXELS:
             changing = True
@@ -576,11 +602,18 @@ def _evaluate_cutscene_frame_change(
                     changing = True
                     adj_sprite_wiggle = True
                     break
+    if not changing and active_tile_mask is None and (not seen_frames or len(seen_frames) < 3):
+        n_raw_sig = int(raw_active_mask.sum())
+        raw_sig_sum = int(t_raw[raw_active_mask].sum())
+        if n_raw_sig >= 8 and raw_sig_sum >= 140 and int(t_raw.max()) >= 20:
+            changing = True
+            n_sig_tiles = max(n_sig_tiles, n_raw_sig)
+            sig_sum = max(sig_sum, raw_sig_sum)
     screen_wide = changing and (
         n_sig_tiles >= CUTSCENE_SCREEN_WIDE_MIN_TILES
         or sig_sum >= CUTSCENE_SCREEN_WIDE_MIN_PIXELS
     )
-    if changing and not screen_wide and not adj_sprite_wiggle and seen_frames:
+    if changing and (not screen_wide or active_tile_mask is not None) and not adj_sprite_wiggle and seen_frames:
         prior_frames = [
             _grey_frame(fr).astype(int) if fr.ndim == 3 or fr.dtype != int else fr
             for fr in seen_frames[:-1]
@@ -606,7 +639,39 @@ def _evaluate_cutscene_frame_change(
                         t_novel[iy, ix] = 0
             novel_sig = t_novel >= CUTSCENE_TILE_MIN_PIXELS
             changing = int(t_novel[novel_sig].sum()) >= CUTSCENE_DIFF_MIN_PIXELS
-    return changing, screen_wide
+            if active_tile_mask is not None:
+                screen_wide = changing and (
+                    int(novel_sig.sum()) >= CUTSCENE_SCREEN_WIDE_MIN_TILES
+                    or int(t_novel[novel_sig].sum()) >= CUTSCENE_SCREEN_WIDE_MIN_PIXELS
+                )
+    return changing, screen_wide, raw_active_mask
+
+
+def _evaluate_cutscene_frame_change(
+    earlier: np.ndarray,
+    later: np.ndarray,
+    ignore_player_box: bool = False,
+    seen_frames: Optional[List[np.ndarray]] = None,
+) -> Tuple[bool, bool]:
+    """Return (is_changing, is_screen_wide) between two overworld frames."""
+    changing, screen_wide, active_mask = _evaluate_single_cutscene_frame_change(
+        earlier, later, ignore_player_box=ignore_player_box, seen_frames=seen_frames
+    )
+    if changing or active_mask is None or not np.any(active_mask) or not seen_frames or len(seen_frames) < 3:
+        return changing, screen_wide
+    idx_back = max(0, len(seen_frames) - 5)
+    ref_frame = seen_frames[idx_back]
+    if ref_frame is not None and ref_frame is not earlier:
+        cum_changing, cum_screen_wide, _ = _evaluate_single_cutscene_frame_change(
+            ref_frame,
+            later,
+            ignore_player_box=ignore_player_box,
+            seen_frames=seen_frames,
+            active_tile_mask=active_mask,
+        )
+        if cum_changing:
+            return True, screen_wide or cum_screen_wide
+    return False, False
 
 
 def is_cutscene_frame_changing(
@@ -623,34 +688,16 @@ def is_cutscene_frame_changing(
 
 
 def is_screen_wide_cutscene_change(
-    earlier: np.ndarray, later: np.ndarray, ignore_player_box: bool = False
+    earlier: np.ndarray,
+    later: np.ndarray,
+    ignore_player_box: bool = False,
+    seen_frames: Optional[List[np.ndarray]] = None,
 ) -> bool:
     """Return True if a screen-wide palette flash, battle wipe, or camera scroll occurred between frames."""
-    _, screen_wide = _evaluate_cutscene_frame_change(earlier, later, ignore_player_box=ignore_player_box)
+    _, screen_wide = _evaluate_cutscene_frame_change(
+        earlier, later, ignore_player_box=ignore_player_box, seen_frames=seen_frames
+    )
     return screen_wide
-
-
-def is_vertical_screen_shake(earlier: np.ndarray, later: np.ndarray) -> bool:
-    """Return True if two overworld frames differ by a 1-2 pixel full-screen vertical screen-shake shift."""
-    if earlier is None or later is None or earlier.shape != later.shape:
-        return False
-    if is_blank_or_fade_frame(earlier) or is_blank_or_fade_frame(later):
-        return False
-    a = _grey_frame(earlier).astype(int)
-    b = _grey_frame(later).astype(int)
-    h = min(a.shape[0], 96)
-    if h <= 16:
-        return False
-    raw = int((np.abs(a[:h, :] - b[:h, :]) > CUTSCENE_DIFF_THRESHOLD).sum())
-    if raw < 1200:
-        return False
-    for d in (1, 2):
-        mis_up = float((np.abs(a[d:h, :] - b[:h - d, :]) > CUTSCENE_DIFF_THRESHOLD).mean())
-        mis_dn = float((np.abs(a[:h - d, :] - b[d:h, :]) > CUTSCENE_DIFF_THRESHOLD).mean())
-        if min(mis_up, mis_dn) <= 0.08:
-            return True
-    return False
-
 
 def is_missing_overworld_player_sprite(frame: np.ndarray) -> bool:
     """Return True if the overworld player sprite is absent from the center tile [64:80, 64:80] (e.g. during a drop-in warp)."""

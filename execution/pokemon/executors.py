@@ -224,6 +224,7 @@ INTERACT_MAX_CUTSCENE_WAIT = 30
 INTERACT_POST_MOTION_WAIT = 5
 INTERACT_POST_WARP_BANNER_WAIT = 6
 PURE_DIFF_MAX_CUTSCENE_WAIT = 10
+CUTSCENE_OFFSCREEN_BUFFER_WAIT = 18
 INTERACT_MODAL_MAX_PRESSES = 8
 MAX_INTERACT_DIALOGUE_STEPS = 10
 
@@ -322,6 +323,8 @@ def settle_overworld_free_roam(
     saw_overlay_or_fade = False
     saw_emote_or_dialogue = False
     saw_activity = False
+    active_cutscene_ticks = 0
+    saw_post_cutscene_fade = False
     static_stage_waits = 0
     static_missing_player_waits = 0
     pure_move_settle = not record_dialogue_settled and not include_top_box
@@ -411,13 +414,15 @@ def settle_overworld_free_roam(
             saw_overlay_or_fade = True
         elif after_frame is not None:
             seen_frames.append(after_frame)
+            if len(seen_frames) > 16:
+                del seen_frames[:-16]
         vert_shake = is_vertical_screen_shake(before_frame, after_frame)
         frame_changing = vert_shake or is_cutscene_frame_changing(before_frame, after_frame, seen_frames=seen_frames)
         screen_wide = (
             vert_shake
             or (
                 frame_changing
-                and is_screen_wide_cutscene_change(before_frame, after_frame)
+                and is_screen_wide_cutscene_change(before_frame, after_frame, seen_frames=seen_frames)
                 and not (pure_move_settle and not fade_now and is_camera_scroll_change(before_frame, after_frame))
             )
         )
@@ -444,8 +449,14 @@ def settle_overworld_free_roam(
         active_now = frame_changing or overlay_or_emote_now or (missing_before and not missing_after)
         if active_now:
             saw_activity = True
+            active_cutscene_ticks += 1
+            if fade_now and active_cutscene_ticks >= 12:
+                saw_post_cutscene_fade = True
+                post_motion_remaining = min(post_motion_remaining, post_motion_wait)
             if saw_fade and has_bottom_location_banner(after_frame):
                 post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
+            elif active_cutscene_ticks >= 12 and not saw_post_cutscene_fade:
+                post_motion_remaining = max(post_motion_remaining, max(post_motion_wait, CUTSCENE_OFFSCREEN_BUFFER_WAIT))
             elif missing_before and not missing_after:
                 post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
             elif not saw_emote_or_dialogue and (
@@ -465,9 +476,6 @@ def settle_overworld_free_roam(
         elif post_motion_remaining > 0:
             post_motion_remaining -= 1
 
-    if state == AgentState.IN_MENU and settle_menu_fn is not None and not is_done_fn():
-        state = settle_menu_fn()
-    if state == AgentState.FREE_ROAM and not is_done_fn():
         end_step = getattr(getattr(env, "_emulator", None), "step_count", None)
         if end_step is not None:
             try:
@@ -2092,22 +2100,22 @@ class GridMoveExecutor(PolicyExecutor):
         drop_prefix_crops(captured_dialogue_crops([wait_record]), self.dialogue_crops)
         return wait_record.frame_before, wait_record.frame_after
 
-    def _settle_free_roam(self):
+    def _settle_free_roam(self, cutscene_retry: bool = False):
         state, _, saw_activity = settle_overworld_free_roam(
             env=self._env,
             get_state_fn=lambda: self._get_state()["pokemon_core"]["agent_state"],
             get_frame_fn=lambda: self._get_state()["core"]["current_frame"],
             is_done_fn=lambda: bool(self._last_terminated or self._last_truncated),
             step_wait_fn=self._step_wait_with_crops,
-            settle_wait=MOVE_SETTLE_WAIT,
-            max_cutscene_wait=MOVE_MAX_CUTSCENE_WAIT,
+            settle_wait=max(MOVE_SETTLE_WAIT, 6) if cutscene_retry else MOVE_SETTLE_WAIT,
+            max_cutscene_wait=FREE_MAX_CUTSCENE_WAIT if cutscene_retry else MOVE_MAX_CUTSCENE_WAIT,
             post_motion_wait=MOVE_POST_MOTION_WAIT,
             post_warp_banner_wait=MOVE_POST_WARP_BANNER_WAIT,
             stop_on_overlay=True,
-            include_top_box=False,
-            record_dialogue_settled=False,
-            respect_last_settled=True,
-            ignore_localized_motion=True,
+            include_top_box=cutscene_retry,
+            record_dialogue_settled=cutscene_retry,
+            respect_last_settled=not cutscene_retry,
+            ignore_localized_motion=not cutscene_retry,
             settle_menu_fn=self._settle_menu_state,
         )
         self._saw_cutscene_activity = saw_activity
@@ -2334,7 +2342,8 @@ class GridMoveExecutor(PolicyExecutor):
                     is_cutscene_frame_changing(record.frame_before, record.frame_after)
                     or has_bottom_dialogue_box(record.frame_after)
                 )
-                state = self._settle_free_roam()
+                known_walkable_blocked = taken == 0 and not action_return.get("rotated") and self._is_known_walkable_step_target(direction)
+                state = self._settle_free_roam(cutscene_retry=bool(step_moved_screen or known_walkable_blocked))
                 if self._last_terminated:
                     return self._fail(MOVE_TERMINATED, "terminated")
                 if self._last_truncated:
@@ -2349,7 +2358,7 @@ class GridMoveExecutor(PolicyExecutor):
                     or int(getattr(getattr(self._env, "_map", None), "lost", 0) or 0) > 0
                 ):
                     return None
-                if ((step_moved_screen or self._saw_cutscene_activity or (taken == 0 and self._is_known_walkable_step_target(direction)))
+                if ((step_moved_screen or self._saw_cutscene_activity or known_walkable_blocked)
                         and not retried_after_cutscene
                         and self._n_moves < self._max_steps):
                     retried_after_cutscene = True
@@ -2359,7 +2368,6 @@ class GridMoveExecutor(PolicyExecutor):
                     and before_place is not None
                     and settled_place == before_place
                 ):
-                    gmap = getattr(self._env, "_map", None)
                     if gmap is not None and getattr(gmap, "pos", None) is not None:
                         expected_pos = (
                             before_place[1][0] + dx * taken * mult,
@@ -10539,6 +10547,8 @@ DIALOGUE_BUTTON_SETTLE_WAIT = 2
 DIALOGUE_TOP_BOX_PRESSES = 4
 DIALOGUE_TOP_BOX_SCROLL_WAITS = 3
 FREE_SETTLE_WAIT = 5
+FREE_CUTSCENE_TASK_SETTLE_WAIT = 8
+FREE_MAX_CUTSCENE_WAIT = 180
 MENU_SETTLE_WAIT = 1
 
 LEFT_DIALOGUE_CODES = {
@@ -10569,21 +10579,27 @@ class _DialogueSettlingExecutor(PolicyExecutor):
         drop_prefix_crops(captured_dialogue_crops([wait_record]), self.dialogue_crops)
         return wait_record.frame_before, wait_record.frame_after
 
-    def _wait_for_next_box(self, settle_wait: int = DIALOGUE_SETTLE_WAIT):
-        state, _, _ = settle_overworld_free_roam(
+    def _wait_for_next_box(
+        self,
+        settle_wait: int = DIALOGUE_SETTLE_WAIT,
+        max_cutscene_wait: int = DIALOGUE_MAX_CUTSCENE_WAIT,
+    ):
+        state, waited, saw_activity = settle_overworld_free_roam(
             env=self._env,
             get_state_fn=self._agent_state,
             get_frame_fn=self._current_frame,
             is_done_fn=lambda: bool(self._last_terminated or self._last_truncated),
             step_wait_fn=self._step_wait_with_crops,
             settle_wait=settle_wait,
-            max_cutscene_wait=DIALOGUE_MAX_CUTSCENE_WAIT,
+            max_cutscene_wait=max_cutscene_wait,
             post_motion_wait=DIALOGUE_POST_MOTION_WAIT,
             post_warp_banner_wait=DIALOGUE_POST_WARP_BANNER_WAIT,
             stop_on_overlay=True,
             include_top_box=True,
             record_dialogue_settled=True,
         )
+        self._last_settle_waited = waited
+        self._last_settle_saw_activity = saw_activity
         return state
 
     def _settle_state(self):
@@ -10599,14 +10615,22 @@ class _DialogueSettlingExecutor(PolicyExecutor):
             require_waited_for_ready_check=True,
         )
 
-    def _settle_after_step(self, settle_wait: int = DIALOGUE_SETTLE_WAIT):
+    def _settle_after_step(
+        self,
+        settle_wait: int = DIALOGUE_SETTLE_WAIT,
+        max_cutscene_wait: int = DIALOGUE_MAX_CUTSCENE_WAIT,
+    ):
+        self._last_settle_waited = 0
+        self._last_settle_saw_activity = False
         state = self._agent_state()
         if state == AgentState.FREE_ROAM:
-            state = self._wait_for_next_box(settle_wait=settle_wait)
+            state = self._wait_for_next_box(
+                settle_wait=settle_wait,
+                max_cutscene_wait=max_cutscene_wait,
+            )
         if state == AgentState.IN_MENU:
             state = self._settle_state()
         return state
-
     def _capture_current_frame_dialogue_crop(self, frame: Optional[np.ndarray] = None) -> None:
         fr = self._current_frame() if frame is None else frame
         crop = extract_bottom_dialogue_crop(fr)
@@ -11216,7 +11240,17 @@ Press: <one of a, b, start, up, down, left, right>
         combined = f"{task or ''} {termination or ''}".lower()
         return bool(
             re.search(
-                r"\b(?:warp(?:s|ed)?|transition(?:s|ed)?|enter(?:s|ed)?|exit(?:s|ed)?|leave(?:s)?|board(?:s|ed)?|step\s+off|inside|outside)\b",
+                r"\b(?:warp(?:s|ed)?|transition(?:s|ed)?|enter(?:s|ed)?|exit(?:s|ed)?|leave(?:s|ing)?|board(?:s|ed)?|step\s+off|inside|outside|depart(?:s|ed|ure)?|out\s+of|cut[\s-]*scene)\b",
+                combined,
+            )
+        )
+
+    @staticmethod
+    def _task_waits_for_cutscene(task: str, termination: str = "") -> bool:
+        combined = f"{task or ''} {termination or ''}".lower()
+        return bool(
+            re.search(
+                r"\b(?:cut[\s-]*scene|animation|wait(?:ing)?\s+(?:for|through|until|while|out)\b.*\b(?:depart(?:s|ed|ure|ing)?|scroll(?:s|ed|ing)?|leave(?:s|ing)?|disappear(?:s|ed)?|finish(?:es|ed)?)|finishes\s+leaving\s+the\s+screen|scrolled\s+completely\s+off)\b",
                 combined,
             )
         )
@@ -11277,6 +11311,10 @@ Press: <one of a, b, start, up, down, left, right>
                 scrolled_on_screen = step_reg is not None and step_reg[0] != (0, 0)
         mid_place = self._current_map_place() if before_place is not None else None
         displaced = (before_place is not None and mid_place is not None and mid_place != before_place) or scrolled_on_screen
+        waits_cutscene = self._task_waits_for_cutscene(self._task or "", self.termination)
+        cutscene_changed = False
+        self._last_settle_waited = 0
+        self._last_settle_saw_activity = False
         if self._agent_state() == AgentState.FREE_ROAM:
             if press in ("a", "b"):
                 box_or_emote = (
@@ -11291,8 +11329,11 @@ Press: <one of a, b, start, up, down, left, right>
                     )
                     or is_cutscene_frame_changing(record.frame_before, record.frame_after)
                 )
-                if box_or_emote or cutscene_changed:
-                    self._settle_after_step(settle_wait=FREE_SETTLE_WAIT)
+                if box_or_emote or cutscene_changed or waits_cutscene:
+                    self._settle_after_step(
+                        settle_wait=FREE_CUTSCENE_TASK_SETTLE_WAIT if waits_cutscene else FREE_SETTLE_WAIT,
+                        max_cutscene_wait=FREE_MAX_CUTSCENE_WAIT,
+                    )
             elif press in DIRECTIONS:
                 box_or_emote = (
                     has_bottom_dialogue_box(record.frame_after)
@@ -11308,14 +11349,71 @@ Press: <one of a, b, start, up, down, left, right>
                     )
                     or is_cutscene_frame_changing(record.frame_before, record.frame_after, ignore_player_box=True)
                 )
-                if box_or_emote or cutscene_changed:
-                    self._settle_after_step(settle_wait=FREE_SETTLE_WAIT)
+                if box_or_emote or cutscene_changed or (waits_cutscene and not displaced):
+                    self._settle_after_step(
+                        settle_wait=FREE_CUTSCENE_TASK_SETTLE_WAIT if waits_cutscene else FREE_SETTLE_WAIT,
+                        max_cutscene_wait=FREE_MAX_CUTSCENE_WAIT,
+                    )
         elif self._agent_state() == AgentState.IN_MENU:
             self._settle_state()
         if self._last_terminated or self._last_truncated:
             self.press_outcomes.append(press)
             return True
+        cutscene_active = bool(cutscene_changed or getattr(self, "_last_settle_saw_activity", False))
         after_place = self._current_map_place() if before_place is not None else None
+        if (
+            press in DIRECTIONS
+            and cutscene_active
+            and not displaced
+            and before_place is not None
+            and after_place == before_place
+            and self._agent_state() == AgentState.FREE_ROAM
+            and not has_bottom_dialogue_box(self._current_frame())
+            and not self._is_top_box_dialogue()
+            and not is_battle_screen(self._current_frame())
+        ):
+            retry_rec = self._take_action_string(f"button({press})")
+            if retry_rec is not None:
+                record = retry_rec
+                drop_prefix_crops(captured_dialogue_crops([record]), self.dialogue_crops)
+                if self._last_terminated or self._last_truncated:
+                    self.press_outcomes.append(press)
+                    return True
+                step_ev = getattr(self._env, "last_step_event", None)
+                step_status = getattr(step_ev, "status", None) if step_ev is not None else None
+                passed = (
+                    record.transition_states[-1]["core"].get("transition_passed_frames")
+                    if record.transition_states
+                    else (
+                        step_ev.info.get("core", {}).get("transition_passed_frames")
+                        if (step_ev is not None and step_ev.info)
+                        else None
+                    )
+                )
+                if step_status == "moved":
+                    scrolled_on_screen = True
+                elif record.frame_before is not None and record.frame_after is not None:
+                    step_reg = register(record.frame_before, record.frame_after, press, 1, passed_frames=passed)
+                    scrolled_on_screen = step_reg is not None and step_reg[0] != (0, 0)
+                if self._agent_state() == AgentState.FREE_ROAM:
+                    retry_cutscene = (
+                        has_bottom_dialogue_box(record.frame_after)
+                        or self._is_top_box_dialogue(record.frame_after)
+                        or has_emote_bubble(record.frame_after)
+                        or (
+                            not scrolled_on_screen
+                            and is_cutscene_frame_changing(record.frame_before, record.frame_after, ignore_player_box=True)
+                        )
+                    )
+                    if retry_cutscene:
+                        self._settle_after_step(
+                            settle_wait=FREE_CUTSCENE_TASK_SETTLE_WAIT if waits_cutscene else FREE_SETTLE_WAIT,
+                            max_cutscene_wait=FREE_MAX_CUTSCENE_WAIT,
+                        )
+                        if self._last_terminated or self._last_truncated:
+                            self.press_outcomes.append(press)
+                            return True
+                after_place = self._current_map_place()
         cur_frame = self._current_frame()
         cur_ev = getattr(self._env, "last_step_event", None)
         cur_status = getattr(cur_ev, "status", None) if cur_ev is not None else step_status
@@ -11347,6 +11445,11 @@ Press: <one of a, b, start, up, down, left, right>
                 if 0 <= gmap.segment < len(gmap.visits):
                     gmap.visits[gmap.segment][est_after] += 1
             outcome_label = f"{press} (moved {before_place[1]} -> {est_after})"
+        elif cutscene_active and still_free and (before_place is None or after_place == before_place):
+            cur_p = before_place or self._current_map_place()
+            outcome_label = (
+                f"{press} (cutscene animation progressed at {cur_p[1] if cur_p else 'current tile'})"
+            )
         elif before_place is not None and still_free and after_place == before_place:
             zero_list = self._zero_disp_at_place.setdefault(before_place, [])
             blocked_here = self._blocked_at_place.get(before_place, [])
@@ -11393,7 +11496,6 @@ Press: <one of a, b, start, up, down, left, right>
                 f"facing {facing_now} — do NOT press {press} here again)"
             )
         self.press_outcomes.append(outcome_label)
-        return True
 
     def _extract_counted_directional_legs(self) -> List[Tuple[str, int]]:
         task_str = self._task or ""
@@ -11609,6 +11711,27 @@ Press: <one of a, b, start, up, down, left, right>
             counted_legs = self._extract_counted_directional_legs()
             if counted_legs:
                 return self._execute_counted_directional_legs(counted_legs)
+        if started_in_free_roam and self._task_waits_for_cutscene(self._task or "", self.termination):
+            init_place = self._current_map_place()
+            if self._current_call is None:
+                self._begin_scripted("settle overworld cutscene")
+            self._settle_after_step(
+                settle_wait=FREE_CUTSCENE_TASK_SETTLE_WAIT,
+                max_cutscene_wait=FREE_MAX_CUTSCENE_WAIT,
+            )
+            if self._last_terminated:
+                return self._finish(FREE_TERMINATED, "terminated")
+            if self._last_truncated:
+                return self._finish(FREE_TRUNCATED, "truncated")
+            settled_place = self._current_map_place()
+            if (
+                init_place is not None
+                and settled_place is not None
+                and settled_place[0] != init_place[0]
+                and (is_directional_walk or self._is_warp_transition_task(self._task or "", self.termination))
+            ):
+                self.press_outcomes.append(f"wait (moved {init_place[1]} -> {settled_place[1]})")
+                return self._finish(FREE_OK, "termination_met")
         for _ in range(self._max_steps):
             frame = self._get_state()["core"]["current_frame"]
             if self.presses and (self._effective_state(frame) == AgentState.IN_BATTLE or is_battle_screen(frame)):
