@@ -5403,7 +5403,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     priority = 1 if task_door_coord_matched else 2
             else:
                 try:
-                    dest_pos = gmap.door_destination_pos(cur_seg, d.get("cells"), leads_to) if hasattr(gmap, "door_destination_pos") else None
+                    dest_pos = gmap.door_destination_pos(a_seg, door.get("cells"), leads_to) if hasattr(gmap, "door_destination_pos") else None
                     label = self._normalize_ascii_text(gmap.area_label(leads_to, dest_pos))
                     primary_label = label.split("(")[0].strip()
                     primary_words = [
