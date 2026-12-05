@@ -407,6 +407,19 @@ def _outdoor_town_door_context(
     seg = gmap.segments[si] if 0 <= si < len(gmap.segments) else {}
     is_outdoor = gmap.info(si).kind == "outdoors"
     doors_list = list(doors) if doors is not None else gmap.reachable_door_list(si)
+    if (
+        is_outdoor
+        and hasattr(gmap, "has_multiple_outdoor_localities")
+        and gmap.has_multiple_outdoor_localities(si)
+        and getattr(gmap, "pos", None) is not None
+    ):
+        here_loc = gmap.area_label(si, gmap.pos if gmap.resolve(gmap.segment, (0, 0))[0] == si else None)
+        local_doors = [
+            d for d in doors_list
+            if d.get("cells") and gmap.area_label(si, d["cells"][0]) == here_loc
+        ]
+        if local_doors:
+            doors_list = local_doors
     hub_cells: List[Cell] = []
     if is_outdoor and seg:
         for d in doors_list:
@@ -749,7 +762,12 @@ def _leads_to_description(
     leads_to: int,
     door_cells: Optional[List[Cell]] = None,
 ) -> str:
-    label = gmap.area_label(leads_to)
+    dest_pos = (
+        gmap.door_destination_pos(gmap.segment, door_cells, leads_to)
+        if hasattr(gmap, "door_destination_pos")
+        else None
+    )
+    label = gmap.area_label(leads_to, dest_pos)
     target_seg = gmap.resolve(leads_to, (0, 0))[0]
     if hasattr(gmap, "is_entrance_ejected_segment") and gmap.is_entrance_ejected_segment(target_seg):
         return (
@@ -903,8 +921,21 @@ def door_lines(
             doors.append((tier, abs(dx) + abs(dy), dx, dy, None, None, None, None, False, None, cues, ud["cells"], goal_cell, cit))
     if not doors:
         return []
+    here_loc = gmap.area_label(gmap.segment, gmap.pos)
+    multi_loc = bool(hasattr(gmap, "has_multiple_outdoor_localities") and gmap.has_multiple_outdoor_localities(gmap.segment))
     lines = ["Doors and stairs in this area (x = steps to the right, y = steps up, measured from you):"]
-    for _tier, steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, d_cells, goal_cell, cut_gate in sorted(doors, key=lambda d: d[:4])[:MAX_DOOR_LINES]:
+    for _tier, steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, d_cells, goal_cell, cut_gate in sorted(
+        doors,
+        key=lambda d: (
+            d[0],
+            multi_loc and gmap.area_label(gmap.segment, d[12]) != here_loc,
+            d[1],
+            d[2],
+            d[3],
+        ),
+    )[:MAX_DOOR_LINES]:
+        d_loc = gmap.area_label(gmap.segment, goal_cell) if multi_loc else here_loc
+        loc_tag = f", in {d_loc}" if (multi_loc and d_loc != here_loc) else ""
         behind = (_leads_to_description(gmap, leads_to, door_cells=d_cells)
                   if leads_to is not None else f"NOT entered yet{cues}")
         leg_note = f" [next on-screen leg: {next_leg}]" if next_leg else ""
@@ -950,7 +981,7 @@ def door_lines(
             route_suffix = " (separated by obstacle barrier on current screen — no direct mapped path yet)"
         else:
             route_suffix = ""
-        lines.append(f"- ({dx}, {dy}) [area ({goal_cell[0]}, {goal_cell[1]})], {steps} steps {sector(dx, dy) if steps else 'here'}: {behind}{route_suffix}")
+        lines.append(f"- ({dx}, {dy}) [area ({goal_cell[0]}, {goal_cell[1]}){loc_tag}], {steps} steps {sector(dx, dy) if steps else 'here'}: {behind}{route_suffix}")
     return lines
 
 
@@ -1099,12 +1130,19 @@ def elsewhere_lines(gmap: GlobalMap, groups: List[Dict[str, Any]]) -> List[str]:
             if u_people > 0:
                 parts.append(f"{u_people} untalked-to {'person' if u_people == 1 else 'people'}")
             edge = ", ".join(parts)
+            target_label = (
+                gmap.area_label(si, plan["hops"][-1].get("arrive"))
+                if (plan and plan.get("hops"))
+                else gmap.area_label(si)
+            )
             if plan is None:
-                areas.append(f"{gmap.area_label(si)} ({edge})")
+                areas.append(f"{target_label} ({edge})")
                 continue
-            chain = " -> ".join([gmap.area_label(plan["hops"][0]["from"])] + [gmap.area_label(h["to"])
-                                                                              for h in plan["hops"]])
-            areas.append(f"{gmap.area_label(si)} ({edge}; {chain}, {len(plan['hops'])} door(s))")
+            chain = " -> ".join(
+                [gmap.area_label(plan["hops"][0]["from"], plan["hops"][0].get("start") or plan["hops"][0].get("depart"))]
+                + [gmap.area_label(h["to"], h.get("arrive")) for h in plan["hops"]]
+            )
+            areas.append(f"{target_label} ({edge}; {chain}, {len(plan['hops'])} door(s))")
         if g["plan"] is None:
             lines.append(f"{i}. No way there is known from here yet: " + "; ".join(areas) + ".")
             continue

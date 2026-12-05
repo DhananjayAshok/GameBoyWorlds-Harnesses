@@ -292,14 +292,17 @@ def render_plan(gmap: GlobalMap, targets: Iterable[int], plan: Optional[Dict[str
     hops = plan["hops"]
     if not hops:
         return f"You are already in {names}."
-    areas = [gmap.area_label(hops[0]["from"])] + [gmap.area_label(h["to"]) for h in hops]
+    areas = [gmap.area_label(hops[0]["from"], hops[0].get("start") or hops[0].get("depart"))] + [
+        gmap.area_label(h["to"], h.get("arrive")) for h in hops
+    ]
     lines = [f"Areas to pass through, in order: {' -> '.join(areas)} ({len(hops)} door(s))."]
     first = hops[0]
+    first_to_label = gmap.area_label(first["to"], first.get("arrive"))
     dx, dy = first["depart"][0] - first["start"][0], first["depart"][1] - first["start"][1]
-    through = (f"walk {first['direction']} through the door into {gmap.area_label(first['to'])}"
-               if first["direction"] else f"go through the door into {gmap.area_label(first['to'])}")
+    through = (f"walk {first['direction']} through the door into {first_to_label}"
+               if first["direction"] else f"go through the door into {first_to_label}")
     if first["moves"] is None:
-        lines.append(f"Next: the way into {gmap.area_label(first['to'])} is from ({dx}, {dy}), but the squares between "
+        lines.append(f"Next: the way into {first_to_label} is from ({dx}, {dy}), but the squares between "
                      f"you and it are not all mapped yet; head that way, then {through}.")
     elif not first["moves"]:
         lines.append(f"Next: you are standing where you need to be; {through}.")

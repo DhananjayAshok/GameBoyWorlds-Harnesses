@@ -2393,6 +2393,21 @@ class NPCRegistry(StrategistArtifact):
         for sign_id, sign in list(self.signs.items()):
             rseg, rsq = gmap.resolve(sign.segment, sign.square)
             sign.segment, sign.square = rseg, rsq
+            seg_name = (gmap.info(rseg).name or "").strip() if hasattr(gmap, "info") else ""
+            local_name = gmap.area_label(rseg, rsq) if hasattr(gmap, "area_label") else seg_name
+            if seg_name and local_name and seg_name.casefold() != local_name.casefold() and not local_name.startswith("area #"):
+                raw_ocr = " ".join(
+                    (self.conversations[cid].text or "")
+                    for cid in sign.conversations
+                    if cid in self.conversations
+                )
+                if seg_name.casefold() not in raw_ocr.casefold():
+                    if sign.text and f"in {seg_name}" in sign.text:
+                        sign.text = sign.text.replace(f"in {seg_name}", f"in {local_name}")
+                    for cid in sign.conversations:
+                        c_obj = self.conversations.get(cid)
+                        if c_obj is not None and c_obj.summary and f"in {seg_name}" in c_obj.summary:
+                            c_obj.summary = c_obj.summary.replace(f"in {seg_name}", f"in {local_name}")
             existing = by_place.get((rseg, rsq))
             if existing is not None and existing.id != sign.id:
                 for cid in sign.conversations:
@@ -3208,7 +3223,8 @@ class NPCRegistry(StrategistArtifact):
                 continue
             seen_in_ep.add(norm)
             who = (f'"{display_name(self.get(c.npc))}"' if c.npc in self.npcs else "a sign" if c.sign else "someone")
-            lines.append(f'- {who} in {npc_model._area(self, gmap, gmap.resolve(c.segment, c.square)[0])}: '
+            rseg_c, rsq_c = gmap.resolve(c.segment, c.target if c.target is not None else c.square)
+            lines.append(f'- {who} in {npc_model._area(self, gmap, rseg_c, rsq_c)}: '
                          f'"{c.text[:400].strip()}"')
         if not lines:
             return ""

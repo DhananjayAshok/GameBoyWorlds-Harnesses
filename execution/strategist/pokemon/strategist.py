@@ -975,7 +975,7 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
     seg_changed = False
     stale_loc_names: List[str] = []
     for m_loc in re.finditer(
-        r"^\s*-\s*(?:Current\s+)?Location\s*(?:\(\s*`?([^)`,\n]+?)`?(?:\s*/\s*`?area\s+#(\d+)`?)?(?:\s+at\s+(?:area\s+)?(?:coordinate\s*)?`?\((-?\d+),\s*(-?\d+)\)`?)?\s*[,)]|:\s*`?([^`\n]+?)(?:`\s*|\s+)at\s+(?:area\s+)?(?:coordinate\s*)?`?\((-?\d+),\s*(-?\d+)\)`?)",
+        r"^\s*-\s*(?:Player\s+position|(?:Current\s+)?Location)\s*(?:\(\s*`?([^)`,\n]+?)`?(?:\s*/\s*`?area\s+#(\d+)`?)?(?:\s+at\s+(?:area\s+)?(?:coordinate\s*)?`?\((-?\d+),\s*(-?\d+)\)`?)?\s*[,)]|:\s*`?([^`\n]+?)(?:`\s*|\s+)at\s+(?:area\s+)?(?:coordinate\s*)?`?\((-?\d+),\s*(-?\d+)\)`?)",
         text,
         re.IGNORECASE | re.MULTILINE,
     ):
@@ -984,6 +984,7 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
         lx_str = m_loc.group(3) if m_loc.group(3) is not None else m_loc.group(6)
         ly_str = m_loc.group(4) if m_loc.group(4) is not None else m_loc.group(7)
         matched_seg = None
+        base_ln = ""
         if seg_num_str is not None:
             raw_s = int(seg_num_str)
             matched_seg = gmap.resolve(raw_s, (0, 0))[0] if 0 <= raw_s < len(gmap.segments) else raw_s
@@ -1002,9 +1003,16 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
                 for si_cand in range(len(gmap.segments)):
                     if not gmap.segments[si_cand] or si_cand in gmap.merged_into:
                         continue
+                    loc_names_cand = (
+                        {l["name"].strip().lower() for l in gmap.outdoor_localities(si_cand) if l.get("name")}
+                        if hasattr(gmap, "outdoor_localities")
+                        else set()
+                    )
                     if (
                         (gmap.info(si_cand).name or "").strip().lower() == base_ln
                         or gmap.area_label(si_cand).strip().lower() == base_ln
+                        or base_ln in loc_names_cand
+                        or (loc_names_cand and any(ln_c in base_ln for ln_c in loc_names_cand))
                     ):
                         matched_seg = si_cand
                         break
@@ -1013,7 +1021,10 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
             seg_changed = True
             if 0 <= matched_seg < len(gmap.segments) and gmap.info(matched_seg).name:
                 stale_loc_names.append(gmap.info(matched_seg).name)
-        elif lx_str is not None and ly_str is not None and (int(lx_str), int(ly_str)) != (px, py):
+        elif (
+            (lx_str is not None and ly_str is not None and (int(lx_str), int(ly_str)) != (px, py))
+            or (base_ln and base_ln != cur_label.strip().lower())
+        ):
             loc_changed = True
 
     for m_pcur in re.finditer(
@@ -1055,16 +1066,20 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
         if in_cur_loc_block and stripped and indent <= cur_loc_indent:
             in_cur_loc_block = False
 
-        if re.match(r"^\s*-\s*(?:Current\s+)?Location\s*(?:\(|:)", line, re.IGNORECASE):
+        if re.match(r"^\s*-\s*(?:Player\s+position|(?:Current\s+)?Location)\s*(?:\(|:)", line, re.IGNORECASE):
             in_cur_loc_block = True
             cur_loc_indent = indent
             if loc_changed:
-                unentered_cnt = sum(1 for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None)
-                out_lines.append(
-                    f"{' ' * indent}- Current location: {cur_label} at area coordinate ({px}, {py}) "
-                    f"({len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
-                    f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs)."
-                )
+                is_player_pos = bool(re.match(r"^\s*-\s*Player\s+position\b", line, re.IGNORECASE))
+                if is_player_pos:
+                    out_lines.append(f"{' ' * indent}- Player position: {cur_label} at area coordinate `({px}, {py})`.")
+                else:
+                    unentered_cnt = sum(1 for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None)
+                    out_lines.append(
+                        f"{' ' * indent}- Current location: {cur_label} at area coordinate ({px}, {py}) "
+                        f"({len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
+                        f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs)."
+                    )
                 continue
         if in_cur_loc_block and indent > cur_loc_indent:
             if seg_changed:
@@ -2059,9 +2074,94 @@ class PokemonStrategist:
                 return True
         return False
 
+    def _reconcile_knowledge_locations_with_global_map(self, episode_number: Optional[int] = None) -> bool:
+        from collections import Counter as _Counter
+        gmap = self.global_map
+        knowledge = self.knowledge
+        if knowledge is None or gmap is None or not hasattr(gmap, "has_multiple_outdoor_localities"):
+            return False
+        building_true_loc: Dict[str, Tuple[str, Any]] = {}
+        generic_bnames = {
+            "house", "building", "room", "poké mart", "poke mart",
+            "pokémon center", "pokemon center", "gym", "gatehouse",
+        }
+        name_counts: _Counter = _Counter()
+        for bi in range(len(gmap.segments)):
+            if not gmap.segments[bi] or bi in gmap.merged_into:
+                continue
+            b_info = gmap.info(bi)
+            if b_info.kind == "building" and b_info.name:
+                name_counts[b_info.name.strip().casefold()] += 1
+        for bi in range(len(gmap.segments)):
+            if not gmap.segments[bi] or bi in gmap.merged_into:
+                continue
+            b_info = gmap.info(bi)
+            if b_info.kind != "building" or not b_info.name:
+                continue
+            b_clean = b_info.name.strip()
+            if len(b_clean) < 4 or b_clean.casefold() in generic_bnames or name_counts[b_clean.casefold()] != 1:
+                continue
+            if "(" in b_clean:
+                continue
+            p_seg, p_pos = gmap.parent_with_pos(bi)
+            if p_seg is None or p_pos is None or not gmap.has_multiple_outdoor_localities(p_seg):
+                continue
+            true_loc = gmap.area_label(p_seg, p_pos)
+            all_locs = {l["name"] for l in gmap.outdoor_localities(p_seg) if l.get("name")}
+            if true_loc in all_locs and len(all_locs) > 1:
+                building_true_loc[b_clean] = (true_loc, all_locs - {true_loc})
+        if not building_true_loc:
+            return False
+        paths_map = knowledge.tree.paths()
+        loc_nodes: Dict[str, Tuple[Tuple[str, ...], Any]] = {}
+        for path, node in paths_map.items():
+            if len(path) == 3 and path[1] == "Locations":
+                loc_nodes[path[2].strip().casefold()] = (path, node)
+        changed = False
+        for b_name, (true_loc, wrong_locs) in building_true_loc.items():
+            b_pat = re.compile(rf"(?<!\w){re.escape(b_name)}(?!\w)", re.IGNORECASE)
+            true_pat = re.compile(rf"(?<!\w){re.escape(true_loc)}(?!\w)", re.IGNORECASE)
+            for w_loc in wrong_locs:
+                w_entry = loc_nodes.get(w_loc.casefold())
+                if w_entry is None:
+                    continue
+                w_path, w_node = w_entry
+                desc = (w_node.description or "").strip()
+                if not desc or not b_pat.search(desc):
+                    continue
+                sentences = re.split(r"(?<=[.!?])\s+", desc)
+                kept_sents: List[str] = []
+                moved_sents: List[str] = []
+                for s in sentences:
+                    if b_pat.search(s) and not true_pat.search(s):
+                        s_fixed = re.sub(rf"(?<!\w){re.escape(w_loc)}(?!\w)", true_loc, s, flags=re.IGNORECASE)
+                        moved_sents.append(s_fixed)
+                    else:
+                        kept_sents.append(s)
+                if moved_sents and kept_sents:
+                    new_w_desc = " ".join(kept_sents).strip()
+                    if episode_number is not None:
+                        knowledge.edit(w_path, new_w_desc, episode_number=episode_number)
+                    else:
+                        w_node.description = new_w_desc
+                    changed = True
+                    t_entry = loc_nodes.get(true_loc.casefold())
+                    if t_entry is not None:
+                        t_path, t_node = t_entry
+                        t_desc = (t_node.description or "").strip()
+                        to_add = [ms for ms in moved_sents if ms.lower() not in t_desc.lower()]
+                        if to_add:
+                            new_t_desc = (t_desc + " " + " ".join(to_add)).strip()
+                            if episode_number is not None:
+                                knowledge.edit(t_path, new_t_desc, episode_number=episode_number)
+                            else:
+                                t_node.description = new_t_desc
+        return changed
+
     def _knowledge_context_block(self) -> str:
         if not has_recorded_knowledge(self.knowledge):
             return ""
+        self._reconcile_knowledge_locations_with_global_map()
         current_place = self._current_place() or ""
         place_words = [
             w.lower()
@@ -2695,6 +2795,12 @@ class PokemonStrategist:
                 "next_leg": next_leg,
                 "detour": detour,
             })
+        here_loc = gmap.area_label(cur_seg, (px, py))
+        multi_loc = bool(hasattr(gmap, "has_multiple_outdoor_localities") and gmap.has_multiple_outdoor_localities(cur_seg))
+        if multi_loc:
+            local_targets = [t for t in targets if gmap.area_label(cur_seg, t["cell"]) == here_loc]
+            if local_targets:
+                targets = local_targets
         targets.sort(
             key=lambda t: (
                 t["tier"],
@@ -4314,9 +4420,12 @@ class PokemonStrategist:
                 prefix = "- Current Goal" if ln.lstrip().startswith("-") else "Goal"
                 lines[idx] = f"{prefix}: {goal_line}."
                 replaced_goal = True
-            elif re.match(r"^\s*-\s*(?:Current\s+)?Location\s*:", ln, re.IGNORECASE):
-                prefix_loc = "- Current location" if "current" in ln.lower() else "- Location"
-                lines[idx] = f"{prefix_loc}: {place} at area coordinate {self.global_map.pos}."
+            elif re.match(r"^\s*-\s*(?:Player\s+position|(?:Current\s+)?Location)\s*:", ln, re.IGNORECASE):
+                if re.match(r"^\s*-\s*Player\s+position\b", ln, re.IGNORECASE):
+                    lines[idx] = f"- Player position: {place} at area coordinate `{self.global_map.pos}`."
+                else:
+                    prefix_loc = "- Current location" if "current" in ln.lower() else "- Location"
+                    lines[idx] = f"{prefix_loc}: {place} at area coordinate {self.global_map.pos}."
         if not replaced_goal and not lines:
             lines.append(f"- Current Goal: {goal_line}.")
         lines.append(latest_line)
@@ -4652,13 +4761,19 @@ class PokemonStrategist:
                 self._sync_excursion_goal(n)
         summary, town = self._review(report.digest, fallback_summary=supervisor_summary)
         record.summary = summary or record.summary
-        town_event = record_new_town(self.guide, town, self._current_place(), n, self._parameters)
+        prev_place = self._current_place()
+        if town and hasattr(self.global_map, "record_outdoor_locality"):
+            self.global_map.record_outdoor_locality(
+                self.global_map.segment, self.global_map.pos, town, episode=n
+            )
+        town_event = record_new_town(self.guide, town, prev_place, n, self._parameters)
         if town_event is not None:
             events.append(town_event)
         extracted = False
         if self._should_extract_knowledge(report, conversation_digest, closed, town_event, record.status, n):
             self._extract_knowledge(report.digest + conversation_digest, before, frame, n)
             extracted = True
+        self._reconcile_knowledge_locations_with_global_map(episode_number=n)
         if closed:
             if any(status == "complete" for _, status in closed):
                 self.guide.mark_goal_completed(self.global_map, episode_number=n)

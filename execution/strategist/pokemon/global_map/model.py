@@ -232,6 +232,80 @@ def classify(tags: Iterable[str]) -> str:
     return BLOCKED
 
 
+_NON_PROPER_PLACE_WORDS = {
+    "a", "an", "the", "this", "that", "in", "on", "at", "to", "from", "into",
+    "for", "of", "by", "with", "and", "or", "where", "when", "while", "go",
+    "head", "walk", "follow", "north", "south", "east", "west", "pokemon", "pokémon",
+    "quiet", "small", "big", "large", "old", "new", "little", "peaceful",
+}
+
+
+def extract_locality_from_sign_text(raw_text: Optional[str]) -> Optional[Tuple[str, Optional[str]]]:
+    if not raw_text or not raw_text.strip():
+        return None
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    joined = " ".join(lines)
+    if re.search(r"\btrainer\s+tips\b", joined, re.IGNORECASE):
+        return None
+    for i, ln in enumerate(lines):
+        m_route = re.match(r"^(?:welcome\s+to\s+)?(route\s+\d+[a-z]?)[.!]*$", ln, re.IGNORECASE)
+        if m_route:
+            parts = m_route.group(1).split()
+            norm_r = f"Route {parts[1].upper()}"
+            rest = " ".join(lines[:i] + lines[i + 1:]).strip()
+            return norm_r, (rest if rest else None)
+    town_matches: List[Tuple[int, str]] = []
+    for i, ln in enumerate(lines):
+        cleaned_ln = re.sub(r"^welcome\s+to\s+", "", ln, flags=re.IGNORECASE).strip()
+        m_town = re.match(
+            r"^([A-Za-z][A-Za-z.'-]+(?:\s+[A-Za-z][A-Za-z.'-]+)?)\s+(Town|City|Village|Island|Plateau|Canyon|Forest|Woods|Park)[.!]*$",
+            cleaned_ln,
+            re.IGNORECASE,
+        )
+        if not m_town:
+            continue
+        prefix_words = m_town.group(1).split()
+        if any(w.lower().rstrip(".") in _NON_PROPER_PLACE_WORDS for w in prefix_words):
+            continue
+        place_name = " ".join(w.capitalize() for w in prefix_words) + " " + m_town.group(2).capitalize()
+        town_matches.append((i, place_name))
+    uniq_names = list(dict.fromkeys(name for _, name in town_matches))
+    if len(uniq_names) == 1:
+        idx, name = town_matches[0]
+        rest = " ".join(lines[:idx] + lines[idx + 1:]).strip()
+        return name, (rest if rest else None)
+    return None
+
+
+def extract_town_from_indoor_info(name: Optional[str], description: Optional[str]) -> Optional[str]:
+    candidates: List[str] = []
+    if name:
+        m0 = re.match(
+            r"^\s*([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+)?)\s+(City|Town|Village|Island|Plateau)\b",
+            name,
+        )
+        if m0:
+            pw = m0.group(1).split()
+            if not any(w.lower().rstrip(".") in _NON_PROPER_PLACE_WORDS for w in pw):
+                return " ".join(w.capitalize() for w in pw) + " " + m0.group(2).capitalize()
+    for text in (name or "", description or ""):
+        for m in re.finditer(
+            r"\b(?:in|of|into|to|at)\s+([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+)?)\s+(City|Town|Village|Island|Plateau)\b",
+            text,
+        ):
+            pw = m.group(1).split()
+            if any(w.lower().rstrip(".") in _NON_PROPER_PLACE_WORDS for w in pw):
+                continue
+            cand = " ".join(w.capitalize() for w in pw) + " " + m.group(2).capitalize()
+            if cand not in candidates:
+                candidates.append(cand)
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
 @dataclass
 class SegmentInfo:
     name: Optional[str] = None
@@ -243,6 +317,11 @@ class SegmentInfo:
     explored: Optional[int] = None
     kind: Optional[str] = None
     needs_merge_rename: bool = False
+    localities: List[Dict[str, Any]] = field(default_factory=list)
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self.__dict__.setdefault("localities", [])
 
 
 @dataclass
@@ -2559,26 +2638,260 @@ class GlobalMap(StrategistArtifact):
         if info.name is not None and name != info.name:
             info.aliases.append((info.name, info.description))
         info.name, info.description, info.kind, info.episode, info.step = name, description, kind, episode, self.step
+        if kind == OUTDOORS and name:
+            anchor_pos = self.pos if (self.segment == segment and self.pos is not None) else None
+            if anchor_pos is None:
+                trail_pts = [
+                    self.resolve(s, p)[1]
+                    for _, s, p in getattr(self, "trail", ())
+                    if self.resolve(s, p)[0] == self.resolve(segment, (0, 0))[0]
+                ]
+                if trail_pts:
+                    anchor_pos = trail_pts[-1]
+            if anchor_pos is not None:
+                self.record_outdoor_locality(segment, anchor_pos, name, description=description, episode=episode)
         return True
 
-    def parent(self, segment: int) -> Optional[int]:
+    def record_outdoor_locality(
+        self,
+        segment: Optional[int],
+        pos: Optional[Cell],
+        name: Optional[str],
+        description: Optional[str] = None,
+        episode: Optional[int] = None,
+    ) -> bool:
+        if not name or not name.strip():
+            return False
+        raw_seg = self.segment if segment is None else segment
+        raw_pos = self.pos if pos is None else pos
+        if raw_pos is None:
+            return False
+        r_seg, r_pos = self.resolve(raw_seg, raw_pos)
+        info = self.info(r_seg)
+        if info.kind not in (OUTDOORS, None):
+            parent_seg, parent_pos = self.parent_with_pos(r_seg)
+            if parent_seg is None or parent_pos is None:
+                return False
+            r_seg, r_pos = parent_seg, parent_pos
+            info = self.info(r_seg)
+        locs = getattr(info, "localities", None)
+        if locs is None:
+            locs = []
+            info.localities = locs
+        clean_name = name.strip()
+        for entry in locs:
+            if (entry.get("name") or "").strip().casefold() == clean_name.casefold() and tuple(entry.get("pos", ())) == r_pos:
+                if description and not entry.get("description"):
+                    entry["description"] = description
+                return False
+        locs.append({
+            "name": clean_name,
+            "pos": r_pos,
+            "description": description,
+            "episode": episode,
+        })
+        self._dirty = True
+        return True
+
+    def outdoor_localities(self, segment: Optional[int] = None) -> List[Dict[str, Any]]:
+        si = self.resolve(self.segment if segment is None else segment, (0, 0))[0]
+        if not (0 <= si < len(self.segments)) or not self.segments[si]:
+            return []
+        info = self.info(si)
+        if info.kind != OUTDOORS:
+            return []
+        by_key: Dict[str, Dict[str, Any]] = {}
+
+        def _add(name: Optional[str], pos: Optional[Cell], desc: Optional[str] = None) -> None:
+            if not name or not name.strip() or pos is None:
+                return
+            clean_name = name.strip()
+            key = clean_name.casefold()
+            entry = by_key.get(key)
+            if entry is None:
+                entry = {"name": clean_name, "anchors": [], "description": desc, "buildings": []}
+                by_key[key] = entry
+            p_tuple = (int(pos[0]), int(pos[1]))
+            if p_tuple not in entry["anchors"]:
+                entry["anchors"].append(p_tuple)
+            if desc and not entry.get("description"):
+                entry["description"] = desc
+
+        for loc in getattr(info, "localities", ()) or ():
+            _add(loc.get("name"), loc.get("pos"), loc.get("description"))
+
+        if info.name:
+            init_pos: Optional[Cell] = None
+            named_step = info.step if info.step is not None else 0
+            trail_before = [
+                self.resolve(s, p)[1]
+                for t, s, p in getattr(self, "trail", ())
+                if self.resolve(s, p)[0] == si and (named_step <= 0 or t <= named_step)
+            ]
+            if trail_before:
+                init_pos = trail_before[-1]
+            else:
+                trail_any = [
+                    self.resolve(s, p)[1]
+                    for _, s, p in getattr(self, "trail", ())
+                    if self.resolve(s, p)[0] == si
+                ]
+                if trail_any:
+                    init_pos = trail_any[0]
+                elif self.segment == si and self.pos is not None:
+                    init_pos = self.pos
+            if init_pos is not None:
+                _add(info.name, init_pos, info.description)
+
+        for _, a, pa, b, pb in getattr(self, "warps", ()):
+            ra, rpa = self.resolve(a, pa)
+            rb, rpb = self.resolve(b, pb)
+            if ra == si and rb != si:
+                indoor_si, out_pos = rb, rpa
+            elif rb == si and ra != si:
+                indoor_si, out_pos = ra, rpb
+            else:
+                continue
+            b_info = self.info(indoor_si)
+            if b_info.kind not in (BUILDING, None):
+                continue
+            t_name = extract_town_from_indoor_info(b_info.name, b_info.description)
+            if t_name:
+                _add(t_name, out_pos, None)
+                entry = by_key.get(t_name.casefold())
+                if entry is not None and b_info.name and b_info.name not in entry["buildings"]:
+                    entry["buildings"].append(b_info.name)
+
+        npcs = getattr(self, "_npcs", None)
+        if npcs is not None:
+            convs = getattr(npcs, "conversations", {}) or {}
+            for sign in (getattr(npcs, "signs", {}) or {}).values():
+                rseg, rsq = self.resolve(sign.segment, sign.square)
+                if rseg != si:
+                    continue
+                for cid in getattr(sign, "conversations", ()) or ():
+                    conv = convs.get(cid)
+                    if conv is None or not getattr(conv, "text", None):
+                        continue
+                    parsed = extract_locality_from_sign_text(conv.text)
+                    if parsed is not None:
+                        loc_name, loc_desc = parsed
+                        _add(loc_name, rsq, loc_desc)
+
+        if len(by_key) > 1:
+            for d in self.door_list(si):
+                cells = d.get("cells") or []
+                if not cells:
+                    continue
+                c0 = cells[0]
+                dists = sorted(
+                    (
+                        min(abs(c0[0] - ax) + abs(c0[1] - ay) for ax, ay in entry["anchors"]),
+                        key,
+                    )
+                    for key, entry in by_key.items()
+                    if entry["anchors"]
+                )
+                if len(dists) >= 2 and dists[0][0] <= 28 and dists[1][0] - dists[0][0] >= 15:
+                    best_entry = by_key[dists[0][1]]
+                    if c0 not in best_entry["anchors"]:
+                        best_entry["anchors"].append(c0)
+                    lt = d.get("leads_to")
+                    if lt is not None:
+                        lt_name = self.info(self.resolve(lt, (0, 0))[0]).name
+                        if lt_name and lt_name not in best_entry["buildings"]:
+                            best_entry["buildings"].append(lt_name)
+
+        return list(by_key.values())
+
+    def has_multiple_outdoor_localities(self, segment: Optional[int] = None) -> bool:
+        return len(self.outdoor_localities(segment)) > 1
+
+    def resolve_outdoor_locality(self, segment: int, pos: Optional[Cell] = None) -> Optional[Dict[str, Any]]:
+        r_seg = self.resolve(segment, (0, 0))[0]
+        locs = self.outdoor_localities(r_seg)
+        if not locs:
+            return None
+        if len(locs) == 1:
+            return locs[0]
+        r_pos: Optional[Cell] = None
+        if pos is not None:
+            _, r_pos = self.resolve(segment, pos)
+        elif self.current and self.pos is not None:
+            cur_seg, cur_pos = self.resolve(self.segment, self.pos)
+            if cur_seg == r_seg:
+                r_pos = cur_pos
+            else:
+                p_seg, p_pos = self.parent_with_pos(cur_seg)
+                if p_seg == r_seg and p_pos is not None:
+                    r_pos = p_pos
+        if r_pos is None:
+            trail_pts = [
+                self.resolve(s, p)[1]
+                for _, s, p in getattr(self, "trail", ())
+                if self.resolve(s, p)[0] == r_seg
+            ]
+            if trail_pts:
+                r_pos = trail_pts[-1]
+        if r_pos is None:
+            return locs[0]
+        return min(
+            locs,
+            key=lambda l: min(
+                (abs(r_pos[0] - ax) + abs(r_pos[1] - ay) for ax, ay in l["anchors"]),
+                default=10**9,
+            ),
+        )
+
+    def parent_with_pos(self, segment: int) -> Tuple[Optional[int], Optional[Cell]]:
         from .routes import _exits
         segment = self.resolve(segment, (0, 0))[0]
         if self.info(segment).kind not in (BUILDING, None):
-            return None
+            return None, None
         exits, seen, queue = _exits(self), {segment}, [segment]
         while queue:
             for e in exits.get(queue.pop(0), []):
-                to = self.resolve(e["to"], (0, 0))[0]
+                to, arrive = self.resolve(e["to"], e["arrive"])
                 if to in seen:
                     continue
                 seen.add(to)
                 kind = self.info(to).kind
                 if kind == OUTDOORS:
-                    return to
+                    return to, arrive
                 if kind in (BUILDING, None):
                     queue.append(to)
-        return None
+        return None, None
+
+    def parent(self, segment: int) -> Optional[int]:
+        return self.parent_with_pos(segment)[0]
+
+    def door_destination_pos(
+        self,
+        from_segment: int,
+        door_cells: Optional[Sequence[Cell]],
+        to_segment: int,
+    ) -> Optional[Cell]:
+        r_from = self.resolve(from_segment, (0, 0))[0]
+        r_to = self.resolve(to_segment, (0, 0))[0]
+        cells = [self.resolve(from_segment, c)[1] for c in (door_cells or ()) if c is not None]
+        best_pos: Optional[Cell] = None
+        best_dist = 10**9
+        for _, a, pa, b, pb in getattr(self, "warps", ()):
+            ra, rpa = self.resolve(a, pa)
+            rb, rpb = self.resolve(b, pb)
+            if ra == r_from and rb == r_to:
+                dep, arr = rpa, rpb
+            elif rb == r_from and ra == r_to:
+                dep, arr = rpb, rpa
+            else:
+                continue
+            if not cells:
+                return arr
+            d = min(abs(dep[0] - c[0]) + abs(dep[1] - c[1]) for c in cells)
+            if d < best_dist:
+                best_dist = d
+                best_pos = arr
+        return best_pos if best_dist <= 4 else (best_pos if not cells else None)
 
     def parent_entrance_cue(self, segment: int, parent: Optional[int] = None) -> Optional[str]:
         segment = self.resolve(segment, (0, 0))[0]
@@ -2603,14 +2916,39 @@ class GlobalMap(StrategistArtifact):
                             return f"entered from doorway next to {lbl}"
         return None
 
-    def place_label(self, segment: Optional[int] = None) -> str:
-        segment = self.resolve(self.segment if segment is None else segment, (0, 0))[0]
-        parent = self.parent(segment)
+    def place_label(self, segment: Optional[int] = None, pos: Optional[Cell] = None) -> str:
+        raw_seg = self.segment if segment is None else segment
+        raw_pos = (self.pos if (segment is None or segment == self.segment) else None) if pos is None else pos
+        r_seg, r_pos = self.resolve(raw_seg, raw_pos) if raw_pos is not None else (self.resolve(raw_seg, (0, 0))[0], None)
+        parent, parent_pos = self.parent_with_pos(r_seg)
         if parent is None:
-            return self.area_label(segment)
-        cue = self.parent_entrance_cue(segment, parent) if not self.info(segment).name else None
-        inside = f"inside {self.area_label(parent)}" + (f", {cue}" if cue else "")
-        return f"{self.area_label(segment)} ({inside})"
+            return self.area_label(r_seg, r_pos)
+        cue = self.parent_entrance_cue(r_seg, parent) if not self.info(r_seg).name else None
+        inside = f"inside {self.area_label(parent, parent_pos)}" + (f", {cue}" if cue else "")
+        return f"{self.area_label(r_seg)} ({inside})"
+
+    def place_description(self, segment: Optional[int] = None, pos: Optional[Cell] = None) -> Optional[str]:
+        raw_seg = self.segment if segment is None else segment
+        raw_pos = (self.pos if (segment is None or segment == self.segment) else None) if pos is None else pos
+        r_seg, r_pos = self.resolve(raw_seg, raw_pos) if raw_pos is not None else (self.resolve(raw_seg, (0, 0))[0], None)
+        info = self.info(r_seg)
+        if info.kind == OUTDOORS and self.has_multiple_outdoor_localities(r_seg):
+            loc = self.resolve_outdoor_locality(r_seg, r_pos)
+            if loc is not None and (info.name is None or loc["name"].casefold() != info.name.strip().casefold()):
+                all_locs = self.outdoor_localities(r_seg)
+                others = [l["name"] for l in all_locs if l["name"].casefold() != loc["name"].casefold()]
+                base_desc = (loc.get("description") or "").strip().rstrip(".")
+                b_list = loc.get("buildings") or []
+                extras: List[str] = []
+                if others:
+                    extras.append(f"on the contiguous outdoor overworld with {', '.join(others)}")
+                if b_list:
+                    extras.append(f"contains {', '.join(b_list)}")
+                extra_note = f" ({'; '.join(extras)})" if extras else ""
+                if base_desc:
+                    return f"{base_desc}{extra_note}."
+                return f"An outdoor area{extra_note}."
+        return info.description
 
     def prune_routes(self) -> None:
         kept: List[Dict[str, Any]] = []
@@ -4206,13 +4544,41 @@ class GlobalMap(StrategistArtifact):
         for entry in self.naming_queue:
             entry["segment"], entry["exit"] = moved(entry["segment"], entry["exit"])
         absorbed, kept = self.segment_info.pop(source, SegmentInfo()), self.info(target)
+        shifted_locs = [
+            dict(loc, pos=(loc["pos"][0] + dx, loc["pos"][1] + dy))
+            for loc in (getattr(absorbed, "localities", None) or ())
+            if loc.get("pos") is not None
+        ]
+        if absorbed.name and (absorbed.kind == OUTDOORS or kept.kind == OUTDOORS):
+            src_cells = list(self.segments[source].keys())
+            if src_cells:
+                cx = int(round(sum(x for x, _ in src_cells) / len(src_cells))) + dx
+                cy = int(round(sum(y for _, y in src_cells) / len(src_cells))) + dy
+                if not any((l.get("name") or "").casefold() == absorbed.name.casefold() for l in shifted_locs):
+                    shifted_locs.append({
+                        "name": absorbed.name,
+                        "pos": (cx, cy),
+                        "description": absorbed.description,
+                        "episode": absorbed.episode,
+                    })
         if kept.name is None:
             absorbed.aliases += kept.aliases
+            absorbed.localities = list(getattr(kept, "localities", None) or []) + shifted_locs
             self.segment_info[target] = absorbed
-        elif absorbed.name is not None:
-            kept.aliases.append((absorbed.name, absorbed.description))
-            if absorbed.name != kept.name:
-                kept.needs_merge_rename = True
+        else:
+            if getattr(kept, "localities", None) is None:
+                kept.localities = []
+            for loc in shifted_locs:
+                if not any(
+                    (el.get("name") or "").casefold() == (loc.get("name") or "").casefold()
+                    and tuple(el.get("pos", ())) == tuple(loc.get("pos", ()))
+                    for el in kept.localities
+                ):
+                    kept.localities.append(loc)
+            if absorbed.name is not None:
+                kept.aliases.append((absorbed.name, absorbed.description))
+                if absorbed.name != kept.name:
+                    kept.needs_merge_rename = True
         self.merged_into[source] = (target, (dx, dy))
         self.segments[source] = {}
         self.visits[source] = Counter()
@@ -7339,8 +7705,14 @@ class GlobalMap(StrategistArtifact):
         self._door_labels_cache_val = labels
         return dict(labels)
 
-    def area_label(self, segment: int) -> str:
-        name = self.info(segment).name
+    def area_label(self, segment: int, pos: Optional[Cell] = None) -> str:
+        r_seg = self.resolve(segment, (0, 0))[0]
+        info = self.info(r_seg)
+        if info.kind == OUTDOORS and self.has_multiple_outdoor_localities(r_seg):
+            loc = self.resolve_outdoor_locality(segment, pos)
+            if loc is not None and loc.get("name"):
+                return loc["name"]
+        name = info.name
         return name if name else f"area #{segment} (not named yet)"
 
     def recessed_south_wall_doorways(self, segment: Optional[int] = None) -> List[Cell]:
@@ -7912,7 +8284,7 @@ class GlobalMap(StrategistArtifact):
     def defeat_route(self, defeat: Dict[str, Any]) -> str:
         from .routes import plan_route, render_plan
         segment, pos = self.resolve(defeat["segment"], defeat["pos"])
-        where = f"{self.area_label(segment)}, at {pos} on that area's map"
+        where = f"{self.area_label(segment, pos)}, at {pos} on that area's map"
         if segment == self.segment:
             dx, dy = pos[0] - self.pos[0], pos[1] - self.pos[1]
             return f"{where}: you are in that area now; it is at ({dx}, {dy}) from you (x = steps right, y = steps up)."
@@ -7928,7 +8300,17 @@ class GlobalMap(StrategistArtifact):
             return 0
         si = self.resolve(self.segment, (0, 0))[0]
         info = self.info(si)
-        if info.kind != OUTDOORS or not self._segment_may_have_unseen_town(info.name, seen_towns):
+        if info.kind != OUTDOORS:
+            return 0
+        seg_may_have_unseen = self._segment_may_have_unseen_town(info.name, seen_towns)
+        known_town_names = {t.strip().casefold() for t in seen_towns if t and t.strip()}
+        known_anchors = [
+            anc
+            for loc in self.outdoor_localities(si)
+            if loc["name"].strip().casefold() in known_town_names
+            for anc in loc.get("anchors", ())
+        ]
+        if not seg_may_have_unseen and not known_anchors:
             return 0
         doors = self.door_list(si)
         if len(doors) < 2:
@@ -7942,6 +8324,10 @@ class GlobalMap(StrategistArtifact):
             if not cells:
                 continue
             if any(max(abs(c[0] - s[0]), abs(c[1] - s[1])) <= 1 for c in cells for s in seen_here):
+                continue
+            if not seg_may_have_unseen and any(
+                abs(c[0] - ax) + abs(c[1] - ay) <= 28 for c in cells for ax, ay in known_anchors
+            ):
                 continue
             new_groups += 1
         return new_groups

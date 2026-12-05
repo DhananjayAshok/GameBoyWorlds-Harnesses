@@ -775,7 +775,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 return True
             if leads is not None:
                 try:
-                    label = self._normalize_ascii_text(gmap.area_label(leads))
+                    dest_pos = gmap.door_destination_pos(cur_seg, [g], leads) if hasattr(gmap, "door_destination_pos") else None
+                    label = self._normalize_ascii_text(gmap.area_label(leads, dest_pos))
                     primary_label = label.split("(")[0].strip()
                     primary_words = [
                         w for w in re.findall(r"[a-z0-9]+", primary_label)
@@ -1023,7 +1024,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         lines = []
         if hasattr(gmap, "place_label"):
             try:
-                lines.append(f"Current area: {gmap.place_label(cur_seg)}.")
+                lines.append(f"Current area: {gmap.place_label(cur_seg, cur_pos)}.")
             except Exception:  # noqa: BLE001
                 pass
         remaining_calls = max(0, self._max_steps - self._calls)
@@ -4758,8 +4759,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if gmap is not None:
             b_seg, b_pos = gmap.resolve(before_place[0], before_place[1])
             a_seg, a_pos = gmap.resolve(after_place[0], after_place[1])
-            from_label = gmap.area_label(b_seg)
-            to_label = gmap.area_label(a_seg)
+            from_label = gmap.area_label(b_seg, b_pos)
+            to_label = gmap.area_label(a_seg, a_pos)
         else:
             b_seg, b_pos = before_place
             a_seg, a_pos = after_place
@@ -5402,7 +5403,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     priority = 1 if task_door_coord_matched else 2
             else:
                 try:
-                    label = self._normalize_ascii_text(gmap.area_label(leads_to))
+                    dest_pos = gmap.door_destination_pos(cur_seg, d.get("cells"), leads_to) if hasattr(gmap, "door_destination_pos") else None
+                    label = self._normalize_ascii_text(gmap.area_label(leads_to, dest_pos))
                     primary_label = label.split("(")[0].strip()
                     primary_words = [
                         w for w in re.findall(r"[a-z0-9]+", primary_label)

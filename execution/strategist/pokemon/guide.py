@@ -254,12 +254,13 @@ def record_events(guide: StrategyGuide, gmap: GlobalMap, warps: Sequence[Tuple],
                   episode_status: Optional[str] = None,
                   step_from: int = 0) -> List[GuideEvent]:
     events = []
-    for _, source, _, destination, _ in warps:
-        source, destination = gmap.resolve(source, (0, 0))[0], gmap.resolve(destination, (0, 0))[0]
+    for _, source, source_pos, destination, dest_pos in warps:
+        source, s_pos = gmap.resolve(source, source_pos)
+        destination, d_pos = gmap.resolve(destination, dest_pos)
         trigger = door_trigger(gmap, source, destination)
         if trigger is None:
             continue
-        event = GuideEvent(episode, trigger, gmap.place_label(source), gmap.place_label(destination),
+        event = GuideEvent(episode, trigger, gmap.place_label(source, s_pos), gmap.place_label(destination, d_pos),
                            tuple(r.id for r in guide.rules_for(trigger)), destination)
         guide.record_event(event, episode_number=episode)
         events.append(event)

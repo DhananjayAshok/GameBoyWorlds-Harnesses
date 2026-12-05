@@ -380,8 +380,12 @@ def display_name(npc) -> str:
     return npc.real_name or npc.name
 
 
-def _area(reg, gmap, segment: int) -> str:
+def _area(reg, gmap, segment: int, pos: Optional[Tuple[int, int]] = None) -> str:
     try:
+        if hasattr(gmap, "area_label"):
+            lbl = gmap.area_label(segment, pos)
+            if lbl and not lbl.startswith("area #"):
+                return lbl
         return gmap.info(segment).name or "an area you have not named"
     except Exception:
         return "an unknown area"
@@ -397,7 +401,7 @@ def _last_summary(reg, npc) -> str:
 
 def _describe(reg, gmap, npc, number: int, met: bool = False) -> str:
     seen = reg.last_seen(gmap, npc)
-    where = _area(reg, gmap, seen[0]) if seen else "an unknown area"
+    where = _area(reg, gmap, seen[0], seen[1]) if seen else "an unknown area"
     text = f"[{number}] {display_name(npc)}: {npc.description or 'no description yet'}, "
     text += f"met in {where}" if met else f"last seen in {where}"
     said = _last_summary(reg, npc) if met else ""
@@ -772,7 +776,7 @@ def _judges(reg, people, vlm_call, game: str, gmap) -> None:
         seen = reg.last_seen(gmap, npc)
         lines = "\n".join(_describe(reg, gmap, o, k + 1, met=True) for k, o in enumerate(others))
         prompts.append(NPC_JUDGE_PROMPT.replace("[GAME]", game).replace("[LIST]", lines)
-                       .replace("[AREA]", _area(reg, gmap, seen[0]) if seen else "an unknown area"))
+                       .replace("[AREA]", _area(reg, gmap, seen[0], seen[1]) if seen else "an unknown area"))
         pics = ([screen_with_box(npc.context, npc.context_cell)] if npc.context is not None and npc.context_cell
                 else [sprite_x4(reg.look_of(npc).views[0])])
         images.append(pics + [look_sheet(reg.look_of(o)) for o in others[:1]])
@@ -994,8 +998,9 @@ def run_summaries(reg, vlm_call: Callable[..., Any], game: str, gmap, only=None)
                      else "with a sign" if c.sign else "with someone")
         tag = TAG.match(c.text)
         hint = f'The text shows the tag "{tag.group(1)}:" before the speech.\n' if tag else ""
+        rseg_c, rsq_c = gmap.resolve(c.segment, c.target if c.target is not None else c.square)
         prompts.append(NPC_SUMMARY_PROMPT.replace("[GAME]", game).replace("[WITH]", with_whom)
-                       .replace("[AREA]", _area(reg, gmap, gmap.resolve(c.segment, c.square)[0]))
+                       .replace("[AREA]", _area(reg, gmap, rseg_c, rsq_c))
                        .replace("[TEXT]", c.text[:1500]).replace("[HINT]", hint))
     out = _replies(vlm_call(texts=prompts, max_new_tokens=1500), len(unique_todo))
     for c, reply in zip(unique_todo, out):
