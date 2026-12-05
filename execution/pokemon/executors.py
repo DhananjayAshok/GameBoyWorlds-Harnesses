@@ -27,9 +27,13 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_empty_battle_bag_menu, is_evolution_screen,
                                                  is_false_overworld_menu_state,
                                                  is_gen1_item_list_screen, is_move_selection_screen,
+                                                 classify_overworld_modal_frame,
                                                  is_no_pp_dialogue_frame, is_overworld_confirmation_subbox,
-                                                 is_overworld_menu_or_ui_screen, is_overworld_pack_menu,
+                                                 is_overworld_menu_or_ui_screen,
+                                                 is_overworld_nickname_confirmation_prompt,
+                                                 is_overworld_pack_menu,
                                                  read_overworld_confirmation_subbox_options,
+                                                 read_overworld_confirmation_subbox_state,
                                                  is_pack_action_subbox_screen, is_pack_item_list_screen,
                                                  is_pack_screen, is_party_menu_screen,
                                                  has_party_subbox,
@@ -197,16 +201,118 @@ def captured_dialogue_crops(records: List[EnvironmentStepRecord]) -> List[Any]:
             rec_crops.extend(step_crops)
         if not rec_crops:
             for candidate_frame in (getattr(record, "frame_before", None), getattr(record, "frame_after", None)):
+                if candidate_frame is None:
+                    continue
                 if (
-                    candidate_frame is not None
-                    and (has_top_dialogue_box(candidate_frame) or is_pokedex_or_fullscreen_card_screen(candidate_frame))
-                    and not has_menu_cursor(candidate_frame)
+                    (
+                        (has_top_dialogue_box(candidate_frame) or is_pokedex_or_fullscreen_card_screen(candidate_frame))
+                        and not has_menu_cursor(candidate_frame)
+                    )
+                    or is_overworld_confirmation_subbox(candidate_frame)
                 ):
                     crop = extract_bottom_dialogue_crop(candidate_frame)
                     if crop is not None:
                         rec_crops.append(crop)
         crops.extend(rec_crops)
     return crops
+
+
+def is_overworld_trade_offer_dialogue(frame: Optional[np.ndarray]) -> Tuple[bool, Optional[str]]:
+    if frame is None:
+        return False, None
+    l1, l2 = read_dialogue_box_lines(frame, tx_start=1, tx_end=15)
+    combined = f"{l1} {l2}".strip()
+    m_for = re.search(
+        r"\b(?:trade\s+)?your\s+([A-Z][A-Z0-9♀♂.'-]{2,11})\s+for\s+(?:my\s+)?([A-Z][A-Z0-9♀♂.'-]{2,11})\b",
+        combined,
+        re.IGNORECASE,
+    )
+    if m_for:
+        return True, m_for.group(1).strip().upper()
+    if re.search(r"\btrade\b", combined, re.IGNORECASE):
+        return True, None
+    return False, None
+
+
+def should_decline_overworld_confirmation_prompt(
+    frame: Optional[np.ndarray],
+    *,
+    task: Optional[str] = None,
+    subgoal: Optional[str] = None,
+    episode_task: Optional[str] = None,
+    guidance: Optional[str] = None,
+    party_state: Optional[PartyInventoryState] = None,
+) -> bool:
+    opts = read_overworld_confirmation_subbox_options(frame) if frame is not None else None
+    raw_local = " ".join(str(part).strip() for part in (task, subgoal) if part and str(part).strip())
+    raw_all = " ".join(
+        str(part).strip()
+        for part in (task, subgoal, episode_task, guidance)
+        if part and str(part).strip()
+    )
+    if frame is not None and is_overworld_nickname_confirmation_prompt(frame):
+        wants_nickname = bool(
+            re.search(
+                r"\b(?:give\s+(?:it\s+)?a\s+nick\s*name|nick\s*name\s+(?:it|the|your)|enter\s+a\s+nick\s*name)\b",
+                raw_local,
+                re.IGNORECASE,
+            )
+            and not re.search(
+                r"\b(?:skip|clear|decline|no|without|press\s+b)\b[^.;]*\bnick\s*name\b"
+                r"|\bnick\s*name\b[^.;]*\b(?:skip|clear|decline|no|press\s+b)\b",
+                raw_local,
+                re.IGNORECASE,
+            )
+        )
+        return not wants_nickname
+    if re.search(
+        r"\b(?:select\s+no|choose\s+no|say\s+no|decline|refuse|cancel)\b",
+        raw_local,
+        re.IGNORECASE,
+    ):
+        return True
+    is_trade, requested_species = is_overworld_trade_offer_dialogue(frame)
+    if is_trade:
+        if re.search(
+            r"\b(?:decline|refuse|do\s+not\s+want|cannot\s+complete|close\s+the\s+dialogue)\b",
+            raw_all,
+            re.IGNORECASE,
+        ):
+            return True
+        explicitly_wants_trade = bool(
+            re.search(
+                r"\b(?:accept|complete|perform|make)\s+(?:the\s+)?trade\b|\btrade\s+(?:your|our|the)\b",
+                " ".join(str(part).strip() for part in (task, subgoal, episode_task) if part and str(part).strip()),
+                re.IGNORECASE,
+            )
+        )
+        if not explicitly_wants_trade:
+            return True
+        if requested_species and party_state is not None:
+            known_holders = {
+                str(h).strip().upper()
+                for h in (getattr(party_state, "learned_move_holders", None) or {}).values()
+                if h
+            }
+            if known_holders and not any(
+                h.startswith(requested_species) or requested_species.startswith(h)
+                for h in known_holders
+            ):
+                return True
+    if opts == ("HEAL", "CANCEL") and party_state is not None:
+        wants_heal = bool(
+            re.search(r"\b(?:heal|restore|rest)\b", raw_local or (episode_task or ""), re.IGNORECASE)
+        )
+        cur_hp = getattr(party_state, "last_battle_hp", None)
+        already_full = (
+            getattr(party_state, "fought_since_heal", 0) <= 0
+            and getattr(party_state, "active_pokemon_status", None) is None
+            and not getattr(party_state, "zero_pp_moves", None)
+            and (cur_hp is None or cur_hp[0] >= cur_hp[1])
+        )
+        if already_full and not wants_heal:
+            return True
+    return False
 
 
 def drop_prefix_crops(crops: List[Any], kept: Optional[List[Any]] = None) -> List[Any]:
@@ -638,72 +744,18 @@ class InteractionExecutor(PolicyExecutor):
 
     def _is_trade_offer_dialogue(self, frame: Optional[np.ndarray] = None) -> Tuple[bool, Optional[str]]:
         fr = self._current_frame() if frame is None else frame
-        l1, l2 = read_dialogue_box_lines(fr, tx_start=1, tx_end=15) if fr is not None else ("", "")
-        combined = f"{l1} {l2}".strip()
-        m_for = re.search(
-            r"\b(?:trade\s+)?your\s+([A-Z][A-Z0-9♀♂.'-]{2,11})\s+for\s+(?:my\s+)?([A-Z][A-Z0-9♀♂.'-]{2,11})\b",
-            combined,
-            re.IGNORECASE,
-        )
-        if m_for:
-            return True, m_for.group(1).strip().upper()
-        if re.search(r"\btrade\b", combined, re.IGNORECASE):
-            return True, None
-        return False, None
+        return is_overworld_trade_offer_dialogue(fr)
 
     def _should_decline_interaction_prompt(self, frame: Optional[np.ndarray] = None) -> bool:
         fr = self._current_frame() if frame is None else frame
-        opts = read_overworld_confirmation_subbox_options(fr) if fr is not None else None
-        raw_local = " ".join(part for part in (self._task, self._subgoal) if part)
-        raw_all = self._combined_task_context()
-        if re.search(
-            r"\b(?:select\s+no|choose\s+no|say\s+no|decline|refuse|cancel)\b",
-            raw_local,
-            re.IGNORECASE,
-        ):
-            return True
-        is_trade, requested_species = self._is_trade_offer_dialogue(fr)
-        if is_trade:
-            if re.search(
-                r"\b(?:decline|refuse|do\s+not\s+want|cannot\s+complete|close\s+the\s+dialogue)\b",
-                raw_all,
-                re.IGNORECASE,
-            ):
-                return True
-            explicitly_wants_trade = bool(
-                re.search(
-                    r"\b(?:accept|complete|perform|make)\s+(?:the\s+)?trade\b|\btrade\s+(?:your|our|the)\b",
-                    " ".join(part for part in (self._task, self._subgoal, self._episode_task) if part),
-                    re.IGNORECASE,
-                )
-            )
-            if not explicitly_wants_trade:
-                return True
-            if requested_species and self._party_state is not None:
-                known_holders = {
-                    str(h).strip().upper()
-                    for h in (getattr(self._party_state, "learned_move_holders", None) or {}).values()
-                    if h
-                }
-                if known_holders and not any(
-                    h.startswith(requested_species) or requested_species.startswith(h)
-                    for h in known_holders
-                ):
-                    return True
-        if opts == ("HEAL", "CANCEL") and self._party_state is not None:
-            wants_heal = bool(
-                re.search(r"\b(?:heal|restore|rest)\b", raw_local or (self._episode_task or ""), re.IGNORECASE)
-            )
-            cur_hp = getattr(self._party_state, "last_battle_hp", None)
-            already_full = (
-                getattr(self._party_state, "fought_since_heal", 0) <= 0
-                and getattr(self._party_state, "active_pokemon_status", None) is None
-                and not getattr(self._party_state, "zero_pp_moves", None)
-                and (cur_hp is None or cur_hp[0] >= cur_hp[1])
-            )
-            if already_full and not wants_heal:
-                return True
-        return False
+        return should_decline_overworld_confirmation_prompt(
+            fr,
+            task=self._task,
+            subgoal=self._subgoal,
+            episode_task=self._episode_task,
+            guidance=self._guidance,
+            party_state=self._party_state,
+        )
 
     def _task_wants_shop_or_menu_selection(self) -> bool:
         raw = " ".join(part for part in (self._task, self._subgoal, self._episode_task) if part)
@@ -809,11 +861,22 @@ class InteractionExecutor(PolicyExecutor):
         if state != AgentState.IN_MENU or self._last_terminated or self._last_truncated:
             return state
         frame = self._current_frame()
-        if not is_overworld_confirmation_subbox(frame):
+        subbox_state = read_overworld_confirmation_subbox_state(frame)
+        if subbox_state is None:
             return self._dismiss_unrequested_interaction_menu(records)
-        menu_act = "back" if self._should_decline_interaction_prompt(frame) else "confirm"
-        act_rec = self._take_action(MenuAction, menu_action=menu_act)
-        records.append(act_rec)
+        top_opt, _, selected_opt = subbox_state
+        should_decline = self._should_decline_interaction_prompt(frame)
+        if should_decline:
+            act_rec = self._take_action(MenuAction, menu_action="back")
+            records.append(act_rec)
+        else:
+            if selected_opt != top_opt:
+                up_rec = self._take_action(MenuAction, menu_action="up")
+                records.append(up_rec)
+                if self._last_terminated or self._last_truncated:
+                    return self._agent_state()
+            act_rec = self._take_action(MenuAction, menu_action="confirm")
+            records.append(act_rec)
         if self._last_terminated or self._last_truncated:
             return self._agent_state()
         state = self._agent_state()
@@ -1811,7 +1874,7 @@ class InteractionExecutor(PolicyExecutor):
                     pass
             return self._fail("interaction_did_nothing")
 
-        for _ in range(3):
+        for _ in range(6):
             if self._last_terminated or self._last_truncated:
                 break
             state = self._agent_state()
@@ -10938,9 +11001,25 @@ class _DialogueSettlingExecutor(PolicyExecutor):
     def _current_frame(self):
         return self._get_state()["core"]["current_frame"]
 
+    def _is_fullscreen_card_dialogue(self, frame=None) -> bool:
+        frame = self._current_frame() if frame is None else frame
+        return is_pokedex_or_fullscreen_card_screen(frame) and not has_menu_cursor(frame)
+
+    def _is_phone_top_box_dialogue(self, frame=None) -> bool:
+        frame = self._current_frame() if frame is None else frame
+        return (
+            has_top_dialogue_box(frame)
+            and not is_pokedex_or_fullscreen_card_screen(frame)
+            and not has_menu_cursor(frame)
+        )
+
     def _is_top_box_dialogue(self, frame=None) -> bool:
         frame = self._current_frame() if frame is None else frame
-        return (has_top_dialogue_box(frame) or is_pokedex_or_fullscreen_card_screen(frame)) and not has_menu_cursor(frame)
+        return self._is_fullscreen_card_dialogue(frame) or self._is_phone_top_box_dialogue(frame)
+
+    def _is_overworld_confirmation_dialogue(self, frame=None) -> bool:
+        frame = self._current_frame() if frame is None else frame
+        return is_overworld_confirmation_subbox(frame)
 
     def _effective_state(self, frame=None, raw_state=None) -> AgentState:
         raw = self._agent_state() if raw_state is None else raw_state
@@ -11015,7 +11094,7 @@ class _DialogueSettlingExecutor(PolicyExecutor):
         for _ in range(max_waits):
             if (
                 self._agent_state() != AgentState.IN_MENU
-                or not self._is_top_box_dialogue()
+                or not self._is_phone_top_box_dialogue()
                 or self._last_terminated
                 or self._last_truncated
             ):
@@ -11032,8 +11111,100 @@ class _DialogueSettlingExecutor(PolicyExecutor):
                 break
         return progressed
 
+    def _advance_fullscreen_card(self, button: str = "a") -> bool:
+        menu_action = "back" if button == "b" else "confirm"
+        progressed = False
+        self._capture_current_frame_dialogue_crop()
+        record = self._take_action(MenuAction, menu_action=menu_action)
+        drop_prefix_crops(captured_dialogue_crops([record]), self.dialogue_crops)
+        if record.frame_changed or not is_same_battle_frame(record.frame_before, record.frame_after):
+            progressed = True
+        if self._last_terminated or self._last_truncated:
+            return True
+        if self._agent_state() != AgentState.IN_MENU or not self._is_fullscreen_card_dialogue():
+            self._settle_after_step()
+            return True
+        for _ in range(DIALOGUE_TOP_BOX_SCROLL_WAITS):
+            if (
+                self._agent_state() != AgentState.IN_MENU
+                or not self._is_fullscreen_card_dialogue()
+                or self._last_terminated
+                or self._last_truncated
+            ):
+                break
+            wait_rec = self._take_action(WaitAction)
+            drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+            if wait_rec.frame_changed or not is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after):
+                progressed = True
+            if is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after):
+                break
+        if self._last_terminated or self._last_truncated:
+            return True
+        if self._agent_state() != AgentState.IN_MENU or not self._is_fullscreen_card_dialogue():
+            self._settle_after_step()
+            return True
+        self._capture_current_frame_dialogue_crop()
+        if not progressed:
+            btn_rec = self._take_action_string(f"button({button})")
+            if btn_rec is not None:
+                drop_prefix_crops(captured_dialogue_crops([btn_rec]), self.dialogue_crops)
+                if btn_rec.frame_changed or not is_same_battle_frame(btn_rec.frame_before, btn_rec.frame_after):
+                    progressed = True
+                if self._last_terminated or self._last_truncated:
+                    return True
+                if self._agent_state() != AgentState.IN_MENU or not self._is_fullscreen_card_dialogue():
+                    self._settle_after_step()
+                    return True
+                wait_rec = self._take_action(WaitAction)
+                drop_prefix_crops(captured_dialogue_crops([wait_rec]), self.dialogue_crops)
+                if wait_rec.frame_changed or not is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after):
+                    progressed = True
+                if self._last_terminated or self._last_truncated:
+                    return True
+                if self._agent_state() != AgentState.IN_MENU or not self._is_fullscreen_card_dialogue():
+                    self._settle_after_step()
+                    return True
+                self._capture_current_frame_dialogue_crop()
+        return progressed
+
+    def _step_overworld_confirmation_subbox(self, button: str = "a") -> bool:
+        frame = self._current_frame()
+        subbox_state = read_overworld_confirmation_subbox_state(frame)
+        if subbox_state is None:
+            return False
+        self._capture_current_frame_dialogue_crop(frame)
+        top_opt, _, selected_opt = subbox_state
+        should_decline = button == "b" or should_decline_overworld_confirmation_prompt(
+            frame,
+            task=getattr(self, "_task", None),
+            subgoal=getattr(self, "_subgoal", None),
+            episode_task=getattr(self, "_episode_task", None),
+            guidance=getattr(self, "_guidance", None),
+            party_state=getattr(self, "_party_state", None),
+        )
+        if should_decline:
+            rec = self._take_action(MenuAction, menu_action="back")
+            drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
+        else:
+            if selected_opt != top_opt:
+                up_rec = self._take_action(MenuAction, menu_action="up")
+                drop_prefix_crops(captured_dialogue_crops([up_rec]), self.dialogue_crops)
+                if self._last_terminated or self._last_truncated:
+                    return True
+            rec = self._take_action(MenuAction, menu_action="confirm")
+            drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
+        if self._last_terminated or self._last_truncated:
+            return True
+        self._settle_after_step()
+        self._capture_current_frame_dialogue_crop()
+        return True
+
     def _advance_dialogue_box(self, button: str = "a") -> bool:
-        if self._agent_state() == AgentState.IN_MENU and self._is_top_box_dialogue():
+        if self._agent_state() == AgentState.IN_MENU and self._is_overworld_confirmation_dialogue():
+            return self._step_overworld_confirmation_subbox(button)
+        if self._agent_state() == AgentState.IN_MENU and self._is_fullscreen_card_dialogue():
+            return self._advance_fullscreen_card(button)
+        if self._agent_state() == AgentState.IN_MENU and self._is_phone_top_box_dialogue():
             menu_action = "back" if button == "b" else "confirm"
             progressed = False
             self._capture_current_frame_dialogue_crop()
@@ -11244,11 +11415,19 @@ class DialogueExecutor(_DialogueSettlingExecutor):
         max_steps: int = 10,
         initial_dialogue_crops: Optional[List[Any]] = None,
         defer_ocr_on_battle: bool = False,
+        party_state: Optional[PartyInventoryState] = None,
+        episode_task: Optional[str] = None,
+        guidance: Optional[str] = None,
+        subgoal: Optional[str] = None,
         **kwargs,
     ):
         self.dialogue_crops: List[Any] = list(initial_dialogue_crops) if initial_dialogue_crops else []
         self.dialogue_text: str = ""
         self._defer_ocr_on_battle: bool = bool(defer_ocr_on_battle)
+        self._party_state = party_state
+        self._episode_task = episode_task
+        self._guidance = guidance
+        self._subgoal = subgoal
         super().__init__(env, task, max_steps, **kwargs)
 
     def _fail(self, code: int, reason: str, notes: Optional[str] = None) -> int:
@@ -11269,7 +11448,10 @@ class DialogueExecutor(_DialogueSettlingExecutor):
         return code
 
     def _in_dialogue_loop_state(self, state: AgentState) -> bool:
-        return state == AgentState.IN_DIALOGUE or (state == AgentState.IN_MENU and self._is_top_box_dialogue())
+        return state == AgentState.IN_DIALOGUE or (
+            state == AgentState.IN_MENU
+            and (self._is_top_box_dialogue() or self._is_overworld_confirmation_dialogue())
+        )
 
     def _execute(self) -> int:
         self._last_terminated = False
@@ -11384,11 +11566,26 @@ Press: <one of a, b, start, up, down, left, right>
     MAX_REPEATED_BLOCKED_PRESSES = 2
     MAX_NO_DISPLACEMENT_DIRECTIONAL_PRESSES = 3
 
-    def __init__(self, env, task, max_steps: int = 15, termination: Optional[str] = None, **kwargs):
+    def __init__(
+        self,
+        env,
+        task,
+        max_steps: int = 15,
+        termination: Optional[str] = None,
+        party_state: Optional[PartyInventoryState] = None,
+        episode_task: Optional[str] = None,
+        guidance: Optional[str] = None,
+        subgoal: Optional[str] = None,
+        **kwargs,
+    ):
         self.presses: List[str] = []
         self.press_outcomes: List[str] = []
         self.dialogue_crops: List[Any] = []
         self.dialogue_text: str = ""
+        self._party_state = party_state
+        self._episode_task = episode_task
+        self._guidance = guidance
+        self._subgoal = subgoal
         self._blocked_at_place: Dict[Any, List[str]] = {}
         self._zero_disp_at_place: Dict[Any, List[str]] = {}
         self._no_effect_ab_at_place: Dict[Any, List[str]] = {}
@@ -11635,6 +11832,11 @@ Press: <one of a, b, start, up, down, left, right>
         from execution.strategist.pokemon.global_map.registration import register
 
         state = self._agent_state()
+        in_confirmation_subbox = state == AgentState.IN_MENU and self._is_overworld_confirmation_dialogue()
+        if press in ("a", "b") and in_confirmation_subbox:
+            self._step_overworld_confirmation_subbox(press)
+            self.press_outcomes.append(f"{press} (answered confirmation prompt)")
+            return True
         in_top_box_dialogue = state == AgentState.IN_MENU and self._is_top_box_dialogue()
         if press in ("a", "b") and (state == AgentState.IN_DIALOGUE or in_top_box_dialogue):
             self._advance_dialogue_box(press)

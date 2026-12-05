@@ -1700,36 +1700,42 @@ def read_party_menu_status(frame: np.ndarray) -> Optional[str]:
     return ""
 
 
+def _read_mixed_dialogue_row(img: np.ndarray, ty: int, tx_start: int, max_tx: int) -> str:
+    y0 = ty * TILE_SIZE
+    if img.shape[0] < y0 + TILE_SIZE:
+        return ""
+    chars: List[str] = []
+    for tx in range(tx_start, max_tx):
+        tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
+        if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
+            break
+        sig = _tile_row_signature(tile)
+        if not any(sig):
+            chars.append(" ")
+        elif sig in HUD_LETTER_TEMPLATES:
+            chars.append(HUD_LETTER_TEMPLATES[sig])
+        elif sig in DIALOGUE_LOWER_TEMPLATES:
+            chars.append(DIALOGUE_LOWER_TEMPLATES[sig])
+        elif sig in HUD_DIGIT_TEMPLATES:
+            chars.append(str(HUD_DIGIT_TEMPLATES[sig]))
+        else:
+            chars.append(" ")
+    return " ".join("".join(chars).split())
+
+
 def read_dialogue_box_lines(frame: np.ndarray, tx_start: int = 1, tx_end: int = 18) -> Tuple[str, str]:
-    """Read the two mixed-case text lines (tile rows 14 and 16) inside the bottom dialogue box."""
+    """Read the two mixed-case text lines (tile rows 14/16 or pre-scroll rows 13/15) inside the bottom dialogue box."""
     if frame is None or not has_bottom_dialogue_box(frame):
         return ("", "")
     img = _grey_frame(frame)
-    lines: List[str] = []
     max_tx = min(tx_end, img.shape[1] // TILE_SIZE)
-    for ty in (14, 16):
-        y0 = ty * TILE_SIZE
-        if img.shape[0] < y0 + TILE_SIZE:
-            lines.append("")
-            continue
-        chars: List[str] = []
-        for tx in range(tx_start, max_tx):
-            tile = img[y0:y0 + TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE]
-            if float((tile >= LIGHT_BACKGROUND).mean()) < 0.45:
-                break
-            sig = _tile_row_signature(tile)
-            if not any(sig):
-                chars.append(" ")
-            elif sig in HUD_LETTER_TEMPLATES:
-                chars.append(HUD_LETTER_TEMPLATES[sig])
-            elif sig in DIALOGUE_LOWER_TEMPLATES:
-                chars.append(DIALOGUE_LOWER_TEMPLATES[sig])
-            elif sig in HUD_DIGIT_TEMPLATES:
-                chars.append(str(HUD_DIGIT_TEMPLATES[sig]))
-            else:
-                chars.append(" ")
-        lines.append(" ".join("".join(chars).split()))
-    return (lines[0], lines[1])
+    l14 = _read_mixed_dialogue_row(img, 14, tx_start, max_tx)
+    l16 = _read_mixed_dialogue_row(img, 16, tx_start, max_tx)
+    if l14 or l16:
+        return (l14, l16)
+    l13 = _read_mixed_dialogue_row(img, 13, tx_start, max_tx)
+    l15 = _read_mixed_dialogue_row(img, 15, tx_start, max_tx)
+    return (l13, l15)
 
 
 def is_tm_hm_startup_dialogue_frame(frame: np.ndarray) -> bool:
@@ -2675,7 +2681,7 @@ def is_yes_no_confirmation_subbox_on_yes(frame: np.ndarray) -> bool:
 
 
 def is_pokedex_or_fullscreen_card_screen(frame: np.ndarray) -> bool:
-    """Return True if the screen displays a full-screen Pokedex entry or informational card layout (species header + HT/WT measurements)."""
+    """Return True if the screen displays a full-screen Pokedex entry or informational card layout (species header + HT/WT measurements or a row-0/row-9 full-screen card divider)."""
     if frame is None:
         return False
     img = _grey_frame(frame)
@@ -2699,6 +2705,24 @@ def is_pokedex_or_fullscreen_card_screen(frame: np.ndarray) -> bool:
                 wt_rows.append(ty)
         if ht_rows and wt_rows and any(1 <= w - h <= 3 for h in ht_rows for w in wt_rows):
             return True
+        if not (
+            has_bottom_dialogue_box(img)
+            or is_party_menu_screen(img)
+            or is_pack_screen(img)
+            or is_pokemon_stats_screen(img)
+        ):
+            row0_borders = sum(
+                is_ui_horizontal_border_tile(img[0:TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+                for tx in range(1, GRID_COLS - 1)
+            )
+            row9_borders = sum(
+                is_ui_horizontal_border_tile(img[9 * TILE_SIZE:10 * TILE_SIZE, tx * TILE_SIZE:(tx + 1) * TILE_SIZE])
+                for tx in range(1, GRID_COLS - 1)
+            )
+            if row0_borders >= 16 and row9_borders >= 16:
+                lower_inner = img[10 * TILE_SIZE:17 * TILE_SIZE, TILE_SIZE:(GRID_COLS - 1) * TILE_SIZE]
+                if float((lower_inner >= LIGHT_BACKGROUND).mean()) >= 0.70:
+                    return True
     return False
 
 
@@ -3024,8 +3048,8 @@ def read_party_menu_compatibility(frame: np.ndarray) -> List[Tuple[int, str, Opt
     return out
 
 
-def read_overworld_confirmation_subbox_options(frame: np.ndarray) -> Optional[Tuple[str, str]]:
-    """Return (top_option, bottom_option) when a 2-option YES/NO or HEAL/CANCEL confirmation sub-box is open over an overworld bottom dialogue box with the cursor on the top affirmative option, or None."""
+def read_overworld_confirmation_subbox_state(frame: np.ndarray) -> Optional[Tuple[str, str, str]]:
+    """Return (top_option, bottom_option, selected_option) when a 2-option YES/NO or HEAL/CANCEL confirmation sub-box is open over an overworld bottom dialogue box, or None."""
     if frame is None:
         return None
     img = _grey_frame(frame)
@@ -3040,27 +3064,72 @@ def read_overworld_confirmation_subbox_options(frame: np.ndarray) -> Optional[Tu
         or is_gen1_item_list_screen(img)
     ):
         return None
-    for cursor_ty in (7, 8, 9):
+    for top_ty in (7, 8, 9):
+        bot_ty = top_ty + 2
+        if bot_ty >= 12:
+            continue
         for cursor_tx in range(11, 17):
-            if not is_cursor_tile(
-                img[cursor_ty * TILE_SIZE:(cursor_ty + 1) * TILE_SIZE,
+            top_cur = is_party_cursor_tile(
+                img[top_ty * TILE_SIZE:(top_ty + 1) * TILE_SIZE,
                     cursor_tx * TILE_SIZE:(cursor_tx + 1) * TILE_SIZE]
-            ):
-                continue
-            top_opt = read_tile_text(img, cursor_ty, cursor_tx + 1, 20)
-            bot_opt = (
-                read_tile_text(img, cursor_ty + 2, cursor_tx + 1, 20)
-                if cursor_ty + 2 < 12
-                else ""
             )
+            bot_cur = is_party_cursor_tile(
+                img[bot_ty * TILE_SIZE:(bot_ty + 1) * TILE_SIZE,
+                    cursor_tx * TILE_SIZE:(cursor_tx + 1) * TILE_SIZE]
+            )
+            if not (top_cur or bot_cur):
+                continue
+            top_opt = read_tile_text(img, top_ty, cursor_tx + 1, 20)
+            bot_opt = read_tile_text(img, bot_ty, cursor_tx + 1, 20)
             if (top_opt == "YES" and bot_opt == "NO") or (top_opt == "HEAL" and bot_opt == "CANCEL"):
-                return (top_opt, bot_opt)
+                selected = top_opt if top_cur else bot_opt
+                return (top_opt, bot_opt, selected)
     return None
 
 
+def read_overworld_confirmation_subbox_options(frame: np.ndarray) -> Optional[Tuple[str, str]]:
+    """Return (top_option, bottom_option) when a 2-option YES/NO or HEAL/CANCEL confirmation sub-box is open over an overworld bottom dialogue box, or None."""
+    state = read_overworld_confirmation_subbox_state(frame)
+    return (state[0], state[1]) if state is not None else None
+
+
 def is_overworld_confirmation_subbox(frame: np.ndarray) -> bool:
-    """Return True if a 2-option YES/NO or HEAL/CANCEL confirmation sub-box is open over an overworld bottom dialogue box with the cursor on the top affirmative option."""
-    return read_overworld_confirmation_subbox_options(frame) is not None
+    """Return True if a 2-option YES/NO or HEAL/CANCEL confirmation sub-box is open over an overworld bottom dialogue box."""
+    return read_overworld_confirmation_subbox_state(frame) is not None
+
+
+def is_overworld_nickname_confirmation_prompt(frame: np.ndarray) -> bool:
+    """Return True when the bottom dialogue box asks whether to give a nickname to a received or caught Pokemon."""
+    if frame is None or not has_bottom_dialogue_box(frame):
+        return False
+    l1, l2 = read_dialogue_box_lines(frame, tx_start=1, tx_end=18)
+    combined = f"{l1} {l2}".strip()
+    if not combined:
+        return False
+    return bool(
+        re.search(
+            r"\b(?:nick\s*name|give\s+a\s+name\s+to|name\s+to\s+the)\b",
+            combined,
+            re.IGNORECASE,
+        )
+    )
+
+
+def classify_overworld_modal_frame(frame: Optional[np.ndarray]) -> Optional[str]:
+    """Classify an overworld modal/dialogue screen into a canonical kind, or None when no modal overlay is open."""
+    if frame is None or not hasattr(frame, "shape") or frame.ndim < 2:
+        return None
+    if is_pokedex_or_fullscreen_card_screen(frame) and not has_menu_cursor(frame):
+        return "fullscreen_card"
+    if is_overworld_confirmation_subbox(frame):
+        return "confirmation_subbox"
+    if has_top_dialogue_box(frame) and not has_menu_cursor(frame):
+        return "top_box_dialogue"
+    if has_modal_preview_box(frame) and not has_menu_cursor(frame):
+        return "modal_preview"
+    if has_bottom_dialogue_box(frame) and not is_battle_screen(frame):
+        return "bottom_dialogue"
+    return None
 
 
 def is_bottom_dialogue_text_changing(earlier: Optional[np.ndarray], later: Optional[np.ndarray]) -> bool:
