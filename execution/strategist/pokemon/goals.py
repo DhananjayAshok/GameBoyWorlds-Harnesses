@@ -364,10 +364,136 @@ def _parse_decision(choices: Tuple[str, ...], siblings: List[str]) -> Parser:
     return parse
 
 
+_SUBGOAL_COORD_RE = __import__("re").compile(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)")
+_SUBGOAL_DIR_RE = __import__("re").compile(
+    r"\b(north-east|northeast|north-west|northwest|south-east|southeast|south-west|southwest|"
+    r"northern|southern|eastern|western|north|south|east|west)\b",
+    __import__("re").IGNORECASE,
+)
+_DIR_TO_SECTORS: Dict[str, Tuple[str, ...]] = {
+    "north-east": ("north-east",),
+    "northeast": ("north-east",),
+    "north-west": ("north-west",),
+    "northwest": ("north-west",),
+    "south-east": ("south-east",),
+    "southeast": ("south-east",),
+    "south-west": ("south-west",),
+    "southwest": ("south-west",),
+    "north": ("north", "north-east", "north-west"),
+    "northern": ("north", "north-east", "north-west"),
+    "south": ("south", "south-east", "south-west"),
+    "southern": ("south", "south-east", "south-west"),
+    "east": ("east", "north-east", "south-east"),
+    "eastern": ("east", "north-east", "south-east"),
+    "west": ("west", "north-west", "south-west"),
+    "western": ("west", "north-west", "south-west"),
+}
+
+
+def order_subgoals_nearest_first(
+    subgoals: List[GoalNode],
+    global_map: Any = None,
+    local_kinds: Optional[Dict[Tuple[int, int], str]] = None,
+    blocked_moves: Optional[Dict[Tuple[int, int], Any]] = None,
+) -> List[GoalNode]:
+    if len(subgoals) <= 1 or global_map is None or not getattr(global_map, "current", None):
+        return subgoals
+    from execution.strategist.pokemon.global_map.text import (
+        current_locality_has_active_targets,
+        frontier_targets,
+        sector,
+    )
+
+    si, (px, py) = global_map.resolve(global_map.segment, global_map.pos)
+    if global_map.info(si).kind != "outdoors":
+        return subgoals
+    multi_loc = bool(
+        hasattr(global_map, "has_multiple_outdoor_localities")
+        and global_map.has_multiple_outdoor_localities(si)
+    )
+    here_loc = global_map.area_label(si, (px, py)) if multi_loc else global_map.area_label(si)
+    locs = (
+        [l.get("name") for l in global_map.outdoor_localities(si) if l.get("name")]
+        if multi_loc
+        else []
+    )
+    targets, _ = frontier_targets(global_map, local_kinds=local_kinds, blocked_moves=blocked_moves)
+    doors = [
+        d for d in global_map.reachable_door_list(si)
+        if d.get("cells") and (not multi_loc or global_map.area_label(si, d["cells"][0]) == here_loc)
+    ]
+    unentered_door_cells = [c for d in doors if d.get("leads_to") is None for c in (d.get("cells") or ())]
+
+    scored: List[Tuple[Tuple[int, int, int, int], GoalNode]] = []
+    for idx, node in enumerate(subgoals):
+        text = f"{node.description or ''} {node.details or ''}"
+        text_low = text.lower()
+        is_other_loc = 0
+        if multi_loc and locs:
+            mentions_here = here_loc.lower() in text_low
+            mentions_other = any(ln.lower() in text_low for ln in locs if ln != here_loc)
+            if mentions_other and not mentions_here:
+                is_other_loc = 1
+
+        best_dist: Optional[int] = None
+        best_is_pocket = 0
+        for m in _SUBGOAL_COORD_RE.finditer(text):
+            cx, cy = int(m.group(1)), int(m.group(2))
+            for t in targets:
+                if (t["dx"], t["dy"]) == (cx, cy) or (px + t["dx"], py + t["dy"]) == (cx, cy):
+                    d = t["path_steps"] if t.get("path_steps") is not None else t["steps"]
+                    is_p = 1 if t.get("frontier_kind") == "local_pocket" else 0
+                    if best_dist is None or (is_p, d) < (best_is_pocket, best_dist):
+                        best_dist = d
+                        best_is_pocket = is_p
+            for dc in unentered_door_cells:
+                rel_dc = (dc[0] - px, dc[1] - py)
+                if (cx, cy) == dc or (cx, cy) == rel_dc:
+                    d = abs(rel_dc[0]) + abs(rel_dc[1])
+                    if best_dist is None or (0, d) < (best_is_pocket, best_dist):
+                        best_dist = d
+                        best_is_pocket = 0
+
+        if best_dist is None:
+            matched_sectors = {
+                s
+                for m in _SUBGOAL_DIR_RE.finditer(text_low)
+                for s in _DIR_TO_SECTORS.get(m.group(1).lower(), ())
+            }
+            if matched_sectors:
+                for t in targets:
+                    if t["sector"] in matched_sectors:
+                        d = t["path_steps"] if t.get("path_steps") is not None else t["steps"]
+                        is_p = 1 if t.get("frontier_kind") == "local_pocket" else 0
+                        if best_dist is None or (is_p, d) < (best_is_pocket, best_dist):
+                            best_dist = d
+                            best_is_pocket = is_p
+                if any(w in text_low for w in ("door", "building", "house", "mart", "center", "gym", "facility")):
+                    for dc in unentered_door_cells:
+                        dx, dy = dc[0] - px, dc[1] - py
+                        sec = sector(dx, dy) if (dx or dy) else "here"
+                        if sec in matched_sectors:
+                            d = abs(dx) + abs(dy)
+                            if best_dist is None or (0, d) < (best_is_pocket, best_dist):
+                                best_dist = d
+                                best_is_pocket = 0
+
+        scored.append(((is_other_loc, best_is_pocket, best_dist if best_dist is not None else 10**6, idx), node))
+
+    if multi_loc and current_locality_has_active_targets(global_map, si):
+        local_scored = [item for item in scored if item[0][0] == 0]
+        if local_scored:
+            scored = local_scored
+    scored.sort(key=lambda item: item[0])
+    return [node for _, node in scored]
+
+
 def create_subgoals(goals: GoalTree, knowledge: KnowledgeTree, current: str, explore: str, notepad: str,
                     navigator: Callable[[str], Optional[str]], vlm_caller: VLMCaller, game: str,
                     episode_number: int, unsuccessful_for: int = 0, parameters: Optional[dict] = None,
-                    knowledge_block: str = "") -> None:
+                    knowledge_block: str = "", global_map: Any = None,
+                    local_kinds: Optional[Dict[Tuple[int, int], str]] = None,
+                    blocked_moves: Optional[Dict[Tuple[int, int], Any]] = None) -> None:
     routes: List[Tuple[str, Optional[str]]] = []
     for step in range(MAX_SUBGOAL_STEPS):
         subtree = goals.frontier()
@@ -412,6 +538,12 @@ def create_subgoals(goals: GoalTree, knowledge: KnowledgeTree, current: str, exp
         if not subgoals:
             goals.edit(path, achievable_without_subgoals=episode_number, episode_number=episode_number)
             return
+        subgoals = order_subgoals_nearest_first(
+            subgoals,
+            global_map=global_map,
+            local_kinds=local_kinds,
+            blocked_moves=blocked_moves,
+        )
         for subgoal in subgoals:
             goals.add_under(path, subgoal, episode_number=episode_number)
         goals.edit(path, achievable_without_subgoals=None, episode_number=episode_number)
@@ -425,10 +557,17 @@ def create_subgoals(goals: GoalTree, knowledge: KnowledgeTree, current: str, exp
 def is_broad_area_exploration_goal(description: Optional[str], details: Optional[str] = None) -> bool:
     text = f"{description or ''} {details or ''}".lower()
     return (
-        ("unexplored" in text and ("edge" in text or "perimeter" in text) and ("unentered" in text or "find the route" in text or "find the way" in text))
+        ("unexplored" in text and ("edge" in text or "perimeter" in text or "area" in text) and (
+            "unentered" in text
+            or "find the route" in text
+            or "find the way" in text
+            or "remaining" in text
+            or "uncover" in text
+            or "explore" in text
+        ))
         or ("explore the unexplored" in text)
-        or ("explore the remaining unexplored" in text)
-        or ("uncover the remaining" in text and ("unentered" in text or "find the way" in text))
+        or ("explore the remaining" in text)
+        or ("uncover the remaining" in text and ("unentered" in text or "find the way" in text or "unexplored" in text))
     )
 
 

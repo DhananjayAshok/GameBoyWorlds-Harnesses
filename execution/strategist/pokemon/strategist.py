@@ -2141,7 +2141,7 @@ class PokemonStrategist:
                 if moved_sents and kept_sents:
                     new_w_desc = " ".join(kept_sents).strip()
                     if episode_number is not None:
-                        knowledge.edit(w_path, new_w_desc, episode_number=episode_number)
+                        knowledge.set_description(w_path, new_w_desc, episode_number=episode_number)
                     else:
                         w_node.description = new_w_desc
                     changed = True
@@ -2153,7 +2153,7 @@ class PokemonStrategist:
                         if to_add:
                             new_t_desc = (t_desc + " " + " ".join(to_add)).strip()
                             if episode_number is not None:
-                                knowledge.edit(t_path, new_t_desc, episode_number=episode_number)
+                                knowledge.set_description(t_path, new_t_desc, episode_number=episode_number)
                             else:
                                 t_node.description = new_t_desc
         return changed
@@ -2680,7 +2680,7 @@ class PokemonStrategist:
             }
         return candidates[0] if candidates else None
 
-    def _prioritized_town_progression_targets(self) -> List[Dict[str, Any]]:
+    def _prioritized_town_progression_targets(self, include_road_frontiers: bool = False) -> List[Dict[str, Any]]:
         from execution.strategist.pokemon.global_map.routes import _snap, compress_moves, path_in_segment, walked_squares
         from execution.strategist.pokemon.global_map.text import (
             _door_priority_tier,
@@ -2688,6 +2688,7 @@ class PokemonStrategist:
             _obstacle_detour_info,
             _outdoor_town_door_context,
             _unentered_door_cues,
+            frontier_targets,
             project_route_next_leg,
             sector,
         )
@@ -2699,7 +2700,7 @@ class PokemonStrategist:
         if gmap.info(cur_seg).kind != "outdoors":
             return []
         raw_doors = gmap.reachable_door_list(cur_seg)
-        if not raw_doors:
+        if not raw_doors and not include_road_frontiers:
             return []
         ctx = _outdoor_town_door_context(gmap, cur_seg, doors=raw_doors)
         walked = walked_squares(gmap, cur_seg)
@@ -2801,8 +2802,39 @@ class PokemonStrategist:
             local_targets = [t for t in targets if gmap.area_label(cur_seg, t["cell"]) == here_loc]
             if local_targets:
                 targets = local_targets
+            else:
+                targets = []
+        if include_road_frontiers:
+            f_targets, _ = frontier_targets(gmap, local, blocked_moves=seg_blocked)
+            for ft in f_targets:
+                if multi_loc and ft.get("locality") != here_loc:
+                    continue
+                if ft.get("frontier_kind") == "local_pocket":
+                    continue
+                f_cell = (px + ft["dx"], py + ft["dy"])
+                f_tier = 1 if (ft.get("near_sign") or ft.get("has_jump") or int(ft.get("cluster_size") or 0) >= 3) else 2
+                f_label = (
+                    f"open road/corridor frontier {ft['sector']} at ({ft['dx']}, {ft['dy']}) "
+                    f"[area ({f_cell[0]}, {f_cell[1]})] ({ft['steps']} steps {ft['sector']})"
+                )
+                targets.append({
+                    "tier": f_tier,
+                    "kind": "road_or_corridor_exit",
+                    "steps": ft["steps"],
+                    "dx": ft["dx"],
+                    "dy": ft["dy"],
+                    "sector": ft["sector"],
+                    "cell": f_cell,
+                    "leads_to": None,
+                    "label": f_label,
+                    "path_steps": ft.get("path_steps"),
+                    "path_moves": ft.get("path_moves"),
+                    "next_leg": ft.get("next_leg"),
+                    "detour": None,
+                })
         targets.sort(
             key=lambda t: (
+                0 if (t.get("path_steps") is not None and t["path_steps"] <= 8 and t["tier"] <= 2) else 1,
                 t["tier"],
                 t["path_steps"] is None,
                 t["path_steps"] if t["path_steps"] is not None else t["steps"],
@@ -3548,7 +3580,7 @@ class PokemonStrategist:
             return
 
         if is_broad_area_exploration_goal(subtree.root.description, subtree.root.details):
-            prog_targets = self._prioritized_town_progression_targets()
+            prog_targets = self._prioritized_town_progression_targets(include_road_frontiers=True)
             if prog_targets:
                 top_t = prog_targets[0]
                 top_route = self._format_progression_target_route(top_t)
@@ -3556,10 +3588,15 @@ class PokemonStrategist:
                     f"({i}) {t['label']}{self._format_progression_target_route(t)}"
                     for i, t in enumerate(prog_targets[:4], 1)
                 ]
+                top_action = (
+                    f"walk to and uncover the {top_t['label']}{top_route}"
+                    if top_t.get("kind") == "road_or_corridor_exit"
+                    else f"walk to and enter the {top_t['label']}{top_route}"
+                )
                 new_details = (
-                    f"Prioritize checking major progression portals and unexhausted town facilities ahead of minor "
-                    f"street-edge squares: {'; '.join(checklist_items)}. Highest priority right now: walk to and enter "
-                    f"the {top_t['label']}{top_route}."
+                    f"Prioritize checking nearest open road/corridor exits and unexhausted local town facilities in "
+                    f"nearest-first order ahead of distant or minor street-edge pockets: {'; '.join(checklist_items)}. "
+                    f"Highest priority right now: {top_action}."
                 )
                 new_desc = subtree.root.description
                 if (
@@ -3838,7 +3875,7 @@ class PokemonStrategist:
                 or "visit the city with the" in " ".join(self.goals.path_to(subtree) or ()).lower()
             )
         ):
-            prog_targets = self._prioritized_town_progression_targets()
+            prog_targets = self._prioritized_town_progression_targets(include_road_frontiers=True)
             if prog_targets:
                 top_t = prog_targets[0]
                 top_route = self._format_progression_target_route(top_t)
@@ -3847,9 +3884,9 @@ class PokemonStrategist:
                     for t in prog_targets[1:3]
                 )
                 p_note = (
-                    f"- Town progression portal priority: Prioritize major outgoing route/gatehouse exits and "
-                    f"unexhausted multi-floor or sign-marked town facilities ahead of minor back-alley street-edge "
-                    f"`?` squares. Highest priority portal in this area: {top_t['label']}{top_route}"
+                    f"- Town progression & nearest-first frontier priority: Prioritize nearest open road/corridor "
+                    f"exits and unexhausted local town facilities ahead of distant or narrow street-edge pockets. "
+                    f"Highest priority target in this area right now: {top_t['label']}{top_route}"
                     + (f" (next priorities: {other_str})." if other_str else ".")
                 )
                 notepad_text = f"{notepad_text}\n{p_note}".strip() if notepad_text else p_note
@@ -4634,13 +4671,18 @@ class PokemonStrategist:
                             self._screen_people(), self.global_map.left_ledge_patterns,
                             self._local_blocked_cells(), global_map=self.global_map)
                  if self._identified else None)
+        seg_blocked = self._current_segment_blocked_moves()
         create_subgoals(self.goals, self.knowledge, self._current_place(),
-                        explore_text(self.global_map, local, blocked_moves=self._current_segment_blocked_moves()),
+                        explore_text(self.global_map, local, blocked_moves=seg_blocked),
                         self.notepad.text,
                         lambda request: navigate_map(self.global_map, request, self._vlm_caller, self._game,
                                                      self._parameters),
                         self._vlm_caller, self._game, n, unsuccessful_for, self._parameters,
-                        knowledge_block=self._knowledge_context_block())
+                        knowledge_block=self._knowledge_context_block(),
+                        global_map=self.global_map,
+                        local_kinds=local,
+                        blocked_moves=seg_blocked)
+        self._sync_excursion_goal(n)
 
     def _run_episode(self, n: int) -> EpisodeRecord:
         calls_from = len(self.report.event_log)
