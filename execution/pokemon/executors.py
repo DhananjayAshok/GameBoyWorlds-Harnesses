@@ -155,11 +155,13 @@ def extract_bottom_dialogue_crop(frame: Optional[np.ndarray]) -> Optional[np.nda
         return None
     if frame.shape[0] < DIALOGUE_CROP_BOTTOM or frame.shape[1] < DIALOGUE_CROP_RIGHT:
         return None
-    if not has_bottom_dialogue_box(frame) or is_top_box_hangup_or_blank_bottom_box(frame):
+    is_card = is_pokedex_or_fullscreen_card_screen(frame)
+    if (not has_bottom_dialogue_box(frame) and not is_card) or is_top_box_hangup_or_blank_bottom_box(frame):
         return None
     grey = frame[:, :, 0:1] if frame.ndim == 3 else frame[:, :, None]
+    crop_top = 80 if is_card else DIALOGUE_CROP_TOP
     crop = np.ascontiguousarray(
-        grey[DIALOGUE_CROP_TOP:DIALOGUE_CROP_BOTTOM, DIALOGUE_CROP_LEFT:DIALOGUE_CROP_RIGHT]
+        grey[crop_top:DIALOGUE_CROP_BOTTOM, DIALOGUE_CROP_LEFT:DIALOGUE_CROP_RIGHT]
     )
     if is_blank_crop(crop) or is_battle_menu_crop(crop):
         return None
@@ -169,12 +171,14 @@ def extract_bottom_dialogue_crop(frame: Optional[np.ndarray]) -> Optional[np.nda
 def is_top_box_hangup_or_blank_bottom_box(frame: Optional[np.ndarray]) -> bool:
     if frame is None or not hasattr(frame, "shape") or frame.ndim < 2:
         return True
-    if not has_bottom_dialogue_box(frame):
+    is_card = is_pokedex_or_fullscreen_card_screen(frame)
+    if not has_bottom_dialogue_box(frame) and not is_card:
         return True
     grey = frame[:, :, 0] if frame.ndim == 3 else frame
     if grey.shape[0] < 136 or grey.shape[1] < 104:
         return True
-    ink_mask = grey[104:136, 8:104] < 128
+    y_top = 84 if is_card else 104
+    ink_mask = grey[y_top:136, 8:104] < 128
     ink_count = int(ink_mask.sum())
     if ink_count <= 16:
         return True
@@ -195,7 +199,7 @@ def captured_dialogue_crops(records: List[EnvironmentStepRecord]) -> List[Any]:
             for candidate_frame in (getattr(record, "frame_before", None), getattr(record, "frame_after", None)):
                 if (
                     candidate_frame is not None
-                    and has_top_dialogue_box(candidate_frame)
+                    and (has_top_dialogue_box(candidate_frame) or is_pokedex_or_fullscreen_card_screen(candidate_frame))
                     and not has_menu_cursor(candidate_frame)
                 ):
                     crop = extract_bottom_dialogue_crop(candidate_frame)
@@ -11010,8 +11014,7 @@ class _DialogueSettlingExecutor(PolicyExecutor):
                 progressed = True
             cur_frame = self._current_frame()
             if (
-                has_bottom_dialogue_box(cur_frame)
-                and not is_top_box_hangup_or_blank_bottom_box(cur_frame)
+                not is_top_box_hangup_or_blank_bottom_box(cur_frame)
                 and is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after)
             ):
                 break
@@ -11023,7 +11026,7 @@ class _DialogueSettlingExecutor(PolicyExecutor):
             progressed = False
             self._capture_current_frame_dialogue_crop()
             cur_frame = self._current_frame()
-            if not has_bottom_dialogue_box(cur_frame) or is_top_box_hangup_or_blank_bottom_box(cur_frame):
+            if is_top_box_hangup_or_blank_bottom_box(cur_frame):
                 if self._settle_top_box_hangup_or_ring():
                     progressed = True
                 if self._last_terminated or self._last_truncated:
@@ -11031,9 +11034,7 @@ class _DialogueSettlingExecutor(PolicyExecutor):
                 if self._agent_state() != AgentState.IN_MENU or not self._is_top_box_dialogue():
                     self._settle_after_step()
                     return True
-                if not has_bottom_dialogue_box(self._current_frame()) or is_top_box_hangup_or_blank_bottom_box(
-                    self._current_frame()
-                ):
+                if is_top_box_hangup_or_blank_bottom_box(self._current_frame()):
                     return progressed
             for _ in range(DIALOGUE_TOP_BOX_PRESSES):
                 self._capture_current_frame_dialogue_crop()
@@ -11058,7 +11059,7 @@ class _DialogueSettlingExecutor(PolicyExecutor):
                     if wait_rec.frame_changed or not is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after):
                         progressed = True
                     cur_frame = self._current_frame()
-                    if not has_bottom_dialogue_box(cur_frame) or is_top_box_hangup_or_blank_bottom_box(cur_frame):
+                    if is_top_box_hangup_or_blank_bottom_box(cur_frame):
                         entered_hangup = True
                         break
                     if is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after):
@@ -11076,9 +11077,7 @@ class _DialogueSettlingExecutor(PolicyExecutor):
                     if self._agent_state() != AgentState.IN_MENU or not self._is_top_box_dialogue():
                         self._settle_after_step()
                         return True
-                    if not has_bottom_dialogue_box(self._current_frame()) or is_top_box_hangup_or_blank_bottom_box(
-                        self._current_frame()
-                    ):
+                    if is_top_box_hangup_or_blank_bottom_box(self._current_frame()):
                         break
             if not progressed:
                 btn_rec = self._take_action_string(f"button({button})")
