@@ -440,6 +440,7 @@ def settle_overworld_free_roam(
     static_missing_player_waits = 0
     pure_move_settle = not record_dialogue_settled and not include_top_box
     seen_frames: List[np.ndarray] = []
+    effective_max_cutscene_wait = max_cutscene_wait
 
     def _is_overlay(fr) -> bool:
         return (
@@ -449,7 +450,7 @@ def settle_overworld_free_roam(
             or (has_top_dialogue_box(fr) and not has_menu_cursor(fr))
         )
 
-    while state == AgentState.FREE_ROAM and not is_done_fn() and waited < max_cutscene_wait:
+    while state == AgentState.FREE_ROAM and not is_done_fn() and waited < effective_max_cutscene_wait:
         frame = get_frame_fn()
         if stop_on_overlay and (is_battle_screen(frame) or (waited > 0 and _is_overlay(frame))):
             break
@@ -561,13 +562,32 @@ def settle_overworld_free_roam(
         if active_now:
             saw_activity = True
             active_cutscene_ticks += 1
-            if fade_now and active_cutscene_ticks >= 12:
+            if (fade_now or missing_before or missing_after) and active_cutscene_ticks >= 4:
                 saw_post_cutscene_fade = True
                 post_motion_remaining = min(post_motion_remaining, post_motion_wait)
+            if not pure_move_settle and (
+                active_cutscene_ticks >= 12
+                or saw_overlay_or_fade
+                or saw_emote_or_dialogue
+            ):
+                hold_tail = (
+                    post_motion_wait
+                    if saw_post_cutscene_fade
+                    else max(
+                        post_motion_wait,
+                        CUTSCENE_OFFSCREEN_BUFFER_WAIT if active_cutscene_ticks >= 12 else post_motion_wait,
+                    )
+                )
+                effective_max_cutscene_wait = max(
+                    effective_max_cutscene_wait,
+                    min(FREE_MAX_CUTSCENE_WAIT, waited + hold_tail + 2),
+                )
             if saw_fade and has_bottom_location_banner(after_frame):
                 post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
             elif active_cutscene_ticks >= 12 and not saw_post_cutscene_fade:
                 post_motion_remaining = max(post_motion_remaining, max(post_motion_wait, CUTSCENE_OFFSCREEN_BUFFER_WAIT))
+            elif saw_post_cutscene_fade:
+                post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
             elif missing_before and not missing_after:
                 post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
             elif not saw_emote_or_dialogue and (
@@ -575,7 +595,7 @@ def settle_overworld_free_roam(
             ):
                 if is_blank_or_fade_frame(after_frame):
                     post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 2))
-                elif record_dialogue_settled and not ignore_localized_motion:
+                elif (record_dialogue_settled or saw_overlay_or_fade) and not ignore_localized_motion:
                     post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
                 else:
                     post_motion_remaining = max(post_motion_remaining - 1, 1)
@@ -587,18 +607,22 @@ def settle_overworld_free_roam(
         elif post_motion_remaining > 0:
             post_motion_remaining -= 1
 
-        end_step = getattr(getattr(env, "_emulator", None), "step_count", None)
-        if end_step is not None:
-            try:
-                if record_dialogue_settled:
-                    if waited >= max(5, settle_wait):
-                        env._last_settled_step = end_step
-                    elif waited >= settle_wait:
-                        env._last_dialogue_settled_step = end_step
-                else:
+    end_step = getattr(getattr(env, "_emulator", None), "step_count", None)
+    if end_step is not None and waited > 0 and (
+        state != AgentState.FREE_ROAM
+        or is_done_fn()
+        or post_motion_remaining <= 0
+    ):
+        try:
+            if record_dialogue_settled:
+                if waited >= max(5, settle_wait):
                     env._last_settled_step = end_step
-            except Exception:  # noqa: BLE001
-                pass
+                elif waited >= settle_wait:
+                    env._last_dialogue_settled_step = end_step
+            else:
+                env._last_settled_step = end_step
+        except Exception:  # noqa: BLE001
+            pass
     return state, waited, saw_activity
 
 

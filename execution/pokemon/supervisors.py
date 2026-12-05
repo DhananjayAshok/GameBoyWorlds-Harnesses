@@ -4402,6 +4402,24 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return
         if b_seg == a_seg:
             return
+        is_round_trip_ejection = False
+        try:
+            if hasattr(gmap, "is_entrance_ejected_segment") and gmap.is_entrance_ejected_segment(b_seg):
+                is_round_trip_ejection = True
+            elif hasattr(gmap, "is_indoor_building_segment") and gmap.is_indoor_building_segment(b_seg):
+                entered_from_a = any(
+                    gmap.resolve(wa, (0, 0))[0] == a_seg and gmap.resolve(wb, (0, 0))[0] == b_seg
+                    for _, wa, _, wb, _ in getattr(gmap, "warps", ())
+                )
+                visits_b = gmap.visits[b_seg] if 0 <= b_seg < len(getattr(gmap, "visits", ())) else {}
+                visited_pts = [g for g, v in visits_b.items() if v > 0]
+                only_at_entrance = bool(visited_pts) and all(abs(x) <= 1 and abs(y) <= 1 for x, y in visited_pts)
+                if entered_from_a and only_at_entrance:
+                    is_round_trip_ejection = True
+        except Exception:  # noqa: BLE001
+            is_round_trip_ejection = False
+        if not is_round_trip_ejection:
+            return
         door_note = ""
         try:
             for d in gmap.reachable_door_list(a_seg):
@@ -7604,8 +7622,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
         self._settle_free_roam()
         after_settle_place = self._record_map_stop()
         if before_eval_place is not None and after_settle_place is not None and before_eval_place[0] != after_settle_place[0]:
+            self._start_place = after_settle_place
             self._record_opening_script_forced_warp(before_eval_place, after_settle_place)
         self._clear_pending_interruption()
+        after_clear_place = self._current_map_place()
+        if after_clear_place is not None and self._start_place is not None and after_clear_place[0] != self._start_place[0]:
+            self._start_place = after_clear_place
         if self._battles_lost():
             return self._finish("lost_battle", "The player lost a battle and blacked out.")
         frame = self._current_frame()

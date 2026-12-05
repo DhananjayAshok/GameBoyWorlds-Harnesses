@@ -15,7 +15,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_mo
                                                  has_player_pokemon_fainted_text, is_battle_defeat_text,
                                                  is_healing_item_name, is_status_heal_item_name)
 from execution.perception.pokemon.tiles import TileRecognizer, describe_state_screen, verbalize_tiles
-from execution.pokemon.executors import CombatExecutor
+from execution.pokemon.executors import CombatExecutor, settle_overworld_free_roam
 from execution.pokemon.supervisors import PokemonPlayThroughSupervisor
 from execution.report import (EnvironmentStepRecord, ExecutorVLMCallRecord, SupervisorReport, SupervisorVLMCallRecord,
                               action_name, per_prompt_token_counts)
@@ -57,14 +57,46 @@ FIXED_GOAL_SOURCES = ("initial", "default", "override")
 
 
 def settle_screen(env) -> None:
-    """While the screen is black, let the game run on so an episode never ends mid door-warp."""
+    """While the screen is black or a scripted cutscene/warp is in progress, let the game settle before closing the episode."""
     for _ in range(MAX_SETTLE_STEPS):
         frame = np.asarray(env.get_info()["core"]["current_frame"])
         if float(np.mean(frame <= BLACK_PIXEL_LEVEL)) < BLACK_FRACTION:
-            return
+            break
         obs, *_ = env.step_high_level_action(WaitAction)
         if obs is None:
             return
+
+    def _get_state():
+        return env.get_info()["pokemon_core"]["agent_state"]
+
+    def _get_frame():
+        return np.asarray(env.get_info()["core"]["current_frame"])
+
+    def _is_done():
+        emu = getattr(env, "_emulator", None) or getattr(getattr(env, "_env", None), "_emulator", None)
+        return bool(emu.check_if_done()) if emu is not None and hasattr(emu, "check_if_done") else False
+
+    def _step_wait():
+        before = _get_frame()
+        env.step_high_level_action(WaitAction)
+        return before, _get_frame()
+
+    if _get_state() == AgentState.FREE_ROAM and not _is_done():
+        settle_overworld_free_roam(
+            env=env,
+            get_state_fn=_get_state,
+            get_frame_fn=_get_frame,
+            is_done_fn=_is_done,
+            step_wait_fn=_step_wait,
+            settle_wait=2,
+            max_cutscene_wait=30,
+            post_motion_wait=5,
+            post_warp_banner_wait=6,
+            stop_on_overlay=True,
+            include_top_box=True,
+            record_dialogue_settled=False,
+            respect_last_settled=True,
+        )
 
 
 HEALING_DIGEST_PATTERN = re.compile(
@@ -4571,8 +4603,8 @@ class PokemonStrategist:
                 segment=self.global_map.segment,
                 end_pos=self.global_map.pos,
             )
-        # Let a mid-door-warp black screen clear, so the next task starts from the new place.
-        settle_screen(self._env)
+        # Let a mid-door-warp black screen or active cutscene clear, so the next task starts from the new place.
+        settle_screen(env)
         named_new_segment = self._name_segments(report, n, step_from=step_from)
         self._read_conversations()
         new_warps = [w for w in self.global_map.warps if w[0] > step_from]
