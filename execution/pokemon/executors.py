@@ -2373,6 +2373,7 @@ class GridMoveExecutor(PolicyExecutor):
                     and before_place is not None
                     and settled_place == before_place
                 ):
+                    gmap = getattr(self._env, "_map", None)
                     if gmap is not None and getattr(gmap, "pos", None) is not None:
                         expected_pos = (
                             before_place[1][0] + dx * taken * mult,
