@@ -16,7 +16,8 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_cutscene_frame_changing, is_healing_item_name,
                                                  is_overworld_menu_or_ui_screen,
                                                  is_overworld_pack_menu, is_pack_screen,
-                                                 is_party_menu_screen, is_status_heal_item_name,
+                                                 is_party_menu_screen, is_same_battle_frame,
+                                                 is_status_heal_item_name,
                                                  is_unrevealed_battle_intro_frame,
                                                  read_battle_hud_hp, read_move_learning_dialogue_status,
                                                  read_pokemon_stats_screen_moves, read_tile_text)
@@ -333,17 +334,26 @@ class PokemonPlayThroughSupervisor(Supervisor):
             self._reset_dialogue_failure_state()
 
     @staticmethod
-    def _trailing_dialogue_steps_stalled(report: ExecutorReport, min_stalled: int = 3) -> bool:
+    def _is_dialogue_step_stalled(step_rec: Any) -> bool:
+        if getattr(step_rec, "action_success", 0) == -1:
+            return True
+        if not getattr(step_rec, "frame_changed", False):
+            return True
+        fb = getattr(step_rec, "frame_before", None)
+        fa = getattr(step_rec, "frame_after", None)
+        if fb is not None and fa is not None and is_same_battle_frame(fb, fa):
+            return True
+        return False
+
+    @classmethod
+    def _trailing_dialogue_steps_stalled(cls, report: ExecutorReport, min_stalled: int = 3) -> bool:
         steps = getattr(report, "steps", None) or []
         if not steps:
             return True
         if len(steps) < min_stalled:
-            return not any(getattr(s, "frame_changed", False) for s in steps)
+            return all(cls._is_dialogue_step_stalled(s) for s in steps)
         tail = steps[-min_stalled:]
-        return all(
-            not getattr(s, "frame_changed", False) or getattr(s, "action_success", 0) == -1
-            for s in tail
-        )
+        return all(cls._is_dialogue_step_stalled(s) for s in tail)
 
     def _record_dialogue_executor_outcome(
         self,
@@ -386,15 +396,21 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 self._zero_step_dialogue_failures = 0
             if dialogue_text:
                 self._last_failed_dialogue_text = dialogue_text
-        elif tag == "free" and result.get("reason") != "move_interrupted" and (was_in_dialogue or zero_steps or tail_stalled):
+        elif tag == "free" and result.get("reason") != "move_interrupted":
+            presses = [str(p).lower() for p in (getattr(executor, "presses", None) or ())]
+            press_outcomes = [str(o).lower() for o in (getattr(executor, "press_outcomes", None) or ())]
+            a_tail = len(presses) >= 3 and all(p == "a" for p in presses[-3:])
+            ab_tail = len(presses) >= 3 and all(p in ("a", "b") for p in presses[-3:])
+            dialogue_tail = len(press_outcomes) >= 3 and all("advanced dialogue" in o for o in press_outcomes[-3:])
+            in_dialogue_tail = was_in_dialogue or dialogue_tail or ab_tail
+            if not (in_dialogue_tail or zero_steps or tail_stalled):
+                return
             self._dialogue_clear_failed = True
             self._dialogue_failed_step = step_after
-            presses = [str(p).lower() for p in (getattr(executor, "presses", None) or ())]
-            a_tail = len(presses) >= 3 and all(p == "a" for p in presses[-3:])
-            if (zero_steps or tail_stalled or same_text) and (was_in_dialogue or a_tail):
+            if (zero_steps or tail_stalled or same_text) and (in_dialogue_tail or a_tail):
                 if a_tail and "b" not in presses[-5:]:
                     self._dialogue_executor_failed = True
-                if was_in_dialogue:
+                if in_dialogue_tail:
                     self._free_in_dialogue_failed = True
             if zero_steps or tail_stalled:
                 self._zero_step_dialogue_failures += 1
@@ -2356,7 +2372,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
     def _decide(self, subgoal: str, attempts: List[str], frame) -> Tuple[Optional[Tuple[str, Optional[str]]], str]:
         attempts_block = ""
         effective_attempts = list(attempts)
-        if self._is_in_dialogue(frame) and self._dialogue_executor_failed:
+        if self._is_in_dialogue(frame) and self._dialogue_executor_failed and not self._free_in_dialogue_failed:
             snippet = f" (\"{self._last_failed_dialogue_text[:120]}\")" if self._last_failed_dialogue_text else ""
             warn_note = (
                 f"Dialogue() already ran out of steps without closing the currently open dialogue box{snippet} — "
@@ -2385,7 +2401,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             decision = parse_decision(output)
         if decision is None:
             log_warn(f"Could not parse a decision from: {output!r}", self._parameters)
-        elif decision[0] == "Dialogue" and self._is_in_dialogue(frame) and self._dialogue_executor_failed:
+        elif decision[0] == "Dialogue" and self._is_in_dialogue(frame) and self._dialogue_executor_failed and not self._free_in_dialogue_failed:
             coerced = (
                 "Free",
                 "press b and a alternately to close the open dialogue box; "
