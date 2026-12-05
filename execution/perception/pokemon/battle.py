@@ -1273,6 +1273,12 @@ def read_tile_text(img: np.ndarray, ty: int, tx_start: int, tx_end: int) -> str:
             chars.append(" ")
         elif sig in HUD_LETTER_TEMPLATES:
             chars.append(HUD_LETTER_TEMPLATES[sig])
+        elif (
+            sig in DIALOGUE_LOWER_TEMPLATES
+            and len(DIALOGUE_LOWER_TEMPLATES[sig]) == 1
+            and DIALOGUE_LOWER_TEMPLATES[sig].isalpha()
+        ):
+            chars.append(DIALOGUE_LOWER_TEMPLATES[sig].upper())
         elif sig in HUD_DIGIT_TEMPLATES:
             chars.append(str(HUD_DIGIT_TEMPLATES[sig]))
         else:
