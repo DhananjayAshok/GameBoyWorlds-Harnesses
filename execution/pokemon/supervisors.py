@@ -4783,7 +4783,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         gmap = self._global_map()
         if gmap is None or self._start_place is None:
             return None
-        cur_seg, _ = gmap.resolve(gmap.segment, gmap.pos)
+        cur_seg, cur_pos = gmap.resolve(gmap.segment, gmap.pos)
         is_indoor = (
             gmap.is_indoor_building_segment(cur_seg)
             if hasattr(gmap, "is_indoor_building_segment")
@@ -4795,6 +4795,34 @@ class PokemonPlayThroughSupervisor(Supervisor):
             d for d in gmap.reachable_door_list(cur_seg)
             if d.get("leads_to") is None and d.get("cells")
         ]
+        if unentered_doors and 0 <= cur_seg < len(gmap.segments):
+            seg_cells_now = gmap.segments[cur_seg]
+            subgoal_coords = set(parse_all_cells(subgoal))
+            subgoal_abs_coords = (
+                subgoal_coords
+                | {(cur_pos[0] + dx, cur_pos[1] + dy) for dx, dy in subgoal_coords}
+            )
+            filtered_unentered = []
+            for d in unentered_doors:
+                d_cells = d["cells"]
+                if subgoal_abs_coords and any(c in subgoal_abs_coords for c in d_cells):
+                    continue
+                if all(
+                    (mc := seg_cells_now.get(c)) is not None
+                    and "entrance" in (mc.tags or ())
+                    and "staircase" not in (mc.tags or ())
+                    and (
+                        (seg_cells_now.get((c[0], c[1] - 1)) is not None and seg_cells_now[(c[0], c[1] - 1)].kind == BLOCKED)
+                        or not any(
+                            getattr(c_mc, "kind", None) == WALKABLE and cy < c[1]
+                            for (_, cy), c_mc in seg_cells_now.items()
+                        )
+                    )
+                    for c in d_cells
+                ):
+                    continue
+                filtered_unentered.append(d)
+            unentered_doors = filtered_unentered
         if unentered_doors:
             door_cell = unentered_doors[0]["cells"][0]
             return (
