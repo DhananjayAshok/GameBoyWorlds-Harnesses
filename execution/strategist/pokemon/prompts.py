@@ -199,7 +199,7 @@ The goal you are planning for, from the broadest goal down to it:
 [EXTRAS]
 Your notepad:
 [NOTEPAD]
-
+[KNOWLEDGE_BLOCK]
 Before planning, you can look things up in your database of what you know about the game. Write the questions whose answers would help you decide how this goal should be broken down.
 
 Each question is looked up on its own, in a database that holds ONLY what the player has actually observed and recorded during this playthrough (never external walkthroughs). So every question must ask only about places, people, items, and Pokemon already mentioned in your notepad or observed in the game so far: never invent or query pre-trained external game walkthrough names for unseen cities, routes, key items, or story obstacles that have not been seen in this playthrough, and never write "here", "this town", "the next gym" or "right now". Keep each question specific and about one thing.
@@ -227,7 +227,7 @@ The goal you are planning for, from the broadest goal down to it:
 [EXTRAS]
 Your notepad:
 [NOTEPAD]
-
+[KNOWLEDGE_BLOCK]
 What you looked up in your database of what you know about the game:
 [KNOWLEDGE]
 
@@ -241,7 +241,7 @@ Places on your map that may lead somewhere you have not been yet:
 
 Routes are only true from where the player is now, and the player will move while working through the subgoals. So describe each subgoal by where to get to and what to do there, not by copying the steps of a route. Ground every subgoal description and details strictly in what has been observed on your map and in your database: never assume prior walkthrough knowledge about which numbered door, ladder, or staircase is the true exit versus a dead end or where an unseen door or staircase is located, never label a door or staircase listed as not entered yet as a dead end before it has been entered and mapped, and never route into a door or staircase listed as a dead-end branch that is already fully explored.
 
-Decide whether this goal needs to be broken down. If it is one clear objective the player can go straight for, write None. Otherwise, list the subgoals that together achieve it, in the order they should be done. Each subgoal is something to achieve in the game, not a button to press. When creating a subgoal to heal at a Pokemon Center before continuing outside, include exiting the Pokemon Center back outside in that same healing subgoal's description or details so healing and leaving the building do not split into separate steps. When you have finished a town's Gym and are breaking down a goal to find or reach the next Gym city from the current town or city, prioritize checking any unentered perimeter road-exit/gatehouse doorways at the outer end of the town's main road (`perimeter road exit/gatehouse candidate`) and any partially explored multi-floor or sign-marked town facilities (`not fully explored: ... unentered doors/stairs` or `adjacent ... sign`) ahead of sweeping every peripheral street-edge `?` square.
+Decide whether this goal needs to be broken down. If it is one clear objective the player can go straight for, write None. Otherwise, list the subgoals that together achieve it, in the order they should be done. Each subgoal is something to achieve in the game, not a button to press. When creating a subgoal to heal at a Pokemon Center before continuing outside, include exiting the Pokemon Center back outside in that same healing subgoal's description or details so healing and leaving the building do not split into separate steps. When you have finished a town's Gym and are breaking down a goal to find or reach the next Gym city from the current town or city, prioritize checking any unentered perimeter road-exit/gatehouse doorways at the outer end of the town's main road (`perimeter road exit/gatehouse candidate`) and any partially explored multi-floor or sign-marked town facilities (`not fully explored: ... unentered doors/stairs` or `adjacent ... sign`) ahead of sweeping every peripheral street-edge `?` square. Never create a subgoal to backtrack 40+ steps along a road to an earlier starting town just to sweep its peripheral `?` edges while nearby unexplored edges or unentered doorways remain in the current town or forward area.
 
 For each subgoal, give a short description, any details that would help achieve it (or None), and why it is needed for the goal. Separate the three with `|`, and do not use `|` anywhere else. No two subgoals may have the same description, and none may repeat the goal itself or one of its existing subgoals.
 
@@ -266,7 +266,10 @@ Your notepad:
 Here is the player's report of the episode:
 [DIGEST]
 
-Has this goal been achieved, in this episode or before it? Answer Yes only if the report or your notepad clearly shows it has happened. If the goal combines multiple preparation or excursion steps (such as buying supplies at a shop AND training/catching or completing a route excursion before re-challenging a Gym Leader) and your notepad's `Immediate plan` still lists unfinished route-training, catching, or landmark steps before returning to the Gym, completing only the shopping step does NOT achieve the goal yet (`Achieved: No`). Likewise, arriving outside an unentered building doorway at the end of a route does not achieve a route-excursion or landmark goal until the player has entered the doorway and completed the interaction inside.
+Doors and stairs and unexplored edges on your map right now:
+[EXPLORE]
+
+Has this goal been achieved, in this episode or before it? Answer Yes only if the report or your notepad clearly shows it has happened. If the goal combines multiple preparation or excursion steps (such as buying supplies at a shop AND training/catching or completing a route excursion before re-challenging a Gym Leader) and your notepad's `Immediate plan` still lists unfinished route-training, catching, or landmark steps before returning to the Gym, completing only the shopping step does NOT achieve the goal yet (`Achieved: No`). Likewise, arriving outside an unentered building doorway at the end of a route does not achieve a route-excursion or landmark goal until the player has entered the doorway and completed the interaction inside. If the goal is to explore the current area or the area around a landmark to find a way forward and `Doors and stairs and unexplored edges on your map right now` above shows reachable unexplored edges or unentered doorways right next to the player (within ~15 steps, such as across an on-screen ledge or corridor) that have not been explored yet, the exploration of that local area is NOT yet achieved (`Achieved: No`).
 
 Keep `Reasoning:` concise (at most 2-3 sentences). Respond in exactly this format:
 Reasoning: <in 2-3 concise sentences, the evidence for and against>

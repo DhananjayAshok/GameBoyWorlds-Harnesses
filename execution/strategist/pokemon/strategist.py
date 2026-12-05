@@ -2086,7 +2086,7 @@ class PokemonStrategist:
                 desc = sanitize_unentered_indoor_door_coords_in_text(desc, self.global_map)
             top = path[1]
             include = False
-            if top in ("Active Story", "NPCs", "Game Lore"):
+            if top in ("Active Story", "NPCs", "Game Lore", "Pokemon"):
                 include = True
             elif top == "Locations" or len(path) >= 2:
                 path_str = " > ".join(path).lower()
@@ -4530,7 +4530,8 @@ class PokemonStrategist:
                         self.notepad.text,
                         lambda request: navigate_map(self.global_map, request, self._vlm_caller, self._game,
                                                      self._parameters),
-                        self._vlm_caller, self._game, n, unsuccessful_for, self._parameters)
+                        self._vlm_caller, self._game, n, unsuccessful_for, self._parameters,
+                        knowledge_block=self._knowledge_context_block())
 
     def _run_episode(self, n: int) -> EpisodeRecord:
         calls_from = len(self.report.event_log)

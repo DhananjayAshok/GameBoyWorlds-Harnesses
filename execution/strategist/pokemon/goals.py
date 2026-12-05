@@ -252,12 +252,13 @@ def _routes_text(routes: List[Tuple[str, Optional[str]]]) -> str:
 
 
 def _goal_prompt(template: str, game: str, path: GoalPath, subtree: GoalSubtree, notepad: str,
-                 current: str = "Unknown", knowledge_block: str = "") -> str:
+                 current: str = "Unknown", knowledge_block: str = "", explore: str = "(none)") -> str:
     return (template.replace("[GAME]", game)
             .replace("[GOAL]", _goal_text(path, subtree))
             .replace("[CURRENT]", current or "Unknown")
             .replace("[NOTEPAD]", _notepad_text(notepad))
-            .replace("[KNOWLEDGE_BLOCK]", knowledge_block or ""))
+            .replace("[KNOWLEDGE_BLOCK]", knowledge_block or "")
+            .replace("[EXPLORE]", explore or "(none)"))
 
 
 def _distinct(values: List[str], key: str) -> Tuple[Optional[List[str]], Optional[str]]:
@@ -365,7 +366,8 @@ def _parse_decision(choices: Tuple[str, ...], siblings: List[str]) -> Parser:
 
 def create_subgoals(goals: GoalTree, knowledge: KnowledgeTree, current: str, explore: str, notepad: str,
                     navigator: Callable[[str], Optional[str]], vlm_caller: VLMCaller, game: str,
-                    episode_number: int, unsuccessful_for: int = 0, parameters: Optional[dict] = None) -> None:
+                    episode_number: int, unsuccessful_for: int = 0, parameters: Optional[dict] = None,
+                    knowledge_block: str = "") -> None:
     routes: List[Tuple[str, Optional[str]]] = []
     for step in range(MAX_SUBGOAL_STEPS):
         subtree = goals.frontier()
@@ -375,7 +377,8 @@ def create_subgoals(goals: GoalTree, knowledge: KnowledgeTree, current: str, exp
         extras = (_children_block(subtree) + _unsuccessful_block(unsuccessful_for if step == 0 else 0))
         allow_routes = step == 0
 
-        prompt = (_goal_prompt(P.SUBGOAL_QUERY_PROMPT, game, path, subtree, notepad)
+        prompt = (_goal_prompt(P.SUBGOAL_QUERY_PROMPT, game, path, subtree, notepad,
+                               current=current, knowledge_block=knowledge_block, explore=explore)
                   .replace("[EXTRAS]", extras)
                   .replace("[ROUTE_OPTION]", P.SUBGOAL_ROUTE_OPTION if allow_routes else "")
                   .replace("[ROUTE_FORMAT]", P.SUBGOAL_ROUTE_FORMAT if allow_routes else "")
@@ -394,12 +397,11 @@ def create_subgoals(goals: GoalTree, knowledge: KnowledgeTree, current: str, exp
             found.setdefault(entry["path"], entry)
         routes += [(request, navigator(request)) for request in requests]
 
-        prompt = (_goal_prompt(P.SUBGOAL_CREATE_PROMPT, game, path, subtree, notepad)
+        prompt = (_goal_prompt(P.SUBGOAL_CREATE_PROMPT, game, path, subtree, notepad,
+                               current=current, knowledge_block=knowledge_block, explore=explore)
                   .replace("[EXTRAS]", extras)
                   .replace("[KNOWLEDGE]", _knowledge_text(queries, found))
-                  .replace("[CURRENT]", current)
-                  .replace("[ROUTES]", _routes_text(routes))
-                  .replace("[EXPLORE]", explore))
+                  .replace("[ROUTES]", _routes_text(routes)))
         taken = [path[-1]] + [child.root.description for child in subtree.subtrees]
         subgoals = ask(vlm_caller("subgoal_create"), prompt, _parse_subgoals(taken), "Subgoal creation",
                        GOAL_ATTEMPTS, parameters)
@@ -483,7 +485,7 @@ def check_goals(goals: GoalTree, digest: str, notepad: str, vlm_caller: VLMCalle
             ):
                 return closed
         prompt = (_goal_prompt(P.GOAL_CHECK_PROMPT, game, path, subtree, notepad, current,
-                               knowledge_block=knowledge_block)
+                               knowledge_block=knowledge_block, explore=explore)
                   .replace("[DIGEST]", digest))
         achieved = ask(vlm_caller("goal_check"), prompt, _parse_achieved, "Goal check", GOAL_ATTEMPTS,
                        parameters)
