@@ -3014,7 +3014,35 @@ def boundary_exit_direction(
         }
         tags = set(filter_cell_warp_quarter_tags(cell_q).values())
         has_entrance_tag = "entrance" in tags
+    perim_pref_dir: Optional[str] = None
+    if global_map is not None and getattr(global_map, "current", None) and getattr(global_map, "pos", None) is not None:
+        try:
+            si, (px, py) = global_map.resolve(global_map.segment, global_map.pos)
+            abs_cell = (px + cell[0], py + cell[1])
+            seg = global_map.segments[si]
+            mc = seg.get(abs_cell)
+            if mc is not None and "entrance" in (getattr(mc, "tags", None) or ()) and "staircase" not in (getattr(mc, "tags", None) or ()):
+                has_entrance_tag = True
+            if hasattr(global_map, "perimeter_exit_mat_direction"):
+                matched_group = None
+                if hasattr(global_map, "door_list"):
+                    for d in global_map.door_list(si):
+                        if abs_cell in d.get("cells", ()):
+                            matched_group = d["cells"]
+                            break
+                perim_pref_dir = global_map.perimeter_exit_mat_direction(
+                    matched_group if matched_group is not None else [abs_cell],
+                    segment=si,
+                )
+                if perim_pref_dir in DIRECTIONS:
+                    has_entrance_tag = True
+        except Exception:  # noqa: BLE001
+            perim_pref_dir = None
     is_map_exit, map_pref_dir = _is_known_map_exit_cell(global_map, cell)
+    if perim_pref_dir in DIRECTIONS:
+        is_map_exit = True
+        if map_pref_dir not in DIRECTIONS:
+            map_pref_dir = perim_pref_dir
     if not has_entrance_tag and not is_map_exit:
         return None
     eff_preferred = preferred if preferred in DIRECTIONS else map_pref_dir

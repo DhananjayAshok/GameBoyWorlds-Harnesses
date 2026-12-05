@@ -2845,9 +2845,10 @@ Candidates: <if Ambiguous, each candidate with its coordinates and what sets it 
         if (
             exit_dir is None
             and target != (0, 0)
-            and self._displacement == target
+            and self._displacement != (0, 0)
             and not self._has_warped_since(before_walk_place)
             and self._get_state()["pokemon_core"]["agent_state"] == AgentState.FREE_ROAM
+            and (self._displacement == target or self._task_targets_warp())
         ):
             self._refresh_local_perception()
             exit_dir = boundary_exit_direction(

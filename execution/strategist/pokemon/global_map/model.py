@@ -8157,6 +8157,92 @@ class GlobalMap(StrategistArtifact):
         reach = self.reachable_cells(si) if reachable is None else reachable
         return [d for d in self.door_list(si) if self.is_door_reachable(si, d, reach)]
 
+    def perimeter_exit_mat_direction(
+        self,
+        cells: Sequence[Cell],
+        segment: Optional[int] = None,
+    ) -> Optional[str]:
+        si = self.segment if segment is None else segment
+        si = self.resolve(si, (0, 0))[0]
+        if not cells or not (0 <= si < len(self.segments)):
+            return None
+        if self.info(si).kind == OUTDOORS:
+            return None
+        seg = self.segments[si]
+        if not seg:
+            return None
+        d_cells = [tuple(c) for c in cells]
+        d_set = set(d_cells)
+        rec_south = set(self.recessed_south_wall_doorways(si))
+        for c in d_cells:
+            mc = seg.get(c)
+            if mc is None:
+                return None
+            tags = set(mc.tags or ())
+            if "staircase" in tags or "elevator" in tags:
+                return None
+            if "entrance" not in tags and c not in rec_south:
+                if not (
+                    c == (0, 0)
+                    and any(
+                        (oc_mc := seg.get(oc)) is not None and "entrance" in (oc_mc.tags or ())
+                        for oc in d_cells
+                        if oc != c
+                    )
+                ):
+                    return None
+        for direction in ("down", "up", "left", "right"):
+            dx, dy = DIRECTIONS[direction]
+            has_inward_walkable = any(
+                (mc_in := seg.get((c[0] - dx, c[1] - dy))) is not None and mc_in.kind == WALKABLE
+                for c in d_cells
+            )
+            if not has_inward_walkable:
+                continue
+            has_walkable_beyond = any(
+                getattr(c_mc, "kind", None) == WALKABLE
+                and ((cx - c[0]) * dx + (cy - c[1]) * dy) > 0
+                and (cx, cy) not in d_set
+                for c in d_cells
+                for (cx, cy), c_mc in seg.items()
+            )
+            if has_walkable_beyond:
+                continue
+            valid_beyond = True
+            for c in d_cells:
+                nb = (c[0] + dx, c[1] + dy)
+                if nb in d_set:
+                    continue
+                mc_nb = seg.get(nb)
+                if mc_nb is not None:
+                    if mc_nb.kind != BLOCKED:
+                        valid_beyond = False
+                        break
+                    p = getattr(mc_nb, "pixels", None)
+                    if p is not None and getattr(p, "size", 0) > 0:
+                        if int(p.min()) != int(p.max()):
+                            mc2 = seg.get((nb[0] + dx, nb[1] + dy))
+                            if not (
+                                mc_nb.hashes
+                                and None not in mc_nb.hashes
+                                and mc2 is not None
+                                and mc2.kind == BLOCKED
+                                and mc2.hashes == mc_nb.hashes
+                            ):
+                                valid_beyond = False
+                                break
+            if valid_beyond:
+                return direction
+        return None
+
+    def is_perimeter_exit_mat_door(
+        self,
+        door_or_cells: Any,
+        segment: Optional[int] = None,
+    ) -> bool:
+        cells = door_or_cells.get("cells", ()) if isinstance(door_or_cells, dict) else door_or_cells
+        return self.perimeter_exit_mat_direction(cells, segment=segment) is not None
+
     def is_compact_enclosed_room(self, segment: Optional[int] = None) -> bool:
         si = self.segment if segment is None else segment
         info = self.info(si)

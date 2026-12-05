@@ -1431,6 +1431,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         unentered_here = [
             d for d in gmap.reachable_door_list(cur_seg)
             if d.get("leads_to") is None
+            and not (hasattr(gmap, "is_perimeter_exit_mat_door") and gmap.is_perimeter_exit_mat_door(d, segment=cur_seg))
         ]
         # Check if the coordinate target referenced relative to episode start s_pos is actually BLOCKED (e.g. inside a counter/wall)
         rel_cell = seg.get(rel_target)
@@ -1866,7 +1867,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
         ):
             unentered_doors = [
                 d for d in gmap.reachable_door_list(cur_seg)
-                if d.get("leads_to") is None and d.get("cells")
+                if d.get("leads_to") is None
+                and d.get("cells")
+                and (
+                    not (hasattr(gmap, "is_perimeter_exit_mat_door") and gmap.is_perimeter_exit_mat_door(d, segment=cur_seg))
+                    or self._is_returning_exit_subgoal(task_text)
+                )
             ]
             for d in unentered_doors:
                 goal_cell = min(d["cells"], key=lambda g: abs(g[0] - cur_pos[0]) + abs(g[1] - cur_pos[1]))
@@ -4717,6 +4723,66 @@ class PokemonPlayThroughSupervisor(Supervisor):
         text, end_idx = self._movement_subgoal_window(cur_sg, subgoal_index)
         return text, subgoal_index, end_idx, cur_sg
 
+    @classmethod
+    def _is_pure_warp_or_exit_subgoal(cls, subgoal: Optional[str]) -> bool:
+        if not subgoal or not (cls._is_returning_exit_subgoal(subgoal) or cls._is_portal_entry_subgoal(subgoal)):
+            return False
+        if re.search(
+            r"\b(?:and\s+(?:then\s+)?|,?\s*then\s+)(?:talk(?:ed|ing)?|speak(?:ing)?|spoke|interact(?:ed|ing)?|read|check(?:ed|ing)?|inspect(?:ed|ing)?|battle[ds]?|defeat(?:ed)?|buy|purchase|heal(?:ed|ing)?|open(?:ed)?|collect(?:ed|ing)?|pick(?:ed|ing)?\s+up)\b",
+            subgoal,
+            re.IGNORECASE,
+        ):
+            return False
+        return True
+
+    def _try_deterministic_warp_completion(
+        self,
+        *,
+        subgoal: str,
+        subgoal_index: int,
+        action: str,
+        request: str,
+        result: Dict[str, Any],
+        before_place: Optional[Tuple[int, Tuple[int, int]]],
+        after_place: Optional[Tuple[int, Tuple[int, int]]],
+    ) -> Optional[Tuple[str, int]]:
+        if not result.get("succeeded"):
+            return None
+        if action not in ("MoveTo", "MoveOff", "Free"):
+            return None
+        if not self._is_pure_warp_or_exit_subgoal(subgoal):
+            return None
+        if before_place is None or after_place is None:
+            return None
+        gmap = self._global_map()
+        if gmap is not None:
+            b_seg, b_pos = gmap.resolve(before_place[0], before_place[1])
+            a_seg, a_pos = gmap.resolve(after_place[0], after_place[1])
+            from_label = gmap.area_label(b_seg)
+            to_label = gmap.area_label(a_seg)
+        else:
+            b_seg, b_pos = before_place
+            a_seg, a_pos = after_place
+            from_label = f"area #{b_seg}"
+            to_label = f"area #{a_seg}"
+        if b_seg == a_seg:
+            return None
+        after_frame = self._current_frame()
+        if self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
+            return None
+        self._perceive(after_frame)
+        if self._is_returning_exit_subgoal(subgoal):
+            summary = (
+                f"The player exited {from_label} from {b_pos} and arrived in {to_label} at area coordinate {a_pos} "
+                f"({request}), completing the exit subgoal."
+            )
+        else:
+            summary = (
+                f"The player transitioned from {from_label} at {b_pos} into {to_label} at area coordinate {a_pos} "
+                f"({request}), completing the warp subgoal."
+            )
+        return summary, subgoal_index
+
     @staticmethod
     def _is_returning_exit_subgoal(subgoal: Optional[str]) -> bool:
         if not subgoal:
@@ -4847,17 +4913,38 @@ class PokemonPlayThroughSupervisor(Supervisor):
             rel_c = (target_cell[0] - cur_pos[0], target_cell[1] - cur_pos[1])
             mc = seg_cells.get(target_cell)
             is_stairs = mc is not None and "staircase" in getattr(mc, "tags", ())
+            is_perim_mat = (
+                hasattr(gmap, "is_perimeter_exit_mat_door")
+                and gmap.is_perimeter_exit_mat_door(unentered_doors[0], segment=cur_seg)
+            )
+            if is_perim_mat and not is_stairs:
+                self._auto_appended_small_building_exit = True
+                return (
+                    f"The player has walked to the exit mat at {rel_c} "
+                    f"(area coordinate {target_cell}) and exited the building back outside."
+                )
             portal_word = "staircase" if is_stairs else "outgoing doorway"
             self._auto_appended_small_building_exit = True
             return (
                 f"The player has walked to the unentered {portal_word} at {rel_c} "
                 f"(area coordinate {target_cell}) and stepped onto it to enter the area beyond."
             )
-        if len(doors_here) == 1 and len(unentered_doors) == 0 and len(entered_doors) == 1:
+        if (
+            len(doors_here) == 1
+            and (
+                (len(unentered_doors) == 0 and len(entered_doors) == 1)
+                or (
+                    len(unentered_doors) == 1
+                    and hasattr(gmap, "is_perimeter_exit_mat_door")
+                    and gmap.is_perimeter_exit_mat_door(unentered_doors[0], segment=cur_seg)
+                )
+            )
+        ):
             if re.search(r"\b(?:buy|purchase|shop|mart|heal|nurse|pc|computer)\b", self._task or "", re.IGNORECASE):
                 return None
+            sole_exit_door = entered_doors[0] if entered_doors else unentered_doors[0]
             target_cell = min(
-                entered_doors[0]["cells"],
+                sole_exit_door["cells"],
                 key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]),
             )
             rel_c = (target_cell[0] - cur_pos[0], target_cell[1] - cur_pos[1])
@@ -4897,6 +4984,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
             for d in unentered_doors:
                 d_cells = d["cells"]
                 if subgoal_abs_coords and any(c in subgoal_abs_coords for c in d_cells):
+                    continue
+                if hasattr(gmap, "is_perimeter_exit_mat_door") and gmap.is_perimeter_exit_mat_door(d, segment=cur_seg):
                     continue
                 if all(
                     (mc := seg_cells_now.get(c)) is not None
@@ -6490,12 +6579,33 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if not hasattr(gmap, "is_compact_enclosed_room") or not gmap.is_compact_enclosed_room(a_seg):
             return None
         doors_here = list(gmap.reachable_door_list(a_seg) or [])
-        if len(doors_here) != 1 or not doors_here[0].get("cells"):
+        if not doors_here:
             return None
-        sole_door = doors_here[0]
-        if sole_door.get("leads_to") is None:
-            return None
-        if gmap.resolve(sole_door["leads_to"], (0, 0))[0] != s_seg:
+        sole_door = None
+        if len(doors_here) == 1 and doors_here[0].get("cells"):
+            d0 = doors_here[0]
+            if d0.get("leads_to") is not None and gmap.resolve(d0["leads_to"], (0, 0))[0] == s_seg:
+                sole_door = d0
+            elif (
+                d0.get("leads_to") is None
+                and hasattr(gmap, "is_perimeter_exit_mat_door")
+                and gmap.is_perimeter_exit_mat_door(d0, segment=a_seg)
+            ):
+                sole_door = d0
+        elif len(doors_here) == 2 and all(d.get("cells") for d in doors_here):
+            unentered_d = [d for d in doors_here if d.get("leads_to") is None]
+            entered_from_start_d = [
+                d for d in doors_here
+                if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] == s_seg
+            ]
+            if (
+                len(unentered_d) == 1
+                and len(entered_from_start_d) == 1
+                and hasattr(gmap, "is_perimeter_exit_mat_door")
+                and gmap.is_perimeter_exit_mat_door(unentered_d[0], segment=a_seg)
+            ):
+                sole_door = unentered_d[0]
+        if sole_door is None:
             return None
         if action == "MoveTo" and b_seg == a_seg:
             return None
@@ -7469,6 +7579,28 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if next_decision is not None:
                     queued_decision = (next_decision, next_reasoning)
                 continue
+            warp_comp = (
+                self._try_deterministic_warp_completion(
+                    subgoal=subgoal,
+                    subgoal_index=subgoal_index,
+                    action=action,
+                    request=request,
+                    result=result,
+                    before_place=before_place,
+                    after_place=after_place,
+                )
+                if (is_move_action or action == "Free")
+                else None
+            )
+            if warp_comp is not None:
+                summary, reached_idx = warp_comp
+                if move_tag and move_tag not in summary:
+                    summary = f"{move_tag} {summary}"
+                self._note(summary)
+                attempts.append(f"{request}: {summary}")
+                if self.plan and reached_idx >= len(self.plan) - 1:
+                    self._last_judge_completed_final_subgoal = True
+                return "complete", attempts, reached_idx
             det_cont = (
                 self._try_deterministic_corridor_continuation(
                     subgoal=subgoal,
