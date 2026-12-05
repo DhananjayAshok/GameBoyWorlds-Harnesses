@@ -435,6 +435,7 @@ def settle_overworld_free_roam(
     saw_emote_or_dialogue = False
     saw_activity = False
     active_cutscene_ticks = 0
+    active_screen_wide_ticks = 0
     saw_post_cutscene_fade = False
     static_stage_waits = 0
     static_missing_player_waits = 0
@@ -562,6 +563,8 @@ def settle_overworld_free_roam(
         if active_now:
             saw_activity = True
             active_cutscene_ticks += 1
+            if screen_wide:
+                active_screen_wide_ticks += 1
             if (fade_now or missing_before or missing_after) and active_cutscene_ticks >= 4:
                 saw_post_cutscene_fade = True
                 post_motion_remaining = min(post_motion_remaining, post_motion_wait)
@@ -575,7 +578,7 @@ def settle_overworld_free_roam(
                     if saw_post_cutscene_fade
                     else max(
                         post_motion_wait,
-                        CUTSCENE_OFFSCREEN_BUFFER_WAIT if active_cutscene_ticks >= 12 else post_motion_wait,
+                        CUTSCENE_OFFSCREEN_BUFFER_WAIT if active_screen_wide_ticks >= 12 else post_motion_wait,
                     )
                 )
                 effective_max_cutscene_wait = max(
@@ -584,7 +587,7 @@ def settle_overworld_free_roam(
                 )
             if saw_fade and has_bottom_location_banner(after_frame):
                 post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
-            elif active_cutscene_ticks >= 12 and not saw_post_cutscene_fade:
+            elif active_screen_wide_ticks >= 12 and not saw_post_cutscene_fade:
                 post_motion_remaining = max(post_motion_remaining, max(post_motion_wait, CUTSCENE_OFFSCREEN_BUFFER_WAIT))
             elif saw_post_cutscene_fade:
                 post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
