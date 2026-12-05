@@ -1,28 +1,10 @@
 import re
 from typing import Any, Dict, Optional, Tuple
 
-from execution.executor_action import ExecutorAction, LocateAction, coords_to_string
+from execution.executor_action import ExecutorAction, coords_to_string
 from execution.perception.pokemon.tiles import verbalize_neighbourhood
 from execution.game_api import AgentState
 from utils import parse_key_value
-
-
-class PokemonLocateAction(LocateAction):
-    # TODO: cannot be instantiated until `verbalize` and `string_to_kwargs` are implemented.
-    pre_described_options = {
-        "item": "a pixelated, greyscale Poke Ball sprite, recognizable by its circular shape, white center, black band around the top, and grey body",
-        "pokeball": "a pixelated, greyscale Poke Ball sprite, recognizable by its circular shape, white center, black band around the top, and grey body",
-        "npc": "a pixelated human-like character sprite",
-        "grass": "a pixelated, greyscale patch of grass that resembles wavy dark lines.",
-        "sign": "a pixelated, greyscale white signpost with dots on its face",
-    }
-
-
-    def is_valid(self, info, target=None, **kwargs):
-        if info["pokemon_core"]["agent_state"] != AgentState.FREE_ROAM:
-            return False, "can only locate objects while in free roam"
-        return super().is_valid(info, target=target, **kwargs)
-
 
 
 class CheckInteractionAction(ExecutorAction):

@@ -19,10 +19,9 @@ from execution.strategist.pokemon import npc_model
 from execution.strategist.pokemon.npc_map import LABEL_NOTE, WHERE_NOTES, maybe_lines
 from execution.strategist.pokemon.npc_model import display_name
 from execution.strategist.pokemon.npc_names import draw_name
-from utils import log_info, log_warn
+from utils import log_warn
 
 Cell = Tuple[int, int]
-FACINGS = ("down", "up", "left", "right")
 OPPOSITE_FACING = {"up": "down", "down": "up", "left": "right", "right": "left"}
 KINDS = ("person", "trainer", "pokemon", "object", "unknown")
 
@@ -48,9 +47,6 @@ WEAK_BLACK = 60
 WEAK_FRAMES = 2
 # A person not seen for more than this many episodes is drawn grey on the map.
 STALE_MARK_EPISODES = 3
-# A sprite-like square tagged as a person is shown to a model after this many map steps, MAX_CONFIRM per episode.
-CONFIRM_FRAMES = 2
-MAX_CONFIRM = 6
 # Squares kept around such a square, in every direction.
 CONFIRM_REACH = 2
 # Stationary WaitAction steps allowed between an A press and delayed dialogue opening, and during pre-battle wipes.
@@ -765,22 +761,6 @@ class NPCRegistry(StrategistArtifact):
         if entry is not None:
             entry.verdict, entry.crop = "person", None
         return npc.id
-
-    def confirm_candidates(self, gmap: GlobalMap) -> List[Tuple[Tuple[int, Cell], MaybeSquare]]:
-        out, done = [], set()
-        for key, m in sorted(self.maybe_squares.items(), key=lambda kv: -kv[1].frames):
-            if m.verdict is not None or m.crop is None:
-                continue
-            segment, square = gmap.resolve(*key)
-            if (segment, square) in done:
-                continue
-            if m.frames < CONFIRM_FRAMES and square not in self.unconfirmed(gmap, segment):
-                continue
-            if any(_manhattan(square, k) <= 1 for k in self._known_squares(segment)):
-                continue
-            done.add((segment, square))
-            out.append((key, m))
-        return out[:MAX_CONFIRM]
 
     def _new_look(self, det: Dict[str, Any], step: int) -> Look:
         look = Look(id=self._next("look"), views=[View(det["window"].copy(), det["mask"].copy(), None, None,
@@ -1846,11 +1826,6 @@ class NPCRegistry(StrategistArtifact):
                 return npc.id
         return None
 
-    def _nearest_person(self) -> Optional[str]:
-        # Only an adjacent known person at distance 1; with two or more in reach, nobody.
-        people = [p for p in self._people_nearby() if p[0] == 1]
-        return people[0][2].id if len(people) == 1 else None
-
     def _sign_for(self, segment: int, square: Cell) -> Sign:
         g = self._gmap
         here = g.resolve(segment, square)
@@ -1957,23 +1932,6 @@ class NPCRegistry(StrategistArtifact):
             text = (conv.summary or conv.text or "").strip()
             if text:
                 sign.text = text
-
-    def _summarise_now(self, conv: Conversation) -> None:
-        if self._live is None or self._gmap is None:
-            return
-        try:
-            if not conv.text and conv.crops and not conv.read:
-                self.read_conversations(self._live("npc_ocr"), only=[conv])
-            if conv.text.strip() and not conv.summarised:
-                self.run_summaries(self._live("npc_summary"), self._gmap, only=[conv])
-                self.apply_real_names()
-            self._attribute_by_text(conv)
-            self._update_sign_text(conv)
-        except self.FATAL_PROGRAMMING_ERRORS:
-            raise
-        except Exception as e:
-            log_warn(f"NPC registry: summarising {conv.id} on the spot failed ({type(e).__name__}: {e}); "
-                     f"it is retried at the end of the episode")
 
     def finish_conversations(self) -> None:
         if self._gmap is not None and self._a_step is not None and 0 <= self._gmap.step - self._a_step <= 2:
@@ -2154,9 +2112,6 @@ class NPCRegistry(StrategistArtifact):
             if old_npc.hidden == "conversation":
                 self.look_of(old_npc).kind_hint = "object"
                 old_npc.sightings.clear()
-
-    def _reassign_item_pickup_to_sign(self, conv: Conversation) -> None:
-        self._detach_item_pickup_conversation(conv)
 
     def _reconcile_conversations(self) -> None:
         gmap = self._gmap
@@ -3084,7 +3039,6 @@ class NPCRegistry(StrategistArtifact):
                 if where[0] == segment and where[1] not in squares:
                     squares.append(where[1])
             square, newest = squares[0], seen[0]
-            views = self.look_of(npc).views
             talks = [c for c in self._talks_in(gmap, npc, segment) if c.map_step_start <= upto]
             sure = [c for c in talks if c.how in ("seen", "remembered") and getattr(c, "confidence", "high") == "high"]
             words = {npc_model._same_text(c.text) for c in talks}
@@ -3230,10 +3184,6 @@ class NPCRegistry(StrategistArtifact):
             return ""
         return ("\n\nConversations this episode (the quoted names are labels for a list, not names the game knows: "
                 "to say who spoke, describe the person and where they stood):\n" + "\n".join(lines))
-
-    def markers(self, gmap: GlobalMap, segment: int) -> List[Tuple[Cell, str, bool]]:
-        # Returns (square, number, talked_to_here).
-        return [(m.square, str(m.number), m.talked != "no") for m in self.map_people(gmap, segment)]
 
     def diff(self, old: "NPCRegistry") -> Dict[str, Any]:
         new_npcs = [i for i in self.npcs if i not in old.npcs]

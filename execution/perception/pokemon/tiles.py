@@ -18,7 +18,7 @@ from execution.perception.pokemon.navigation import (FURNITURE_OVERHANG_TOP_TAGS
                                                      infer_spatial_patterned_floor_cells,
                                                      is_counter_separator_cell,
                                                      is_east_cliff_barrier_cell, is_npc_head_overhang_floor_cell,
-                                                     is_overhang_floor_cell, is_patterned_floor_cell,
+                                                     is_patterned_floor_cell,
                                                      is_player_overhang_floor_cell,
                                                      is_ridge_stair_step_cell,
                                                      is_south_ledge_cell, is_top_overhang_floor_cell,

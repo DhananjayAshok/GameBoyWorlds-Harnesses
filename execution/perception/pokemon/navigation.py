@@ -382,16 +382,6 @@ def is_player_overhang_floor_cell(
     return True
 
 
-def is_player_overhang_ledge_cell(
-    cell: Cell,
-    quarter_tags: Dict[Cell, Dict[str, str]],
-    quarter_descriptions: Optional[Dict[Cell, Dict[str, Optional[str]]]] = None,
-) -> bool:
-    if cell != (0, 1):
-        return False
-    return is_south_ledge_cell(cell, quarter_tags, quarter_descriptions)
-
-
 def _is_bottom_quarter_npc_head_overhang_image(
     img: Optional[Any],
     walkable_arrays: Sequence[np.ndarray],
@@ -715,21 +705,6 @@ def is_walkable_seating_cell(
             return False
         has_seating = True
     return has_seating
-
-
-def is_overhang_floor_cell(
-    cell: Cell,
-    quarter_tags: Dict[Cell, Dict[str, str]],
-    quarter_descriptions: Optional[Dict[Cell, Dict[str, Optional[str]]]] = None,
-    quarter_images: Optional[Dict[Cell, Dict[str, Optional[Any]]]] = None,
-    global_map: Optional[Any] = None,
-) -> bool:
-    return (
-        is_top_overhang_floor_cell(cell, quarter_tags, quarter_descriptions, quarter_images)
-        or is_player_overhang_floor_cell(cell, quarter_tags, quarter_descriptions, quarter_images=quarter_images)
-        or is_npc_head_overhang_floor_cell(cell, quarter_tags, quarter_images=quarter_images, global_map=global_map)
-        or is_walkable_seating_cell(cell, quarter_tags, quarter_descriptions)
-    )
 
 
 def is_walkable_pattern_learnable(
@@ -1203,7 +1178,7 @@ def _ordered_directions_for_goals(start: Cell, goals: set, prefer_lateral: bool 
     if dx == 0 or dy == 0:
         return tuple(DIRECTIONS)
     primary = []
-    if abs(ty := target[1]) == max(abs(min(Y_RANGE)), abs(max(Y_RANGE))) and abs(tx := target[0]) < max(abs(min(X_RANGE)), abs(max(X_RANGE))):
+    if abs(target[1]) == max(abs(min(Y_RANGE)), abs(max(Y_RANGE))) and abs(target[0]) < max(abs(min(X_RANGE)), abs(max(X_RANGE))):
         primary.append("right" if dx > 0 else "left")
         primary.append("up" if dy > 0 else "down")
     elif abs(target[0]) in (abs(min(X_RANGE)), abs(max(X_RANGE))) and abs(target[1]) < max(abs(min(Y_RANGE)), abs(max(Y_RANGE))):

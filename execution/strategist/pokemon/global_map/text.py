@@ -332,6 +332,8 @@ def classify_frontier_cells(
         previous = _mapped_paths_from_start(gmap)
     fset = set(raw_cells)
     seen = set()
+    world = ((min(c[0] for c in seg), max(c[0] for c in seg), min(c[1] for c in seg), max(c[1] for c in seg))
+             if seg else (0, 0, 0, 0))
     cell_meta: Dict[Cell, Dict[str, Any]] = {}
     for f in sorted(fset):
         if f in seen:
@@ -431,7 +433,13 @@ def classify_frontier_cells(
             and not has_jump
             and (len(comp) == 1 or flanked_both_sides)
         )
-        f_kind = "local_pocket" if is_pocket else "road_or_corridor_exit"
+        on_world_edge = near_sign or any(
+            c[0] - world[0] <= EXIT_EDGE_REACH or world[1] - c[0] <= EXIT_EDGE_REACH
+            or c[1] - world[2] <= EXIT_EDGE_REACH or world[3] - c[1] <= EXIT_EDGE_REACH
+            for c in comp
+        )
+        f_kind = "local_pocket" if is_pocket else "road_or_corridor_exit" if on_world_edge else "interior_frontier"
+        tried = max((gmap.exit_tries.get(exit_key(si, c), 0) for c in comp), default=0)
         for c in comp:
             loc = gmap.area_label(si, c) if multi_loc else gmap.area_label(si)
             cell_meta[c] = {
@@ -440,8 +448,34 @@ def classify_frontier_cells(
                 "locality": loc,
                 "near_sign": near_sign,
                 "has_jump": has_jump,
+                "tried": tried,
             }
     return cell_meta
+
+
+EXIT_EDGE_REACH = 1
+EXIT_BUCKET = 4
+EXIT_TRIES_LIMIT = 2
+
+
+def exit_key(segment: int, cell: Cell) -> Tuple[int, int, int]:
+    return segment, cell[0] // EXIT_BUCKET, cell[1] // EXIT_BUCKET
+
+
+def frontier_rank(target: Dict[str, Any]) -> int:
+    kind = target.get("frontier_kind")
+    if kind == "road_or_corridor_exit":
+        return 3 if target.get("tried", 0) >= EXIT_TRIES_LIMIT else 0
+    return 2 if kind == "local_pocket" else 1
+
+
+def frontier_tag(target: Dict[str, Any]) -> str:
+    kind = target.get("frontier_kind")
+    if kind == "road_or_corridor_exit":
+        tried = target.get("tried", 0)
+        return (" [way out of the mapped area]" if not tried else
+                f" [way out of the mapped area; approached {tried} time(s) without reaching anywhere new]")
+    return " [narrow local pocket]" if kind == "local_pocket" else " [gap inside the mapped area]"
 
 
 def current_locality_has_active_targets(
@@ -467,10 +501,7 @@ def current_locality_has_active_targets(
             return True
     if cell_meta is None:
         cell_meta = classify_frontier_cells(gmap, segment=si)
-    return any(
-        m.get("locality") == here_loc and m.get("frontier_kind") == "road_or_corridor_exit"
-        for m in cell_meta.values()
-    )
+    return any(m.get("locality") == here_loc and frontier_rank(m) == 0 for m in cell_meta.values())
 
 
 def frontier_targets(
@@ -502,6 +533,11 @@ def frontier_targets(
     )
     mass: Counter = Counter()
     nearest: Dict[str, Dict[str, Any]] = {}
+
+    def order(t: Dict[str, Any]) -> Tuple[Any, ...]:
+        return (t["path_steps"] is None, t["locality"] != here_loc, frontier_rank(t),
+                t["path_steps"] or t["steps"], t["steps"])
+
     for g in raw_frontiers:
         dx, dy = g[0] - px, g[1] - py
         if (dx, dy) == (0, 0):
@@ -536,39 +572,13 @@ def frontier_targets(
             "locality": meta["locality"],
             "near_sign": bool(meta.get("near_sign")),
             "has_jump": bool(meta.get("has_jump")),
+            "tried": meta.get("tried", 0),
         }
         mass[t["sector"]] += 1
         cur = nearest.get(t["sector"])
-        if cur is None:
+        if cur is None or order(t) < order(cur):
             nearest[t["sector"]] = t
-        else:
-            t_key = (
-                t["path_steps"] is None,
-                t["locality"] != here_loc,
-                t["frontier_kind"] == "local_pocket",
-                t["path_steps"] or t["steps"],
-                t["steps"],
-            )
-            cur_key = (
-                cur["path_steps"] is None,
-                cur["locality"] != here_loc,
-                cur["frontier_kind"] == "local_pocket",
-                cur["path_steps"] or cur["steps"],
-                cur["steps"],
-            )
-            if t_key < cur_key:
-                nearest[t["sector"]] = t
-    out = sorted(
-        nearest.values(),
-        key=lambda t: (
-            t["path_steps"] is None,
-            t["locality"] != here_loc,
-            t["frontier_kind"] == "local_pocket",
-            t["path_steps"] or t["steps"],
-            t["steps"],
-        ),
-    )
-    return out[:limit], mass
+    return sorted(nearest.values(), key=order)[:limit], mass
 
 
 def segment_ascii(gmap: GlobalMap, segment: int, mark: Optional[Cell] = None) -> str:
@@ -911,15 +921,6 @@ def _obstacle_detour_info(
                 prev[nxt] = (cur, d)
                 heapq.heappush(heap, (cost + step_cost, nxt))
     return None
-
-
-def _obstacle_detour_edge(
-    gmap: GlobalMap,
-    goal_cell: Cell,
-    local_kinds: Optional[Dict[Cell, str]] = None,
-) -> Optional[Tuple[str, Cell]]:
-    info = _obstacle_detour_info(gmap, goal_cell, local_kinds)
-    return info.get("leave_edge") if info is not None else None
 
 
 def _unentered_door_cues(

@@ -9,17 +9,14 @@ from execution.game_api import AgentState, WaitAction
 from execution.executors import Executor
 from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bottom_location_banner,
                                                  has_emote_bubble,
-                                                 has_menu_cursor, has_modal_preview_box,
+                                                 has_menu_cursor,
                                                  has_top_dialogue_box, is_battle_screen,
                                                  healing_item_restore_amount,
                                                  is_blank_or_fade_frame,
-                                                 is_cutscene_frame_changing, is_healing_item_name,
-                                                 classify_overworld_modal_frame,
+                                                 is_healing_item_name,
                                                  is_overworld_confirmation_subbox,
-                                                 is_overworld_menu_or_ui_screen,
                                                  is_overworld_pack_menu, is_pack_screen,
                                                  is_party_menu_screen, is_same_battle_frame,
-                                                 is_status_heal_item_name,
                                                  is_unrevealed_battle_intro_frame,
                                                  read_battle_hud_hp, read_move_learning_dialogue_status,
                                                  read_pokemon_stats_screen_moves, read_tile_text)
@@ -28,7 +25,7 @@ from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE,
                                                      edge_runs, filter_open_lane_edge_cells, format_path_runs,
                                                      in_bounds, is_boundary_exit_direction, is_corner_wall_closed_unmapped_cell,
                                                      is_on_edge, parse_all_cells, parse_avoided_cells, parse_cell, parse_edge_direction, shortest_path,
-                                                     tall_grass_cells, verbalize_edges, warp_cells)
+                                                     tall_grass_cells, warp_cells)
 from execution.perception.pokemon.tiles import TileRecognizer, describe_state_screen, verbalize_tiles
 from execution.pokemon.executors import (CombatExecutor, DialogueExecutor, FreeExecutor,
                                          InteractionExecutor, MenuExecutor,
@@ -39,6 +36,7 @@ from execution.pokemon.executors import (CombatExecutor, DialogueExecutor, FreeE
                                          MOVE_OK, MOVE_TARGET_AMBIGUOUS,
                                          OffScreenMoveExecutor, OnScreenMoveExecutor,
                                          drop_prefix_crops, effective_agent_state,
+                                         is_consequential_confirmation_prompt,
                                          extract_bottom_dialogue_crop, settle_overworld_free_roam,
                                          settle_overworld_menu_state)
 from execution.pokemon.prompts import (PLAYTHROUGH_ACHIEVABLE_PROMPT, PLAYTHROUGH_AFTER_BLOCK,
@@ -51,7 +49,7 @@ from execution.pokemon.prompts import (PLAYTHROUGH_ACHIEVABLE_PROMPT, PLAYTHROUG
                                        PLAYTHROUGH_REMAINING_SUBGOALS_BLOCK, PLAYTHROUGH_REMAINING_SUBGOALS_LINE,
                                        PLAYTHROUGH_SUBGOAL_DECISION_PROMPT, PLAYTHROUGH_TASK_CHECK_PROMPT,
                                        PLAYTHROUGH_TEXT_BLOCK, PRIMITIVES)
-from execution.strategist.pokemon.global_map.model import OCCUPIED, UNKNOWN, is_door
+from execution.strategist.pokemon.global_map.model import UNKNOWN, is_door
 from execution.strategist.pokemon.global_map.routes import blocked_target_cells
 from execution.strategist.pokemon.party_state import PartyInventoryState
 from execution.strategist.pokemon.global_map.text import (
@@ -202,6 +200,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
     }
     CLEAR_EVENT_INSTRUCTION = ("Clear the event that is going on, most likely by pressing A or B until the player "
                                "has control of their character again and can walk around.")
+    ANSWER_PROMPT_INSTRUCTION = ("A question with two choices is on screen and its answer has consequences. Read "
+                                 "it, and answer as the current goal requires: A chooses the option the cursor is "
+                                 "on, up and down move the cursor, and B declines. When in doubt, decline.")
     CLEAR_EVENT_TERMINATION = ("the player is standing on the map with no text box, menu or battle on screen, "
                                "free to walk again")
     MAX_CLARIFICATIONS = 2
@@ -310,14 +311,98 @@ class PokemonPlayThroughSupervisor(Supervisor):
         raw = self._agent_state() if raw_state is None else raw_state
         if raw in (AgentState.IN_MENU, AgentState.FREE_ROAM, AgentState.IN_DIALOGUE):
             frame = self._current_frame() if frame is None else frame
-            eff = effective_agent_state(raw, frame)
-            if raw == AgentState.IN_MENU and eff == AgentState.IN_BATTLE and is_overworld_menu_or_ui_screen(frame):
-                return AgentState.IN_MENU
-            return eff
+            return effective_agent_state(raw, frame)
         return raw
 
     def _is_in_dialogue(self, frame=None) -> bool:
         return self._effective_state(frame) == AgentState.IN_DIALOGUE
+
+    def _is_plain_overworld_frame(self, frame) -> bool:
+        return not (
+            self._effective_state(frame) != AgentState.FREE_ROAM
+            or self._is_in_dialogue(frame)
+            or has_bottom_dialogue_box(frame)
+            or has_top_dialogue_box(frame)
+            or has_emote_bubble(frame)
+            or is_blank_or_fade_frame(frame)
+            or has_menu_cursor(frame)
+            or is_battle_screen(frame)
+        )
+
+    @staticmethod
+    def _walk_goals(kinds, cell: Tuple[int, int], identified, people) -> List[Tuple[int, int]]:
+        if kinds.get(cell) == WALKABLE:
+            return [cell]
+        return list(approach_cells(kinds, cell, identified=identified, people=people))
+
+    def _resolved_start(self, gmap) -> Tuple[Optional[int], Optional[Tuple[int, int]]]:
+        if self._start_place is None:
+            return None, None
+        return gmap.resolve(self._start_place[0], self._start_place[1])
+
+    @staticmethod
+    def _places_in_segment(gmap, places, seg: int) -> set:
+        found: set = set()
+        for p_seg, p_pos in places:
+            try:
+                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
+                if r_seg == seg:
+                    found.add(r_pos)
+            except Exception:  # noqa: BLE001
+                pass
+        return found
+
+    @staticmethod
+    def _walked_clause(b_pos: Tuple[int, int], a_pos: Tuple[int, int], task: str, move_dir: Optional[str] = None) -> str:
+        steps_taken = abs(a_pos[0] - b_pos[0]) + abs(a_pos[1] - b_pos[1])
+        cardinal = (
+            {"up": "north", "down": "south", "left": "west", "right": "east"}[move_dir] + " "
+            if move_dir is not None
+            else ""
+        )
+        return (
+            f"The player walked {steps_taken} step{'s' if steps_taken != 1 else ''} {cardinal}"
+            f"from {b_pos} to {a_pos} ({task})"
+        )
+
+    @staticmethod
+    def _track_place(places: List[Tuple[int, Tuple[int, int]]], place: Optional[Tuple[int, Tuple[int, int]]]) -> None:
+        if place is not None and (not places or places[-1] != place):
+            places.append(place)
+
+    def _leg_end_status(self, request: str, attempts: List[str]) -> Optional[str]:
+        if self._battles_lost():
+            note = f"{request}: the player lost a battle and blacked out"
+            self._note(note)
+            attempts.append(note)
+            return "lost_battle"
+        if self._env_done():
+            note = f"{request} used up the last of the environment's steps"
+            self._note(note)
+            attempts.append(note)
+            return "env_done"
+        return None
+
+    def _note_interrupted_leg(self, request: str, state: str, handled: Dict[str, Any], move_tag: str,
+                              attempts: List[str]) -> Optional[str]:
+        note = (f"{request} was interrupted while the game was in {state}; "
+                f"dealt with it ({handled['reason']}){self._dialogue_snippet(handled)}")
+        if move_tag:
+            note = f"{move_tag} {note}"
+        self._note(note)
+        attempts.append(note)
+        if self._battles_lost():
+            self._note("the player lost a battle and blacked out")
+            return "lost_battle"
+        if self._env_done():
+            return "env_done"
+        return None
+
+    def _note_leg_summary(self, request: str, summary: str, move_tag: str, attempts: List[str]) -> None:
+        if move_tag and move_tag not in summary:
+            summary = f"{move_tag} {summary}"
+        self._note(summary)
+        attempts.append(f"{request}: {summary}")
 
     def _is_in_overworld_modal(self, frame=None) -> bool:
         fr = self._current_frame() if frame is None else frame
@@ -718,14 +803,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             except Exception:  # noqa: BLE001
                 door_leads = {}
 
-        episode_visited_here: set = set()
-        for s_seg, s_pos in getattr(self, "_leg_stops", ()):
-            try:
-                r_seg, r_pos = gmap.resolve(s_seg, s_pos)
-                if r_seg == cur_seg:
-                    episode_visited_here.add(r_pos)
-            except Exception:  # noqa: BLE001
-                pass
+        episode_visited_here = self._places_in_segment(gmap, getattr(self, "_leg_stops", ()), cur_seg)
 
         offscreen_entity_cells: set = set()
         if re.search(
@@ -756,8 +834,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 for dx, dy in DIRECTIONS.values()
             )
 
-        start_seg = gmap.resolve(self._start_place[0], self._start_place[1])[0] if self._start_place is not None else None
-        start_pos = gmap.resolve(self._start_place[0], self._start_place[1])[1] if self._start_place is not None else None
+        start_seg, start_pos = self._resolved_start(gmap)
         plan_text_here = " ".join(self.plan) if self.plan else ""
         raw_context_here = f"{self._task or ''} {self._guidance or ''} {getattr(self, '_active_subgoal', '') or ''} {plan_text_here}"
         norm_context_here = self._normalize_ascii_text(raw_context_here)
@@ -820,6 +897,21 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if not seeds:
             return None
 
+        def _step_neighbors(cur: Tuple[int, int]):
+            cur_blocked_dirs = seg_blocked_moves.get(cur, set())
+            for d_name, (nx_d, ny_d) in DIRECTIONS.items():
+                if d_name in cur_blocked_dirs:
+                    continue
+                nxt = (cur[0] + nx_d, cur[1] + ny_d)
+                nc = seg.get(nxt)
+                if nc is not None and (
+                    (nc.kind == LEDGE and d_name == "down")
+                    or (nc.kind == LEDGE_LEFT and d_name == "left")
+                ):
+                    nxt = (nxt[0] + nx_d, nxt[1] + ny_d)
+                    nc = seg.get(nxt)
+                yield nxt, nc
+
         visited = set(seeds)
         queue = deque(seeds)
         beyond_cells = set()
@@ -833,18 +925,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if _is_open_door_cell(cur, c):
                 half_plane_open = True
                 break
-            cur_blocked_dirs = seg_blocked_moves.get(cur, set())
-            for d_name, (nx_d, ny_d) in DIRECTIONS.items():
-                if d_name in cur_blocked_dirs:
-                    continue
-                nxt = (cur[0] + nx_d, cur[1] + ny_d)
-                nc = seg.get(nxt)
-                if nc is not None and (
-                    (nc.kind == LEDGE and d_name == "down")
-                    or (nc.kind == LEDGE_LEFT and d_name == "left")
-                ):
-                    nxt = (nxt[0] + nx_d, nxt[1] + ny_d)
-                    nc = seg.get(nxt)
+            for nxt, nc in _step_neighbors(cur):
                 if nxt in blocked_targets:
                     continue
                 if in_screen(nxt):
@@ -897,18 +978,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if _is_open_door_cell(cur, c):
                     open2 = True
                     break
-                cur_blocked_dirs = seg_blocked_moves.get(cur, set())
-                for d_name, (nx_d, ny_d) in DIRECTIONS.items():
-                    if d_name in cur_blocked_dirs:
-                        continue
-                    nxt = (cur[0] + nx_d, cur[1] + ny_d)
-                    nc = seg.get(nxt)
-                    if nc is not None and (
-                        (nc.kind == LEDGE and d_name == "down")
-                        or (nc.kind == LEDGE_LEFT and d_name == "left")
-                    ):
-                        nxt = (nxt[0] + nx_d, nxt[1] + ny_d)
-                        nc = seg.get(nxt)
+                for nxt, nc in _step_neighbors(cur):
                     if nxt in blocked_targets or not in_forward_offset(nxt):
                         continue
                     if nc is None and is_corner_wall_closed_unmapped_cell(seg, nxt, direction):
@@ -1802,7 +1872,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return None
         task_text = self._task or ""
         from execution.strategist.pokemon.global_map.routes import _snap, path_in_segment, walked_squares
-        from execution.strategist.pokemon.global_map.text import project_route_next_leg
 
         walked = walked_squares(gmap, cur_seg)
         seg_blocked = self._current_segment_blocked_moves()
@@ -2025,9 +2094,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
                             location_failed=report.outcome in LOCATION_FAIL_CODES,
                             ambiguous=report.outcome == MOVE_TARGET_AMBIGUOUS)
 
-    def _update_bag_status_from_notes(self, notes: str, task: Optional[str] = None) -> bool:
-        return self.party_state.update_from_bag_notes(notes, task)
-
     def _update_party_hp_from_combat(self, report: ExecutorReport) -> None:
         self.party_state.update_from_combat_report(
             report,
@@ -2084,8 +2150,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 ),
                 "initial_lead_player_hp": getattr(ex, "_lead_player_hp", None),
                 "initial_cannot_escape_battle": bool(getattr(ex, "_cannot_escape_battle", False)),
-                "initial_lead_player_pokemon_name": getattr(ex, "_lead_player_pokemon_name", None),
-                "initial_active_player_pokemon_name": getattr(ex, "_active_player_pokemon_name", None),
                 "initial_lead_move_names": dict(getattr(ex, "_lead_move_names", None) or {}),
                 "initial_lead_move_types": dict(getattr(ex, "_lead_move_types", None) or {}),
                 "initial_move_names": dict(getattr(ex, "_move_names", None) or {}),
@@ -2263,16 +2327,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
     ) -> Optional[Tuple[str, str]]:
         if not argument:
             return None
-        if (
-            self._effective_state(frame) != AgentState.FREE_ROAM
-            or self._is_in_dialogue(frame)
-            or has_bottom_dialogue_box(frame)
-            or has_top_dialogue_box(frame)
-            or has_emote_bubble(frame)
-            or is_blank_or_fade_frame(frame)
-            or has_menu_cursor(frame)
-            or is_battle_screen(frame)
-        ):
+        if not self._is_plain_overworld_frame(frame):
             return None
         instruction, termination = split_free_argument(argument)
         if re.search(
@@ -2409,16 +2464,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
     ) -> Optional[Tuple[str, str]]:
         if not argument or not subgoal:
             return None
-        if (
-            self._effective_state(frame) != AgentState.FREE_ROAM
-            or self._is_in_dialogue(frame)
-            or has_bottom_dialogue_box(frame)
-            or has_top_dialogue_box(frame)
-            or has_emote_bubble(frame)
-            or is_blank_or_fade_frame(frame)
-            or has_menu_cursor(frame)
-            or is_battle_screen(frame)
-        ):
+        if not self._is_plain_overworld_frame(frame):
             return None
         coords = parse_all_cells(argument)
         if len(coords) != 1:
@@ -3022,17 +3068,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 abs_t = (s_pos[0] + tx, s_pos[1] + ty)
                 rel_t = (abs_t[0] - cur_pos[0], abs_t[1] - cur_pos[1])
                 if in_bounds(rel_t):
-                    goals = (
-                        [rel_t]
-                        if self._last_perceived_kinds.get(rel_t) == WALKABLE
-                        else list(
-                            approach_cells(
-                                self._last_perceived_kinds,
-                                rel_t,
-                                identified=self._identified,
-                                people=self._last_perceived_people,
-                            )
-                        )
+                    goals = self._walk_goals(
+                        self._last_perceived_kinds, rel_t, self._identified, self._last_perceived_people
                     )
                     if not goals or shortest_path(
                         self._last_perceived_kinds, (0, 0), goals, people=self._last_perceived_people
@@ -4203,19 +4240,17 @@ class PokemonPlayThroughSupervisor(Supervisor):
             self._scan_frame_for_party_move_status(frame)
             raw_cur_state = self._agent_state()
             state = self._effective_state(frame, raw_state=raw_cur_state)
-            if (
-                raw_cur_state == AgentState.IN_MENU
-                and state == AgentState.IN_BATTLE
-                and not active_battle_instructions
-                and (is_overworld_menu_or_ui_screen(frame) or not is_battle_screen(frame))
-            ):
-                state = AgentState.IN_MENU
             if state == AgentState.FREE_ROAM and combined is not None:
                 break
             state_label = state.name.lower()
             if not states_seen or states_seen[-1] != state_label:
                 states_seen.append(state_label)
-            if state == AgentState.IN_DIALOGUE or (
+            if is_overworld_confirmation_subbox(frame) and is_consequential_confirmation_prompt(
+                    frame, getattr(self, "_task", None), getattr(self, "_active_subgoal", None)):
+                handled = self.call_executor("free", self.ANSWER_PROMPT_INSTRUCTION,
+                                             termination=self.CLEAR_EVENT_TERMINATION, counted=False)
+                pending_crops = None
+            elif state == AgentState.IN_DIALOGUE or (
                 state == AgentState.IN_MENU and is_overworld_confirmation_subbox(frame)
             ):
                 task = dialogue_task if step_idx == 0 else "clear the dialogue that followed"
@@ -4774,6 +4809,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return False
         return True
 
+    GENERIC_PLACE_WORDS = frozenset(("area", "areas", "floor", "room", "house", "building", "town", "city",
+                                     "route", "road", "outdoors", "outside", "inside", "indoors", "unnamed",
+                                     "north", "south", "east", "west", "from", "with", "near", "that", "this"))
+
     def _try_deterministic_warp_completion(
         self,
         *,
@@ -4805,6 +4844,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
             from_label = f"area #{b_seg}"
             to_label = f"area #{a_seg}"
         if b_seg == a_seg:
+            return None
+        if self._is_returning_exit_subgoal(subgoal):
+            arrived_as_asked = gmap is not None and getattr(gmap.info(a_seg), "kind", None) == "outdoors"
+        else:
+            named = set(re.findall(r"[a-zé]{4,}", to_label.lower())) - self.GENERIC_PLACE_WORDS
+            arrived_as_asked = any(word in subgoal.lower() for word in named)
+        if not arrived_as_asked:
             return None
         after_frame = self._current_frame()
         if self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
@@ -5301,8 +5347,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         active_task_coords = (positive_task_plan_coords | task_coords) - avoided_coords - {(0, 0)}
         prior_subgoals_text = " ".join(self.plan[:eff_start_idx]) if (self.plan and eff_start_idx > 0) else ""
         completed_prior_coords = set(parse_all_cells(prior_subgoals_text)) - mentioned_coords
-        start_seg = gmap.resolve(self._start_place[0], self._start_place[1])[0] if self._start_place is not None else None
-        start_pos = gmap.resolve(self._start_place[0], self._start_place[1])[1] if self._start_place is not None else None
+        start_seg, start_pos = self._resolved_start(gmap)
         seg_cells_for_coords = gmap.segments[a_seg] if 0 <= a_seg < len(gmap.segments) else {}
         resolved_active_task_coords: set = set()
         for mc_c in active_task_coords - completed_prior_coords:
@@ -5448,10 +5493,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         w for w in re.findall(r"[a-z0-9]+", primary_label)
                         if len(w) >= 3 and w not in stop_words
                     ]
-                    all_words = [
-                        w for w in re.findall(r"[a-z0-9]+", label)
-                        if len(w) >= 3 and w not in stop_words
-                    ]
                     specific_words = [
                         w for w in primary_words
                         if w not in {"city", "town", "route", "island", "building", "house", "room"}
@@ -5521,11 +5562,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 continue
             on_screen_blocked = False
             if in_bounds((dx, dy)):
-                goals = (
-                    [(dx, dy)]
-                    if after_kinds.get((dx, dy)) == WALKABLE
-                    else list(approach_cells(after_kinds, (dx, dy), identified=self._identified, people=after_people))
-                )
+                goals = self._walk_goals(after_kinds, (dx, dy), self._identified, after_people)
                 sp_door = shortest_path(after_kinds, (0, 0), goals, people=after_people) if goals else None
                 if goals and ((0, 0) in goals or sp_door is not None):
                     if priority in (0, 1):
@@ -5550,22 +5587,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
 
         if start_seg == a_seg and start_pos is not None and 0 <= a_seg < len(gmap.segments):
             seg_cells = gmap.segments[a_seg]
-            interacted_here: set = set()
-            for s_seg, s_pos in getattr(self, "_interacted_places", ()):
-                try:
-                    r_seg, r_pos = gmap.resolve(s_seg, s_pos)
-                    if r_seg == a_seg:
-                        interacted_here.add(r_pos)
-                except Exception:  # noqa: BLE001
-                    pass
-            visited_here: set = set()
-            for s_seg, s_pos in getattr(self, "_leg_stops", ()):
-                try:
-                    r_seg, r_pos = gmap.resolve(s_seg, s_pos)
-                    if r_seg == a_seg:
-                        visited_here.add(r_pos)
-                except Exception:  # noqa: BLE001
-                    pass
+            interacted_here = self._places_in_segment(gmap, getattr(self, "_interacted_places", ()), a_seg)
+            visited_here = self._places_in_segment(gmap, getattr(self, "_leg_stops", ()), a_seg)
             npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
             if npc_reg is not None and hasattr(npc_reg, "map_people"):
                 try:
@@ -5623,11 +5646,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     best_reached_priority = min(best_reached_priority, cand_prio)
                     continue
                 if in_bounds((dx, dy)):
-                    goals = (
-                        [(dx, dy)]
-                        if after_kinds.get((dx, dy)) == WALKABLE
-                        else list(approach_cells(after_kinds, (dx, dy), identified=self._identified, people=after_people))
-                    )
+                    goals = self._walk_goals(after_kinds, (dx, dy), self._identified, after_people)
                     if (0, 0) in goals or (
                         goals and shortest_path(after_kinds, (0, 0), goals, people=after_people) is not None
                     ):
@@ -5766,11 +5785,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         best_reached_priority = min(best_reached_priority, w_prio)
                     continue
                 if in_bounds((dx, dy)):
-                    w_goals = (
-                        [(dx, dy)]
-                        if after_kinds.get((dx, dy)) == WALKABLE
-                        else list(approach_cells(after_kinds, (dx, dy), identified=self._identified, people=after_people))
-                    )
+                    w_goals = self._walk_goals(after_kinds, (dx, dy), self._identified, after_people)
                     sp_walkway = shortest_path(after_kinds, (0, 0), w_goals, people=after_people) if w_goals else None
                     if w_goals and ((0, 0) in w_goals or sp_walkway is not None):
                         if not cur_is_portal_sg:
@@ -5804,19 +5819,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if len(candidates) > 1 and candidates[0][0] == candidates[1][0] and candidates[0][2] != candidates[1][2]:
             return None, candidates[0][0], False
         return candidates[0][2], candidates[0][0], False
-
-    def _projected_door_route_next_leg(
-        self,
-        gmap,
-        a_seg: int,
-        a_pos: Tuple[int, int],
-        after_kinds: Dict[Tuple[int, int], str],
-        subgoal: str,
-    ) -> Optional[str]:
-        door_arg, _, _ = self._projected_route_destination_info(
-            gmap, a_seg, a_pos, after_kinds, self._people_now(), subgoal
-        )
-        return door_arg
 
     def _try_deterministic_corridor_waypoint_door_continuation(
         self,
@@ -5859,8 +5861,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             reached_index=subgoal_index,
         ) is not None:
             return None
-        start_seg = gmap.resolve(self._start_place[0], self._start_place[1])[0] if self._start_place is not None else None
-        start_pos = gmap.resolve(self._start_place[0], self._start_place[1])[1] if self._start_place is not None else None
+        start_seg, start_pos = self._resolved_start(gmap)
         next_coords = set(parse_all_cells(next_sg))
         adj_unentered_doors: List[Tuple[int, Tuple[int, int], Tuple[int, int]]] = []
         for door in gmap.reachable_door_list(a_seg) or ():
@@ -5889,22 +5890,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
         best_prio, rel_door, goal_cell = adj_unentered_doors[0]
         if next_coords and best_prio != 0:
             return None
-        door_goals = (
-            [rel_door]
-            if after_kinds.get(rel_door) == WALKABLE
-            else list(approach_cells(after_kinds, rel_door, identified=after_identified, people=after_people))
-        )
+        door_goals = self._walk_goals(after_kinds, rel_door, after_identified, after_people)
         if not door_goals and not any(
             getattr(after_identified.get((rel_door[0], rel_door[1], q)), "tag", None)
             in ("door", "entrance", "exit", "staircase")
             for q in ("top_left", "top_right", "bottom_left", "bottom_right")
         ):
             return None
-        dx, dy = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
-        steps_taken = abs(dx) + abs(dy)
         summary = (
-            f"The player walked {steps_taken} step{'s' if steps_taken != 1 else ''} "
-            f"from {b_pos} to {a_pos} ({task}), reaching the doorway approach tile adjacent to "
+            f"{self._walked_clause(b_pos, a_pos, task)}, reaching the doorway approach tile adjacent to "
             f"the unentered door at {rel_door} (area coordinate {goal_cell})."
         )
         next_reasoning = (
@@ -6065,18 +6059,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         ) is not None:
                             rel_portal = cand_rel
                 if rel_portal is not None and rel_portal != (0, 0) and in_bounds(rel_portal):
-                    portal_goals = (
-                        [rel_portal]
-                        if after_kinds.get(rel_portal) == WALKABLE
-                        else list(
-                            approach_cells(
-                                after_kinds,
-                                rel_portal,
-                                identified=after_identified,
-                                people=after_people,
-                            )
-                        )
-                    )
+                    portal_goals = self._walk_goals(after_kinds, rel_portal, after_identified, after_people)
                     later_sgs_text = " ".join(self.plan[eff_start_idx + 1:]) if self.plan else ""
                     wants_untalked_before_portal = bool(
                         re.search(
@@ -6109,12 +6092,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
                         self._last_corridor_continuation_subgoal_index = (
                             movement_window_end + 1 if next_is_portal else eff_start_idx
                         )
-                        dx, dy = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
-                        steps_taken = abs(dx) + abs(dy)
-                        cardinal_name = {"up": "north", "down": "south", "left": "west", "right": "east"}[move_dir]
                         summary = (
-                            f"The player walked {steps_taken} step{'s' if steps_taken != 1 else ''} {cardinal_name} "
-                            f"from {b_pos} to {a_pos} ({task}), bringing the target doorway/staircase at {rel_portal} into view."
+                            f"{self._walked_clause(b_pos, a_pos, task, move_dir)}, "
+                            f"bringing the target doorway/staircase at {rel_portal} into view."
                         )
                         next_reasoning = (
                             f"The player advanced to {a_pos} and the target doorway/staircase is now visible on screen "
@@ -6129,31 +6109,17 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 and rel_walkway != (0, 0)
                 and in_bounds(rel_walkway)
             ):
-                walkway_goals = (
-                    [rel_walkway]
-                    if after_kinds.get(rel_walkway) == WALKABLE
-                    else list(
-                        approach_cells(
-                            after_kinds,
-                            rel_walkway,
-                            identified=after_identified,
-                            people=after_people,
-                        )
-                    )
-                )
+                walkway_goals = self._walk_goals(after_kinds, rel_walkway, after_identified, after_people)
                 if (
                     walkway_goals
                     and (0, 0) not in walkway_goals
                     and shortest_path(after_kinds, (0, 0), walkway_goals, people=after_people) is not None
                 ):
                     self._last_chained_portal_move_to = False
-                    dx, dy = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
-                    steps_taken = abs(dx) + abs(dy)
-                    cardinal_name = {"up": "north", "down": "south", "left": "west", "right": "east"}[move_dir]
                     target_abs = (a_pos[0] + rel_walkway[0], a_pos[1] + rel_walkway[1])
                     summary = (
-                        f"The player walked {steps_taken} step{'s' if steps_taken != 1 else ''} {cardinal_name} "
-                        f"from {b_pos} to {a_pos} ({task}), reaching the end of the walkway with the destination platform "
+                        f"{self._walked_clause(b_pos, a_pos, task, move_dir)}, "
+                        f"reaching the end of the walkway with the destination platform "
                         f"at {rel_walkway} (area coordinate {target_abs}) in view."
                     )
                     next_reasoning = (
@@ -6166,8 +6132,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
 
         if not has_explicit_offscreen_target and not is_corridor_reveal_sg:
             is_outdoor_seg = gmap.info(a_seg).kind == "outdoors"
-            start_seg = gmap.resolve(self._start_place[0], self._start_place[1])[0] if self._start_place is not None else None
-            start_pos = gmap.resolve(self._start_place[0], self._start_place[1])[1] if self._start_place is not None else None
+            start_seg, start_pos = self._resolved_start(gmap)
             entered_door_cells = set()
             for door in gmap.reachable_door_list(a_seg):
                 if door.get("leads_to") is not None:
@@ -6320,7 +6285,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if not any(self._run_pocket_bounds(move_dir, r) is None for r in check_runs):
                 return None
 
-        opposite_dir = {"up": "down", "down": "up", "left": "right", "right": "left"}[move_dir]
         open_runs_by_dir: Dict[str, List[List[Tuple[int, int]]]] = {}
         for d_cand in DIRECTIONS:
             d_cells = edge_cells(after_kinds, d_cand)
@@ -6512,17 +6476,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     if crosses_mapped_grass:
                         return None
 
-        dx, dy = a_pos[0] - b_pos[0], a_pos[1] - b_pos[1]
-        steps_taken = abs(dx) + abs(dy)
-        cardinal_name = {"up": "north", "down": "south", "left": "west", "right": "east"}[move_dir]
         if next_dir == move_dir:
             cont_clause = f"the {move_dir} corridor continues open via {mapped_next_arg}"
         else:
             cont_clause = f"the corridor turns {next_dir} via {mapped_next_arg}"
-        summary = (
-            f"The player walked {steps_taken} step{'s' if steps_taken != 1 else ''} {cardinal_name} "
-            f"from {b_pos} to {a_pos} ({task}); {cont_clause}."
-        )
+        summary = f"{self._walked_clause(b_pos, a_pos, task, move_dir)}; {cont_clause}."
         next_reasoning = (
             f"The player advanced to {a_pos} in free roam and {cont_clause} "
             f"toward the subgoal destination."
@@ -7050,11 +7008,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 d_rel = (d_cell[0] - a_pos[0], d_cell[1] - a_pos[1])
                 if d_rel == (0, 0) or not in_bounds(d_rel) or abs(d_rel[0]) + abs(d_rel[1]) > 8:
                     continue
-                d_goals = (
-                    [d_rel]
-                    if after_kinds.get(d_rel) == WALKABLE
-                    else list(approach_cells(after_kinds, d_rel, identified=after_identified, people=after_people))
-                )
+                d_goals = self._walk_goals(after_kinds, d_rel, after_identified, after_people)
                 sp_d = shortest_path(after_kinds, (0, 0), d_goals, people=after_people) if d_goals else None
                 if sp_d is not None:
                     unentered_on_screen.append((len(sp_d), d_rel, d_cell))
@@ -7064,11 +7018,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if rel_door is None or goal_cell is None:
             return None
 
-        door_goals = (
-            [rel_door]
-            if after_kinds.get(rel_door) == WALKABLE
-            else list(approach_cells(after_kinds, rel_door, identified=after_identified, people=after_people))
-        )
+        door_goals = self._walk_goals(after_kinds, rel_door, after_identified, after_people)
         if not door_goals or shortest_path(after_kinds, (0, 0), door_goals, people=after_people) is None:
             return None
 
@@ -7173,8 +7123,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             self._perceive(frame)
             before_effective_state = self._effective_state(frame)
             before_place = self._current_map_place()
-            if before_place is not None and (not subgoal_places or subgoal_places[-1] != before_place):
-                subgoal_places.append(before_place)
+            self._track_place(subgoal_places, before_place)
             prior_stops = list(self._leg_stops)
             if queued_decision is not None:
                 decision, decision_reasoning = queued_decision
@@ -7197,17 +7146,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
             move_tag = self._format_leg_movement(before_place, after_place, prior_stops, is_move_action=is_move_action)
             request = f"{action}({task})"
             exec_blocked = self._record_leg_blocked_moves(request)
-            if self._battles_lost():
-                note = f"{request}: the player lost a battle and blacked out"
-                self._note(note)
-                attempts.append(note)
-                return "lost_battle", attempts, subgoal_index
-
-            if self._env_done():
-                note = f"{request} used up the last of the environment's steps"
-                self._note(note)
-                attempts.append(note)
-                return "env_done", attempts, subgoal_index
+            ended = self._leg_end_status(request, attempts)
+            if ended is not None:
+                return ended, attempts, subgoal_index
 
             wild_resumes = 0
             leg_start_place = before_place
@@ -7243,19 +7184,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 after_place = self._record_map_stop()
                 move_tag = self._format_leg_movement(
                     before_place, after_place, prior_stops, is_move_action=is_move_action)
-                note = (f"{request} was interrupted while the game was in {state}; "
-                        f"dealt with it ({handled['reason']}){self._dialogue_snippet(handled)}")
-                if move_tag:
-                    note = f"{move_tag} {note}"
-                self._note(note)
-                attempts.append(note)
-                if self._battles_lost():
-                    self._note("the player lost a battle and blacked out")
-                    return "lost_battle", attempts, subgoal_index
-                if self._env_done():
-                    return "env_done", attempts, subgoal_index
-                if after_place is not None and (not subgoal_places or subgoal_places[-1] != after_place):
-                    subgoal_places.append(after_place)
+                ended = self._note_interrupted_leg(request, state, handled, move_tag, attempts)
+                if ended is not None:
+                    return ended, attempts, subgoal_index
+                self._track_place(subgoal_places, after_place)
                 can_resume, resumed_task, already_completed = self._prepare_wild_move_resume(
                     action,
                     current_task,
@@ -7297,16 +7229,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 move_tag = self._format_leg_movement(
                     before_place, after_place, prior_stops, is_move_action=is_move_action)
                 exec_blocked.update(self._record_leg_blocked_moves(request))
-                if self._battles_lost():
-                    note = f"{request}: the player lost a battle and blacked out"
-                    self._note(note)
-                    attempts.append(note)
-                    return "lost_battle", attempts, subgoal_index
-                if self._env_done():
-                    note = f"{request} used up the last of the environment's steps"
-                    self._note(note)
-                    attempts.append(note)
-                    return "env_done", attempts, subgoal_index
+                ended = self._leg_end_status(request, attempts)
+                if ended is not None:
+                    return ended, attempts, subgoal_index
 
             if "_interruption_handled" in result:
                 state, handled = result["_interruption_handled"]
@@ -7314,10 +7239,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     complete, summary, reached, replan_needed = self._judge(
                         subgoal, f"{request} (cleared {state})", handled, subgoal_index,
                         move_tag=move_tag, decision_reasoning=decision_reasoning)
-                    if move_tag and move_tag not in summary:
-                        summary = f"{move_tag} {summary}"
-                    self._note(summary)
-                    attempts.append(f"{request}: {summary}")
+                    self._note_leg_summary(request, summary, move_tag, attempts)
                     if complete:
                         return "complete", attempts, reached
                     if replan_needed:
@@ -7360,16 +7282,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     if combined_text:
                         follow_up["dialogue"] = combined_text
                     result = follow_up
-                if self._battles_lost():
-                    note = f"{request}: the player lost a battle and blacked out"
-                    self._note(note)
-                    attempts.append(note)
-                    return "lost_battle", attempts, subgoal_index
-                if self._env_done():
-                    note = f"{request} used up the last of the environment's steps"
-                    self._note(note)
-                    attempts.append(note)
-                    return "env_done", attempts, subgoal_index
+                ended = self._leg_end_status(request, attempts)
+                if ended is not None:
+                    return ended, attempts, subgoal_index
                 after_place = self._record_map_stop()
                 move_tag = self._format_leg_movement(
                     before_place, after_place, prior_stops, is_move_action=is_move_action)
@@ -7410,17 +7325,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 after_place = self._record_map_stop()
                 move_tag = self._format_leg_movement(
                     before_place, after_place, prior_stops, is_move_action=is_move_action)
-                note = (f"{request} was interrupted while the game was in {state}; "
-                        f"dealt with it ({handled['reason']}){self._dialogue_snippet(handled)}")
-                if move_tag:
-                    note = f"{move_tag} {note}"
-                self._note(note)
-                attempts.append(note)
-                if self._battles_lost():
-                    self._note("the player lost a battle and blacked out")
-                    return "lost_battle", attempts, subgoal_index
-                if self._env_done():
-                    return "env_done", attempts, subgoal_index
+                ended = self._note_interrupted_leg(request, state, handled, move_tag, attempts)
+                if ended is not None:
+                    return ended, attempts, subgoal_index
                 if handled.get("succeeded"):
                     if action == "Interact" and (result.get("dialogue") or handled.get("dialogue") or handled.get("succeeded")):
                         self._record_interacted_target_places(
@@ -7453,12 +7360,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                             subgoal_index = new_idx
                             subgoal = self.plan[subgoal_index]
                             self._active_subgoal = subgoal
-                        if move_tag and move_tag not in summary:
-                            summary = f"{move_tag} {summary}"
-                        self._note(summary)
-                        attempts.append(f"{request}: {summary}")
-                        if after_place is not None and (not subgoal_places or subgoal_places[-1] != after_place):
-                            subgoal_places.append(after_place)
+                        self._note_leg_summary(request, summary, move_tag, attempts)
+                        self._track_place(subgoal_places, after_place)
                         if room_complete:
                             return "complete", attempts, subgoal_index
                         if next_decision is not None:
@@ -7467,16 +7370,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     complete, summary, reached, replan_needed = self._judge(
                         subgoal, f"{request} (cleared {state})", handled, subgoal_index,
                         move_tag=move_tag, decision_reasoning=decision_reasoning)
-                    if move_tag and move_tag not in summary:
-                        summary = f"{move_tag} {summary}"
-                    self._note(summary)
-                    attempts.append(f"{request}: {summary}")
+                    self._note_leg_summary(request, summary, move_tag, attempts)
                     if complete:
                         return "complete", attempts, reached
                     if replan_needed:
                         return "stuck", attempts, subgoal_index
-                if after_place is not None and (not subgoal_places or subgoal_places[-1] != after_place):
-                    subgoal_places.append(after_place)
+                self._track_place(subgoal_places, after_place)
                 if not is_move_action or not handled.get("succeeded"):
                     failed_attempts += 1
                 if self._is_dialogue_unrecoverable():
@@ -7577,12 +7476,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     subgoal_index = new_idx
                     subgoal = self.plan[subgoal_index]
                     self._active_subgoal = subgoal
-                if move_tag and move_tag not in summary:
-                    summary = f"{move_tag} {summary}"
-                self._note(summary)
-                attempts.append(f"{request}: {summary}")
-                if after_place is not None and (not subgoal_places or subgoal_places[-1] != after_place):
-                    subgoal_places.append(after_place)
+                self._note_leg_summary(request, summary, move_tag, attempts)
+                self._track_place(subgoal_places, after_place)
                 queued_decision = (next_decision, next_reasoning)
                 continue
             compact_cont = (
@@ -7608,12 +7503,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     subgoal_index = new_idx
                     subgoal = self.plan[subgoal_index]
                     self._active_subgoal = subgoal
-                if move_tag and move_tag not in summary:
-                    summary = f"{move_tag} {summary}"
-                self._note(summary)
-                attempts.append(f"{request}: {summary}")
-                if after_place is not None and (not subgoal_places or subgoal_places[-1] != after_place):
-                    subgoal_places.append(after_place)
+                self._note_leg_summary(request, summary, move_tag, attempts)
+                self._track_place(subgoal_places, after_place)
                 if room_complete:
                     return "complete", attempts, subgoal_index
                 if next_decision is not None:
@@ -7634,10 +7525,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             )
             if warp_comp is not None:
                 summary, reached_idx = warp_comp
-                if move_tag and move_tag not in summary:
-                    summary = f"{move_tag} {summary}"
-                self._note(summary)
-                attempts.append(f"{request}: {summary}")
+                self._note_leg_summary(request, summary, move_tag, attempts)
                 if self.plan and reached_idx >= len(self.plan) - 1:
                     self._last_judge_completed_final_subgoal = True
                 return "complete", attempts, reached_idx
@@ -7688,12 +7576,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     subgoal_index += 1
                     subgoal = self.plan[subgoal_index]
                     self._active_subgoal = subgoal
-                if move_tag and move_tag not in summary:
-                    summary = f"{move_tag} {summary}"
-                self._note(summary)
-                attempts.append(f"{request}: {summary}")
-                if after_place is not None and (not subgoal_places or subgoal_places[-1] != after_place):
-                    subgoal_places.append(after_place)
+                self._note_leg_summary(request, summary, move_tag, attempts)
+                self._track_place(subgoal_places, after_place)
                 if next_decision is not None:
                     queued_decision = (next_decision, next_reasoning)
                 continue
@@ -7739,16 +7623,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     if bumped != reached and bumped >= len(self.plan) - 1:
                         self._last_judge_completed_final_subgoal = False
                     reached = bumped
-            if move_tag and move_tag not in summary:
-                summary = f"{move_tag} {summary}"
-            self._note(summary)
-            attempts.append(f"{request}: {summary}")
+            self._note_leg_summary(request, summary, move_tag, attempts)
             if complete:
                 return "complete", attempts, reached
             if replan_needed:
                 return "stuck", attempts, subgoal_index
-            if after_place is not None and (not subgoal_places or subgoal_places[-1] != after_place):
-                subgoal_places.append(after_place)
+            self._track_place(subgoal_places, after_place)
             if not made_progress:
                 failed_attempts += 1
         return "stuck", attempts, subgoal_index

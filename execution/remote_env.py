@@ -22,6 +22,8 @@ DIRECTIONS = ("up", "down", "left", "right")
 BATTLE_OPTIONS = ("fight", "pokemon", "bag", "run", "progress")
 MENU_OPTIONS = ("up", "down", "left", "right", "confirm", "back")
 LAST_ACTION_FIELDS = ("action_return", "transition_passed_frames", "previous_action_details")
+STILL_LIMIT = 40
+STILL_BUTTONS = ("a", "b")
 
 
 def to_frame(png: bytes) -> np.ndarray:
@@ -111,6 +113,10 @@ class RemoteEnvironment:
         self.described = session.describe()
         self.game = self.described["game"]
         self._named_saves = bool(self.described.get("named_saves"))
+        self._presses = []
+        self._wire_frame = None
+        self.dead_streak = 0
+        self.still_streak = 0
         self._absorb(session.observe(), frame_changed=False)
 
     @classmethod
@@ -121,8 +127,10 @@ class RemoteEnvironment:
         return cls(Client.from_config().attach(session_id))
 
     @classmethod
-    def open(cls, game: str, run: Optional[str] = None) -> "RemoteEnvironment":
-        session = Client.from_config().open(task_id=f"gb.{game}.playthrough", run=run)
+    def open(cls, game: str, run: Optional[str] = None, scene: Optional[str] = None) -> "RemoteEnvironment":
+        client = Client.from_config()
+        session = (client.open(game=game, init_state=scene, run=run) if scene
+                   else client.open(task_id=f"gb.{game}.playthrough", run=run))
         try:
             session.reset()
             return cls(session, owned=True)
@@ -130,13 +138,22 @@ class RemoteEnvironment:
             session.close()
             raise
 
+    def _send(self, text: str) -> dict:
+        from execution.perception.pokemon.battle import is_same_battle_frame
+
+        out = self._session.step(text)
+        accepted = bool(out.get("valid"))
+        changed = False
+        if accepted:
+            frame = to_frame(out["obs"]["frame"])
+            changed = (not is_same_battle_frame(self._wire_frame, frame) if self._wire_frame is not None
+                       else bool((out["obs"].get("transition") or {}).get("frame_changed")))
+            self._wire_frame = frame
+        self._presses.append({"action": text, "accepted": accepted, "changed": changed})
+        return out
+
     def _absorb(self, out: dict, *, frame_changed: bool) -> None:
-        from execution.perception.pokemon.battle import (
-            is_battle_screen,
-            is_false_overworld_menu_state,
-            is_overworld_menu_or_ui_screen,
-            is_tm_hm_startup_dialogue_frame,
-        )
+        from execution.perception.pokemon.screen import screen_of
 
         obs = out["obs"]
         signals = obs.get("signals") or {}
@@ -148,23 +165,13 @@ class RemoteEnvironment:
                        if key in LAST_ACTION_FIELDS}
         current_frame = to_frame(obs["frame"])
         raw_state = AgentState[signals["agent_state"]]
-        if raw_state == AgentState.IN_MENU and is_false_overworld_menu_state(current_frame):
-            agent_state = AgentState.FREE_ROAM
-        elif (
-            raw_state == AgentState.IN_DIALOGUE
-            and (
-                is_overworld_menu_or_ui_screen(current_frame)
-                or is_tm_hm_startup_dialogue_frame(current_frame)
-            )
-            and not is_battle_screen(current_frame)
-        ):
-            agent_state = AgentState.IN_MENU
-        else:
-            agent_state = raw_state
+        screen = screen_of(current_frame, raw_state)
+        self._wire_frame = current_frame
         self._info = {"core": {**last_action, "current_frame": current_frame,
                                "frame_changed": frame_changed},
-                      "pokemon_core": {"agent_state": agent_state,
+                      "pokemon_core": {"agent_state": screen.remapped(),
                                        "raw_agent_state": raw_state,
+                                       "screen": screen,
                                        "n_battles_lost": int(signals.get("n_battles_lost") or 0)}}
 
     def get_info(self) -> Dict[str, Dict[str, Any]]:
@@ -228,7 +235,7 @@ class RemoteEnvironment:
         dx, dy = {"up": (0, 1), "down": (0, -1), "left": (-1, 0), "right": (1, 0)}.get(direction, (0, 0))
         while taken < target_steps:
             prev_frame = cur_frame
-            btn_out = self._session.step(f"button({direction})")
+            btn_out = self._send(f"button({direction})")
             out = btn_out
             if not btn_out.get("valid"):
                 break
@@ -296,6 +303,32 @@ class RemoteEnvironment:
         return out, synth_transition, action_success
 
     def step_high_level_action(self, action: Type, **kwargs):
+        self._presses = []
+        result = self._step_high_level_action(action, **kwargs)
+        accepted = any(press["accepted"] for press in self._presses)
+        changed = any(press["changed"] for press in self._presses)
+        is_wait = action is WaitAction or (isinstance(action, type) and issubclass(action, WaitAction))
+        waiting = not changed and self._info["pokemon_core"]["screen"].waits_for_a_press
+        if not is_wait:
+            self.dead_streak = self.dead_streak + 1 if (not accepted or waiting) else 0
+        self.still_streak = self.still_streak + 1 if waiting else 0
+        nudged = None
+        if self.still_streak and self.still_streak % STILL_LIMIT == 0:
+            nudged = STILL_BUTTONS[(self.still_streak // STILL_LIMIT - 1) % len(STILL_BUTTONS)]
+            out = self._send(f"button({nudged})")
+            if out.get("valid"):
+                success = (result[4]["core"].get("previous_action_details") or (None, None, None, -1))[3]
+                result = self._finish(action, kwargs, out, out["obs"].get("transition") or {}, success)
+                if self._presses[-1]["changed"]:
+                    changed = True
+                    self.still_streak = 0
+        step_result = {"action": format_action(action, kwargs), "accepted": accepted, "changed": changed,
+                       "presses": list(self._presses), "dead_streak": self.dead_streak, "nudged": nudged}
+        self._info["core"]["step_result"] = step_result
+        result[4]["core"]["step_result"] = step_result
+        return result
+
+    def _step_high_level_action(self, action: Type, **kwargs):
         from execution.perception.pokemon.battle import (
             has_bottom_dialogue_box,
             has_modal_preview_box,
@@ -307,61 +340,32 @@ class RemoteEnvironment:
         is_interact = action is InteractAction or (isinstance(action, type) and issubclass(action, InteractAction))
         is_open_menu = action is OpenMenuAction or (isinstance(action, type) and issubclass(action, OpenMenuAction))
         is_menu = action is MenuAction or (isinstance(action, type) and issubclass(action, MenuAction))
+        is_pass_dialogue = isinstance(action, type) and issubclass(action, PassDialogueAction)
         p_core = getattr(self, "_info", {}).get("pokemon_core", {})
         in_false_menu = (
             p_core.get("raw_agent_state") == AgentState.IN_MENU
             and p_core.get("agent_state") == AgentState.FREE_ROAM
         )
         if is_move and in_false_menu:
-            direction = kwargs.get("direction", "up")
-            steps = int(kwargs.get("steps") or 1)
-            out, transition, action_success = self._emulate_move_steps_in_false_menu(direction, steps)
-            self._absorb(out, frame_changed=bool(transition.get("frame_changed")))
-            action_return = transition.get("action_return")
-            states = [{"core": {}, "ocr": {"ocr_regions": {kind: to_frames(crops) for kind, crops in ocr.items()
-                                                           if crops}}}
-                      for ocr in (transition.get("ocr") or [{}])]
-            if action_return is not None:
-                states[-1]["core"]["action_return"] = action_return
-            self._info["core"].update({
-                "action_return": action_return,
-                "transition_passed_frames": to_frames(transition.get("frames")),
-                "previous_action_details": (action, kwargs, states, action_success, action_return),
-            })
-            info = self.get_info()
-            terminated = self.done and self.success == 1.0
-            return self.get_observation(), 0.0, terminated, self.done and not terminated, info
+            return self._emulated_move(action, kwargs)
 
-        out = self._session.step(format_action(action, kwargs))
+        out = self._send(format_action(action, kwargs))
         if not out.get("valid") and is_menu:
             menu_opt = str(kwargs.get("menu_action") or "").strip().lower()
             menu_btn = {"confirm": "a", "back": "b", "up": "up", "down": "down", "left": "left", "right": "right"}.get(menu_opt)
             if menu_btn is not None:
-                out = self._session.step(f"button({menu_btn})")
+                out = self._send(f"button({menu_btn})")
                 if out.get("valid"):
                     out["obs"]["action_success"] = 0
+        elif not out.get("valid") and is_pass_dialogue:
+            out = self._send("button(a)")
+            if out.get("valid"):
+                out["obs"]["action_success"] = 1 if self._presses[-1]["changed"] else -1
         elif not out.get("valid") and p_core.get("agent_state") == AgentState.FREE_ROAM:
             if is_move:
-                direction = kwargs.get("direction", "up")
-                steps = int(kwargs.get("steps") or 1)
-                out, transition, action_success = self._emulate_move_steps_in_false_menu(direction, steps)
-                self._absorb(out, frame_changed=bool(transition.get("frame_changed")))
-                action_return = transition.get("action_return")
-                states = [{"core": {}, "ocr": {"ocr_regions": {kind: to_frames(crops) for kind, crops in ocr.items()
-                                                               if crops}}}
-                          for ocr in (transition.get("ocr") or [{}])]
-                if action_return is not None:
-                    states[-1]["core"]["action_return"] = action_return
-                self._info["core"].update({
-                    "action_return": action_return,
-                    "transition_passed_frames": to_frames(transition.get("frames")),
-                    "previous_action_details": (action, kwargs, states, action_success, action_return),
-                })
-                info = self.get_info()
-                terminated = self.done and self.success == 1.0
-                return self.get_observation(), 0.0, terminated, self.done and not terminated, info
+                return self._emulated_move(action, kwargs)
             if is_interact:
-                out = self._session.step("button(a)")
+                out = self._send("button(a)")
                 if out.get("valid"):
                     af = to_frame(out["obs"]["frame"])
                     raw_af = AgentState[(out["obs"].get("signals") or {}).get("agent_state")]
@@ -374,7 +378,7 @@ class RemoteEnvironment:
                     ):
                         out["obs"]["action_success"] = 1
             elif is_open_menu:
-                out = self._session.step("button(start)")
+                out = self._send("button(start)")
                 if out.get("valid"):
                     out["obs"]["action_success"] = 0
 
@@ -393,33 +397,19 @@ class RemoteEnvironment:
             raw_after = AgentState[sig["agent_state"]]
             frame_after = to_frame(out["obs"]["frame"])
             if raw_after == AgentState.IN_MENU and is_false_overworld_menu_state(frame_after):
-                direction = kwargs.get("direction", "up")
-                steps = int(kwargs.get("steps") or 1)
-                tr0 = out["obs"].get("transition") or {}
-                ar0 = tr0.get("action_return") or {}
-                taken0 = int(ar0.get("n_steps_taken") or 0)
-                if taken0 < steps:
-                    out, transition, action_success = self._emulate_move_steps_in_false_menu(
-                        direction, steps, initial_out=out
-                    )
-                    self._absorb(out, frame_changed=bool(transition.get("frame_changed")))
-                    action_return = transition.get("action_return")
-                    states = [{"core": {}, "ocr": {"ocr_regions": {kind: to_frames(crops) for kind, crops in ocr.items()
-                                                                   if crops}}}
-                              for ocr in (transition.get("ocr") or [{}])]
-                    if action_return is not None:
-                        states[-1]["core"]["action_return"] = action_return
-                    self._info["core"].update({
-                        "action_return": action_return,
-                        "transition_passed_frames": to_frames(transition.get("frames")),
-                        "previous_action_details": (action, kwargs, states, action_success, action_return),
-                    })
-                    info = self.get_info()
-                    terminated = self.done and self.success == 1.0
-                    return self.get_observation(), 0.0, terminated, self.done and not terminated, info
+                taken = int(((out["obs"].get("transition") or {}).get("action_return") or {}).get("n_steps_taken") or 0)
+                if taken < int(kwargs.get("steps") or 1):
+                    return self._emulated_move(action, kwargs, initial_out=out)
                 out["obs"]["action_success"] = 1
 
-        transition = out["obs"].get("transition") or {}
+        return self._finish(action, kwargs, out, out["obs"].get("transition") or {}, out["obs"].get("action_success"))
+
+    def _emulated_move(self, action: Type, kwargs: dict, initial_out: Optional[dict] = None):
+        out, transition, action_success = self._emulate_move_steps_in_false_menu(
+            kwargs.get("direction", "up"), int(kwargs.get("steps") or 1), initial_out=initial_out)
+        return self._finish(action, kwargs, out, transition, action_success)
+
+    def _finish(self, action: Type, kwargs: dict, out: dict, transition: dict, action_success):
         self._absorb(out, frame_changed=bool(transition.get("frame_changed")))
         action_return = transition.get("action_return")
         states = [{"core": {}, "ocr": {"ocr_regions": {kind: to_frames(crops) for kind, crops in ocr.items()
@@ -430,7 +420,7 @@ class RemoteEnvironment:
         self._info["core"].update({
             "action_return": action_return,
             "transition_passed_frames": to_frames(transition.get("frames")),
-            "previous_action_details": (action, kwargs, states, out["obs"].get("action_success"), action_return)})
+            "previous_action_details": (action, kwargs, states, action_success, action_return)})
         info = self.get_info()
         terminated = self.done and self.success == 1.0
         return self.get_observation(), 0.0, terminated, self.done and not terminated, info

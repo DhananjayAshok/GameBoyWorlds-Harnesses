@@ -13,7 +13,7 @@ from execution.artifact import episode_dirs
 from execution.game_api import AgentState, WaitAction
 from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_modal_preview_box,
                                                  has_player_pokemon_fainted_text, is_battle_defeat_text,
-                                                 is_healing_item_name, is_status_heal_item_name)
+                                                 is_healing_item_name)
 from execution.perception.pokemon.tiles import TileRecognizer, describe_state_screen, verbalize_tiles
 from execution.pokemon.executors import CombatExecutor, settle_overworld_free_roam
 from execution.pokemon.supervisors import PokemonPlayThroughSupervisor
@@ -29,8 +29,8 @@ from execution.strategist.pokemon.guide import (NEW_TOWN, StrategyGuide, battle_
                                                 record_events, record_new_town, reflect_on_defeat, town_question,
                                                 update_guide)
 from execution.strategist.pokemon.knowledge import (DEFAULT_CATEGORY_DESCRIPTIONS, PokemonKnowledgeTree,
-                                                    compact_active_story, has_recorded_knowledge, remember,
-                                                    remember_all, tree_entries)
+                                                    compact_active_story, has_recorded_knowledge, remember_all,
+                                                    tree_entries)
 from execution.strategist.pokemon.notepad import ThoughtNotepad
 from execution.strategist.pokemon.party_state import PartyInventoryState
 from execution.strategist.pokemon.npc_map import with_people
@@ -342,7 +342,7 @@ def sanitize_unentered_indoor_door_coords_in_text(
         re.IGNORECASE,
     )
     def _repl(m: re.Match) -> str:
-        prefix, _full_c, xs, ys = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        prefix, xs, ys = m.group(1), int(m.group(3)), int(m.group(4))
         c = (xs, ys)
         if c == door_cell or c in door_cells_all:
             return m.group(0)
@@ -372,137 +372,7 @@ def sanitize_stale_notepad_routes(
     from execution.strategist.pokemon.global_map.model import BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT
     from execution.strategist.pokemon.global_map.routes import blocked_target_cells, compress_moves, path_in_segment
 
-    seg = gmap.current
-    px, py = gmap.pos
-    shifts = [
-        sh for sh in getattr(gmap, "healed_shifts", ())
-        if gmap.resolve(sh.get("segment", -1), (0, 0))[0] == gmap.segment
-        and (sh.get("ox", 0), sh.get("oy", 0)) != (0, 0)
-    ]
-    if shifts:
-        last_sh = shifts[-1]
-        ox, oy = int(last_sh["ox"]), int(last_sh["oy"])
-        old_pos = tuple(last_sh["old_pos"])
-        if f"({old_pos[0]}, {old_pos[1]})" in text or f"({old_pos[0]},{old_pos[1]})" in text:
-            out = rewrite_healed_shifts_in_text(text, gmap)
-            doors = gmap.door_list(gmap.segment)
-            rel_door_set = {
-                (c[0] - px, c[1] - py)
-                for d in doors
-                for c in d["cells"]
-            }
-            frontiers = set(gmap.frontier(gmap.segment))
-            rel_frontier_set = {(f[0] - px, f[1] - py) for f in frontiers}
-            new_lines = []
-            in_edges_section = False
-            for line in out.splitlines():
-                stripped = line.strip()
-                if re.match(r"^-\s*Unexplored\s+edges\b", stripped, re.IGNORECASE):
-                    in_edges_section = True
-                    line = re.sub(
-                        r"\(\d+\s+squares?\)",
-                        f"({len(frontiers)} square{'s' if len(frontiers) != 1 else ''})",
-                        line,
-                        flags=re.IGNORECASE,
-                    )
-                    new_lines.append(line)
-                    continue
-                elif stripped.startswith("- ") and not line.startswith("  "):
-                    in_edges_section = False
-
-                if in_edges_section and line.startswith("  - "):
-                    m_edge = re.search(r"\((-?\d+),\s*(-?\d+)\)", line)
-                    if m_edge:
-                        ex, ey = int(m_edge.group(1)), int(m_edge.group(2))
-                        if (ex, ey) not in rel_frontier_set:
-                            if (ex - ox, ey - oy) in rel_frontier_set:
-                                nx, ny = ex - ox, ey - oy
-                                found = path_in_segment(
-                                    gmap, gmap.segment, (px, py), (px + nx, py + ny), blocked_moves=blocked_moves
-                                )
-                                line = re.sub(
-                                    rf"(`?)\({ex},\s*{ey}\)(`?)",
-                                    lambda m, x=nx, y=ny: f"{m.group(1)}({x}, {y}){m.group(2)}",
-                                    line,
-                                    count=1,
-                                )
-                                if found is not None and found[1]:
-                                    n_steps = len(found[1])
-                                    line = re.sub(r"\b\d+\s+steps\b", f"{n_steps} steps", line, count=1)
-                                    line = re.sub(
-                                        r"\((`?)(?:(?:up|down|left|right)\s+\d+(?:,\s*)?)+(`?)\)",
-                                        lambda m, mv=compress_moves(found[1]): f"({m.group(1)}{mv}{m.group(2)})",
-                                        line,
-                                        count=1,
-                                    )
-                                else:
-                                    line = re.sub(r"\b\d+\s+steps\b", f"{abs(nx) + abs(ny)} steps", line, count=1)
-                                new_lines.append(line)
-                            continue
-
-                m_coords = list(re.finditer(r"(`?)\((-?\d+),\s*(-?\d+)\)(`?)", line))
-                if m_coords and (line.startswith("  - ") or stripped.startswith("- ")):
-                    m0 = m_coords[0]
-                    rx, ry = int(m0.group(2)), int(m0.group(3))
-                    if (
-                        "not entered yet" in line.lower()
-                        and len(m_coords) >= 2
-                        and any(
-                            (int(mc.group(2)), int(mc.group(3))) not in rel_door_set
-                            and (int(mc.group(2)) - ox, int(mc.group(3)) - oy) not in rel_door_set
-                            for mc in m_coords
-                        )
-                    ):
-                        continue
-                    if (
-                        (rx, ry) in rel_door_set
-                        and (rx + ox, ry + oy) not in rel_door_set
-                        and re.search(rf"\({rx + ox},\s*{ry + oy}\)", out)
-                        and any(
-                            (px + rx, py + ry) in d["cells"] and d.get("leads_to") is not None
-                            for d in doors
-                        )
-                        and not any(
-                            w in line.lower()
-                            for w in ("center", "gym", "house", "well", "mart", "lab", "cave", "tower", "gate", "cabin")
-                        )
-                    ):
-                        continue
-                    if (rx, ry) not in rel_door_set and (rx - ox, ry - oy) in rel_door_set:
-                        nx, ny = rx - ox, ry - oy
-                        line = re.sub(
-                            rf"(`?)\({rx},\s*{ry}\)(`?)",
-                            lambda m, x=nx, y=ny: f"{m.group(1)}({x}, {y}){m.group(2)}",
-                            line,
-                            count=1,
-                        )
-                        if len(m_coords) > 1:
-                            for m_sec in m_coords[1:]:
-                                sx, sy = int(m_sec.group(2)), int(m_sec.group(3))
-                                pre_sec = line[max(0, m_sec.start() - 12):m_sec.start()].lower()
-                                if "area" in pre_sec:
-                                    continue
-                                line = re.sub(
-                                    rf"(`?)\({sx},\s*{sy}\)(`?)",
-                                    lambda m, x=sx - ox, y=sy - oy: f"{m.group(1)}({x}, {y}){m.group(2)}",
-                                    line,
-                                    count=1,
-                                )
-                        found = path_in_segment(
-                            gmap, gmap.segment, (px, py), (px + nx, py + ny), blocked_moves=blocked_moves
-                        )
-                        if found is not None and found[1]:
-                            n_steps = len(found[1])
-                            line = re.sub(r"\d+\s+steps", f"{n_steps} steps", line, count=1)
-                            line = re.sub(
-                                r"\((`?)(?:(?:up|down|left|right)\s+\d+(?:,\s*)?)+(`?)\)",
-                                lambda m, mv=compress_moves(found[1]): f"({m.group(1)}{mv}{m.group(2)})",
-                                line,
-                                count=1,
-                            )
-                        else:
-                            line = re.sub(r"\d+\s+steps", f"{abs(nx) + abs(ny)} steps", line, count=1)
-            text = "\n".join(new_lines)
+    text = rewrite_healed_shifts_in_text(text, gmap)
 
     cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
     seg = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else gmap.current
@@ -538,7 +408,7 @@ def sanitize_stale_notepad_routes(
     )
 
     def repl(m: re.Match) -> str:
-        prefix, _old_count, mid, seq = m.group(1), m.group(2), m.group(3), m.group(4)
+        prefix, mid, seq = m.group(1), m.group(3), m.group(4)
         full_src = m.string
         line_start = full_src.rfind("\n", 0, m.start()) + 1
         line_end = full_src.find("\n", m.end())
@@ -614,6 +484,17 @@ def sanitize_stale_notepad_routes(
     if not loc_changed:
         text = pattern.sub(repl, text)
 
+    unentered_cnt = sum(1 for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None)
+    location_now = (
+        f"area #{cur_seg} ({cur_label}) at area coordinate ({px}, {py}) "
+        f"({len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
+        f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs)."
+    )
+    is_indoor_cur = (
+        gmap.is_indoor_building_segment(cur_seg)
+        if hasattr(gmap, "is_indoor_building_segment")
+        else (gmap.info(cur_seg).kind == "building")
+    )
     cleaned: List[str] = []
     skipping_unexplored_list = False
     in_current_status = False
@@ -632,12 +513,7 @@ def sanitize_stale_notepad_routes(
             continue
         if loc_changed and in_current_status:
             if re.match(r"^\s*-\s*(?:In|Inside|Currently\s+in)\s+area\s+#\d+\b", line, re.IGNORECASE):
-                unentered_cnt = sum(1 for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None)
-                cleaned.append(
-                    f"- In area #{cur_seg} ({cur_label}) at area coordinate ({px}, {py}) "
-                    f"({len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
-                    f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs)."
-                )
+                cleaned.append(f"- In {location_now}")
                 continue
             if "route blocked by wall — use live mapped routes below" in line:
                 continue
@@ -652,12 +528,7 @@ def sanitize_stale_notepad_routes(
                 continue
         if loc_changed and not in_current_status and not in_immediate_plan:
             if re.match(r"^\s*-\s*(?:In|Inside|Currently\s+in|(?:Current\s+)?Location\s*:)\s*area\s+#\d+\b", line, re.IGNORECASE):
-                unentered_cnt = sum(1 for d in gmap.reachable_door_list(cur_seg) if d.get("leads_to") is None)
-                cleaned.append(
-                    f"- Current location: area #{cur_seg} ({cur_label}) at area coordinate ({px}, {py}) "
-                    f"({len(frontiers_here)} unexplored edge square{'s' if len(frontiers_here) != 1 else ''}, "
-                    f"{unentered_cnt} unentered door{'s' if unentered_cnt != 1 else ''}/stairs)."
-                )
+                cleaned.append(f"- Current location: {location_now}")
                 continue
             if stale_seg_id is not None and (
                 re.search(rf"\barea\s+#{stale_seg_id}\b", line, re.IGNORECASE)
@@ -674,28 +545,13 @@ def sanitize_stale_notepad_routes(
                 and re.search(rf"\benter\s+the\s+{re.escape(cur_label)}\b", line, re.IGNORECASE)
             ):
                 continue
-        if re.match(r"^\s*-\s*Inside\s+area\s+#(\d+)\b", line, re.IGNORECASE):
-            m_in = re.match(r"^\s*-\s*Inside\s+area\s+#(\d+)\b", line, re.IGNORECASE)
-            if m_in and int(m_in.group(1)) != cur_num:
-                continue
-        is_indoor_cur = (
-            gmap.is_indoor_building_segment(cur_seg)
-            if hasattr(gmap, "is_indoor_building_segment")
-            else (gmap.info(cur_seg).kind == "building")
-        )
-        if not is_indoor_cur and re.match(r"^\s*-\s*Town\s+progression\s+portal\s+priority\s*:", line, re.IGNORECASE):
+        m_in = re.match(r"^\s*-\s*Inside\s+area\s+#(\d+)\b", line, re.IGNORECASE)
+        if m_in and int(m_in.group(1)) != cur_num:
             continue
-        if (
-            not is_indoor_cur
-            and len(frontiers_here) <= 16
-            and bool(gmap.reachable_door_list(cur_seg))
-            and re.match(r"^\s*1\.\s+Walk\b.*\bto\s+reveal\s+the\s+(?:last|final)(?:\s+remaining)?\s+unexplored\s+edge", line, re.IGNORECASE)
-        ):
+        if not is_indoor_cur and re.match(r"^\s*-\s*Town\s+progression\s+portal\s+priority\s*:", line, re.IGNORECASE):
             continue
         if is_indoor_cur and frontiers_here:
             if re.search(r"(?<!\w)`?0`?\s+unexplored\s+edges?(?:\s+squares?)?\b", line, re.IGNORECASE):
-                continue
-            if re.match(r"^\s*1\.\s+(?:Step|From\b.*\bwalk|Walk)\b.*\bexit\s+(?:door|mat)\b", line, re.IGNORECASE):
                 continue
         elif is_indoor_cur and not frontiers_here:
             if re.search(r"\bRemaining\s+unexplored\s+edge\s+squares\s+in\s+this\s+indoor\s+room\b", line, re.IGNORECASE):
@@ -714,17 +570,6 @@ def sanitize_stale_notepad_routes(
                 tail = m_rev_exit.group(2)
                 cleaned.append(f"{m_rev_exit.group(1)}{tail[0].upper()}{tail[1:]}")
                 continue
-        elif merged_into_cur:
-            if re.search(r"\b[1-9]\d*\s+unexplored\s+edges?(?:\s+squares?)?\s+remaining\b", line, re.IGNORECASE):
-                cleaned.append("- 0 unexplored edge squares remaining (already fully explored).")
-                skipping_unexplored_list = True
-                continue
-            if skipping_unexplored_list:
-                if re.match(r"^\s*-\s+(?:North|South|East|West)\b", line, re.IGNORECASE):
-                    continue
-                skipping_unexplored_list = False
-            if re.match(r"^\s*\d+\.\s+Reveal\s+the\s+remaining\b.*\bunexplored\s+edge", line, re.IGNORECASE):
-                continue
         cleaned.append(line)
     text = "\n".join(cleaned)
     placeholder_re = re.compile(
@@ -732,148 +577,26 @@ def sanitize_stale_notepad_routes(
         re.IGNORECASE,
     )
     if placeholder_re.search(text):
-        from execution.strategist.pokemon.global_map.text import traversed_walkway_info
-
-        walkway_items = traversed_walkway_info(gmap, blocked_moves=blocked_moves)
-        primary_walkway = walkway_items[0] if walkway_items else None
-        raw_lines = text.splitlines()
         repaired_lines: List[str] = []
-        idx_r = 0
-        while idx_r < len(raw_lines):
-            ln_r = raw_lines[idx_r]
-            ind_r = len(ln_r) - len(ln_r.lstrip())
-            if re.match(r"^\s*-\s+", ln_r) and ind_r >= 4:
-                j_r = idx_r
-                sub_bullets: List[str] = []
-                while j_r < len(raw_lines):
-                    cand_ln = raw_lines[j_r]
-                    cand_ind = len(cand_ln) - len(cand_ln.lstrip())
-                    if cand_ind == ind_r and re.match(r"^\s*-\s+", cand_ln):
-                        sub_bullets.append(cand_ln)
-                        j_r += 1
-                    else:
-                        break
-                if sum(1 for sb in sub_bullets if placeholder_re.search(sb)) >= 2 and primary_walkway is not None:
-                    w_moves = primary_walkway["path_moves"]
-                    w_dx, w_dy = primary_walkway["dx"], primary_walkway["dy"]
-                    w_tx, w_ty = primary_walkway["target"]
-                    repaired_lines.append(
-                        f"{' ' * ind_r}- `{w_moves}` to `({w_dx}, {w_dy})` [area `({w_tx}, {w_ty})`]"
-                    )
-                    idx_r = j_r
-                    continue
+        for ln_r in text.splitlines():
             if placeholder_re.search(ln_r):
-                if primary_walkway is not None:
-                    ln_r = placeholder_re.sub(f"`{primary_walkway['path_moves']}`", ln_r)
-                else:
-                    m_to_coord = re.search(r"\bto\s+`?\((-?\d+),\s*(-?\d+)\)`?", ln_r, re.IGNORECASE)
-                    repaired_coord = False
-                    if m_to_coord:
-                        tx_c, ty_c = int(m_to_coord.group(1)), int(m_to_coord.group(2))
-                        for goal_cand in ((px + tx_c, py + ty_c), (tx_c, ty_c)):
-                            found_c = path_in_segment(
-                                gmap, cur_seg, (px, py), goal_cand, blocked_moves=blocked_moves
-                            )
-                            if found_c is not None and found_c[1]:
-                                ln_r = placeholder_re.sub(f"`{compress_moves(found_c[1])}`", ln_r)
-                                repaired_coord = True
-                                break
-                    if not repaired_coord:
-                        idx_r += 1
-                        continue
+                m_to_coord = re.search(r"\bto\s+`?\((-?\d+),\s*(-?\d+)\)`?", ln_r, re.IGNORECASE)
+                repaired_coord = False
+                if m_to_coord:
+                    tx_c, ty_c = int(m_to_coord.group(1)), int(m_to_coord.group(2))
+                    for goal_cand in ((px + tx_c, py + ty_c), (tx_c, ty_c)):
+                        found_c = path_in_segment(
+                            gmap, cur_seg, (px, py), goal_cand, blocked_moves=blocked_moves
+                        )
+                        if found_c is not None and found_c[1]:
+                            ln_r = placeholder_re.sub(f"`{compress_moves(found_c[1])}`", ln_r)
+                            repaired_coord = True
+                            break
+                if not repaired_coord:
+                    continue
             repaired_lines.append(ln_r)
-            idx_r += 1
         text = "\n".join(repaired_lines)
-    has_live_cuttable = any(
-        "interactable object" in getattr(c, "tags", ())
-        for c in seg.values()
-        if getattr(c, "kind", None) == BLOCKED
-    )
-    if not has_live_cuttable and "cuttable tree" in text.lower():
-        text = re.sub(
-            r"\s*\(\s*using\s+CUT\s+on\s+any\s+blocking\s+cuttable\s+tree(?:\s+if\s+needed)?\s*\)",
-            "",
-            text,
-            flags=re.IGNORECASE,
-        )
-        text = re.sub(r"\bcuttable\s+tree\b", "fruit-bearing tree", text, flags=re.IGNORECASE)
-    elif has_live_cuttable and re.search(r"\b(?:cuttable|small\s+tree|small\s+bush|use\s+cut|cut\s+down\s+the\s+tree)\b", text, re.IGNORECASE):
-        from execution.strategist.pokemon.global_map.text import cuttable_obstacle_info
-
-        cut_items = cuttable_obstacle_info(gmap, blocked_moves=blocked_moves)
-        if cut_items:
-            primary = cut_items[0]
-            c_pos = primary["pos"]
-            cdx, cdy = primary["dx"], primary["dy"]
-            ba = primary["best_approach"]
-            a_cell = ba["cell"]
-            adx, ady = ba["dx"], ba["dy"]
-            face_dir = ba["face_dir"]
-            p_steps = ba["path_steps"]
-            p_moves = ba["path_moves"]
-            leg_note = f" [next on-screen leg: {ba['next_leg']}]" if ba.get("next_leg") else ""
-            route_note = f" (mapped route, {p_steps} moves: {p_moves}{leg_note})" if p_moves else ""
-            door_note = ""
-            if primary.get("unlocked_doors"):
-                ud = primary["unlocked_doors"][0]
-                door_note = f", blocking unentered door at ({ud['dx']}, {ud['dy']}) [area {ud['goal_cell']}]"
-            valid_coords = {c_pos, (cdx, cdy), a_cell, (adx, ady)}
-            for ap in primary.get("approaches", ()):
-                if not ap.get("suspect_unwalked_hedge"):
-                    valid_coords.add(ap["cell"])
-                    valid_coords.add((ap["dx"], ap["dy"]))
-            cut_lines: List[str] = []
-            for line in text.splitlines():
-                if re.search(r"\b(?:cuttable|small\s+tree|small\s+bush|use\s+cut|cut\s+down\s+the\s+tree)\b", line, re.IGNORECASE):
-                    coords_in_line = [
-                        (int(m.group(1)), int(m.group(2)))
-                        for m in re.finditer(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", line)
-                    ]
-                    bad_coords = [c for c in coords_in_line if c not in valid_coords]
-                    if bad_coords:
-                        m_step1 = re.match(r"^(\s*1\.\s+)(?:Walk|Stand|Go|Head|Follow)\b.*", line, re.IGNORECASE)
-                        if m_step1:
-                            if (px, py) == a_cell:
-                                line = (
-                                    f"{m_step1.group(1)}Stand at current tile (0, 0) [area {a_cell}] facing {face_dir} toward the "
-                                    f"cuttable tree/bush at ({cdx}, {cdy}) [area {c_pos}], open Start -> POKéMON -> select your Pokémon with CUT -> use CUT."
-                                )
-                            else:
-                                line = (
-                                    f"{m_step1.group(1)}Walk to the walkable approach tile at ({adx}, {ady}) [area {a_cell}] "
-                                    f"adjacent to the cuttable tree/bush at ({cdx}, {cdy}) [area {c_pos}]{route_note}, face {face_dir}, "
-                                    f"and use CUT from the POKéMON menu."
-                                )
-                        elif (
-                            re.match(r"^\s*2\.\s+.*", line)
-                            and re.search(r"\b(?:walk|route)\b", line, re.IGNORECASE)
-                            and not re.search(r"\b(?:start|pok[eé]mon\s+menu|use\s+cut)\b", line, re.IGNORECASE)
-                        ):
-                            line = (
-                                f"  2. Walk along the mapped route to ({adx}, {ady}) [area {a_cell}] "
-                                f"adjacent to the cuttable tree/bush at ({cdx}, {cdy}) [area {c_pos}]{route_note}."
-                            )
-                        elif re.match(r"^\s*2\.\s+Stand\s+at\b.*", line, re.IGNORECASE):
-                            line = (
-                                f"  2. Stand at ({adx}, {ady}) [area {a_cell}] facing {face_dir} toward the cuttable tree/bush "
-                                f"at ({cdx}, {cdy}) [area {c_pos}], open Start -> POKéMON -> use CUT to clear the tree."
-                            )
-                        elif re.search(r"\bNearest\s+unexplored\s+edge\b.*\btoward\s+the\s+small\s+tree\b", line, re.IGNORECASE):
-                            line = (
-                                f"  - Cuttable tree/bush in this area: relative ({cdx}, {cdy}) [area {c_pos}]{door_note}; "
-                                f"walkable approach tile at ({adx}, {ady}) [area {a_cell}] (face {face_dir} to use CUT){route_note}."
-                            )
-                        elif re.match(r"^\s*-\s*Latest\s*\(episode\s+\d+\b", line, re.IGNORECASE):
-                            line = re.sub(
-                                r"\b(?:small\s+(?:cuttable\s+)?tree\s+and\s+sign|sign\s+and\s+small\s+(?:cuttable\s+)?tree|small\s+(?:cuttable\s+)?tree)\b",
-                                "sign and bollards (no cuttable tree at this coordinate)",
-                                line,
-                                flags=re.IGNORECASE,
-                            )
-                cut_lines.append(line)
-            text = "\n".join(cut_lines)
-    text = _reconcile_notepad_branches_with_global_map(text, gmap)
-    return text
+    return _reconcile_notepad_branches_with_global_map(text, gmap)
 
 
 def _non_exhausted_segment_items(gmap: GlobalMap) -> List[Dict[str, Any]]:
@@ -1628,16 +1351,6 @@ class PokemonStrategist:
     def _known_bag_complete(self, value: bool) -> None:
         self.party.bag_complete = bool(value)
 
-    def _update_known_bag_from_digest(self, digest: str) -> Optional[Tuple[List[str], bool]]:
-        if not digest:
-            return None
-        info = self.party.extract_bag_items_with_quantities_from_text(digest)
-        if info is not None:
-            items, qtys, all_checked = info
-            self.party.apply_bag_tag_observation(items, qtys, all_checked, body_text=digest)
-            return list(self.party.items), all_checked
-        return None
-
     def _record_party_episode(self, record: EpisodeRecord,
                               strategist_calls: Optional[List[StrategistVLMCallRecord]] = None) -> None:
         self.party.reconstruct_from_episode(record, strategist_calls)
@@ -1811,6 +1524,53 @@ class PokemonStrategist:
             if rel != (0, 0) and in_bounds(rel):
                 local_blocked.add(rel)
         return local_blocked
+
+    def _local_cell_kinds(self) -> Optional[Any]:
+        if not self._identified:
+            return None
+        gmap = self.global_map
+        return cell_kinds(
+            self._identified,
+            gmap.ledge_patterns,
+            gmap.walk_patterns,
+            self._screen_people(),
+            gmap.left_ledge_patterns,
+            self._local_blocked_cells(),
+            global_map=gmap,
+        )
+
+    def _route_to_cell(
+        self,
+        cur_seg: int,
+        start: Tuple[int, int],
+        goal_cell: Tuple[int, int],
+        walked: Any,
+        seg_blocked: Any,
+        local: Any,
+    ) -> Tuple[Optional[str], Optional[int], Optional[Any]]:
+        from execution.strategist.pokemon.global_map.routes import _snap, compress_moves, path_in_segment
+        from execution.strategist.pokemon.global_map.text import project_route_next_leg
+
+        gmap = self.global_map
+        snapped = _snap(gmap, cur_seg, goal_cell, walked)
+        found = (
+            path_in_segment(gmap, cur_seg, start, snapped, walked, blocked_moves=seg_blocked)
+            if snapped is not None
+            else None
+        )
+        path_moves = compress_moves(found[1]) if (found is not None and found[1]) else None
+        path_steps = len(found[1]) if found is not None else None
+        next_leg = (
+            project_route_next_leg(
+                gmap,
+                found[1],
+                local_kinds=local,
+                goal_rel=(goal_cell[0] - start[0], goal_cell[1] - start[1]),
+            )
+            if (found is not None and found[1])
+            else None
+        )
+        return path_moves, path_steps, next_leg
 
     def _load_prior_episodes(self) -> List[EpisodeRecord]:
         if self.start_episode <= 0:
@@ -2074,7 +1834,7 @@ class PokemonStrategist:
                 return True
         return False
 
-    def _reconcile_knowledge_locations_with_global_map(self, episode_number: Optional[int] = None) -> bool:
+    def _reconcile_knowledge_locations_with_global_map(self, episode_number: int) -> bool:
         from collections import Counter as _Counter
         gmap = self.global_map
         knowledge = self.knowledge
@@ -2140,10 +1900,7 @@ class PokemonStrategist:
                         kept_sents.append(s)
                 if moved_sents and kept_sents:
                     new_w_desc = " ".join(kept_sents).strip()
-                    if episode_number is not None:
-                        knowledge.set_description(w_path, new_w_desc, episode_number=episode_number)
-                    else:
-                        w_node.description = new_w_desc
+                    knowledge.set_description(w_path, new_w_desc, episode_number=episode_number)
                     changed = True
                     t_entry = loc_nodes.get(true_loc.casefold())
                     if t_entry is not None:
@@ -2152,16 +1909,12 @@ class PokemonStrategist:
                         to_add = [ms for ms in moved_sents if ms.lower() not in t_desc.lower()]
                         if to_add:
                             new_t_desc = (t_desc + " " + " ".join(to_add)).strip()
-                            if episode_number is not None:
-                                knowledge.set_description(t_path, new_t_desc, episode_number=episode_number)
-                            else:
-                                t_node.description = new_t_desc
+                            knowledge.set_description(t_path, new_t_desc, episode_number=episode_number)
         return changed
 
     def _knowledge_context_block(self) -> str:
         if not has_recorded_knowledge(self.knowledge):
             return ""
-        self._reconcile_knowledge_locations_with_global_map()
         current_place = self._current_place() or ""
         place_words = [
             w.lower()
@@ -2290,8 +2043,8 @@ class PokemonStrategist:
         }
 
     def _unvisited_pokemon_center_door_in_area(self) -> Optional[Dict[str, Any]]:
-        from execution.strategist.pokemon.global_map.routes import _snap, compress_moves, path_in_segment, walked_squares
-        from execution.strategist.pokemon.global_map.text import _obstacle_detour_info, project_route_next_leg, sector
+        from execution.strategist.pokemon.global_map.routes import walked_squares
+        from execution.strategist.pokemon.global_map.text import _obstacle_detour_info, sector
 
         gmap = self.global_map
         if not gmap.current:
@@ -2312,19 +2065,7 @@ class PokemonStrategist:
                     return None
         walked = walked_squares(gmap, cur_seg)
         seg_blocked = self._current_segment_blocked_moves()
-        local = (
-            cell_kinds(
-                self._identified,
-                gmap.ledge_patterns,
-                gmap.walk_patterns,
-                self._screen_people(),
-                gmap.left_ledge_patterns,
-                self._local_blocked_cells(),
-                global_map=gmap,
-            )
-            if self._identified
-            else None
-        )
+        local = self._local_cell_kinds()
         candidates: List[Dict[str, Any]] = []
         for d in gmap.reachable_door_list(cur_seg):
             if d.get("leads_to") is not None:
@@ -2359,18 +2100,8 @@ class PokemonStrategist:
                 continue
             goal_cell = min(cells, key=lambda g: abs(g[0] - px) + abs(g[1] - py))
             dx, dy = goal_cell[0] - px, goal_cell[1] - py
-            snapped = _snap(gmap, cur_seg, goal_cell, walked)
-            found = (
-                path_in_segment(gmap, cur_seg, (px, py), snapped, walked, blocked_moves=seg_blocked)
-                if snapped is not None
-                else None
-            )
-            path_moves = compress_moves(found[1]) if (found is not None and found[1]) else None
-            path_steps = len(found[1]) if found is not None else None
-            next_leg = (
-                project_route_next_leg(gmap, found[1], local_kinds=local, goal_rel=(dx, dy))
-                if (found is not None and found[1])
-                else None
+            path_moves, path_steps, next_leg = self._route_to_cell(
+                cur_seg, (px, py), goal_cell, walked, seg_blocked, local
             )
             detour_info = (
                 _obstacle_detour_info(gmap, goal_cell, local, blocked_moves=seg_blocked)
@@ -2477,8 +2208,8 @@ class PokemonStrategist:
         return bool(completed_routes) and all(rn in completed_routes for rn in route_nums)
 
     def _post_gym_defeat_unvisited_door_in_area(self) -> Optional[Dict[str, Any]]:
-        from execution.strategist.pokemon.global_map.routes import _snap, compress_moves, path_in_segment, walked_squares
-        from execution.strategist.pokemon.global_map.text import frontier_targets, project_route_next_leg, sector
+        from execution.strategist.pokemon.global_map.routes import walked_squares
+        from execution.strategist.pokemon.global_map.text import frontier_targets, sector
 
         gmap = self.global_map
         if not self._needs_post_gym_defeat_preparation():
@@ -2510,19 +2241,7 @@ class PokemonStrategist:
                     gym_cells.extend(d.get("cells") or [])
         walked = walked_squares(gmap, cur_seg)
         seg_blocked = self._current_segment_blocked_moves()
-        local = (
-            cell_kinds(
-                self._identified,
-                gmap.ledge_patterns,
-                gmap.walk_patterns,
-                self._screen_people(),
-                gmap.left_ledge_patterns,
-                self._local_blocked_cells(),
-                global_map=gmap,
-            )
-            if self._identified
-            else None
-        )
+        local = self._local_cell_kinds()
         candidates: List[Dict[str, Any]] = []
         for d in doors_here:
             leads_to = d.get("leads_to")
@@ -2610,18 +2329,8 @@ class PokemonStrategist:
                         in_town_hub = False
             if leads_to is None and not in_town_hub and not is_mart:
                 continue
-            snapped = _snap(gmap, cur_seg, goal_cell, walked)
-            found = (
-                path_in_segment(gmap, cur_seg, (px, py), snapped, walked, blocked_moves=seg_blocked)
-                if snapped is not None
-                else None
-            )
-            path_moves = compress_moves(found[1]) if (found is not None and found[1]) else None
-            path_steps = len(found[1]) if found is not None else None
-            next_leg = (
-                project_route_next_leg(gmap, found[1], local_kinds=local, goal_rel=(dx, dy))
-                if (found is not None and found[1])
-                else None
+            path_moves, path_steps, next_leg = self._route_to_cell(
+                cur_seg, (px, py), goal_cell, walked, seg_blocked, local
             )
             if shop_name is not None:
                 c_kind = "known_shop"
@@ -2680,16 +2389,14 @@ class PokemonStrategist:
             }
         return candidates[0] if candidates else None
 
-    def _prioritized_town_progression_targets(self, include_road_frontiers: bool = False) -> List[Dict[str, Any]]:
-        from execution.strategist.pokemon.global_map.routes import _snap, compress_moves, path_in_segment, walked_squares
+    def _prioritized_town_progression_targets(self) -> List[Dict[str, Any]]:
+        from execution.strategist.pokemon.global_map.routes import walked_squares
         from execution.strategist.pokemon.global_map.text import (
             _door_priority_tier,
             _mapped_paths_from_start,
             _obstacle_detour_info,
             _outdoor_town_door_context,
             _unentered_door_cues,
-            frontier_targets,
-            project_route_next_leg,
             sector,
         )
 
@@ -2700,24 +2407,12 @@ class PokemonStrategist:
         if gmap.info(cur_seg).kind != "outdoors":
             return []
         raw_doors = gmap.reachable_door_list(cur_seg)
-        if not raw_doors and not include_road_frontiers:
+        if not raw_doors:
             return []
         ctx = _outdoor_town_door_context(gmap, cur_seg, doors=raw_doors)
         walked = walked_squares(gmap, cur_seg)
         seg_blocked = self._current_segment_blocked_moves()
-        local = (
-            cell_kinds(
-                self._identified,
-                gmap.ledge_patterns,
-                gmap.walk_patterns,
-                self._screen_people(),
-                gmap.left_ledge_patterns,
-                self._local_blocked_cells(),
-                global_map=gmap,
-            )
-            if self._identified
-            else None
-        )
+        local = self._local_cell_kinds()
         reached = _mapped_paths_from_start(gmap, blocked_moves=seg_blocked, local_kinds=local)
         targets: List[Dict[str, Any]] = []
         for d in raw_doors:
@@ -2734,18 +2429,8 @@ class PokemonStrategist:
             tier = _door_priority_tier(gmap, lt, cells, cues, ctx, cur_seg)
             if tier >= 4:
                 continue
-            snapped = _snap(gmap, cur_seg, goal_cell, walked)
-            found = (
-                path_in_segment(gmap, cur_seg, (px, py), snapped, walked, blocked_moves=seg_blocked)
-                if snapped is not None
-                else None
-            )
-            p_moves = compress_moves(found[1]) if (found is not None and found[1]) else None
-            p_steps = len(found[1]) if found is not None else None
-            next_leg = (
-                project_route_next_leg(gmap, found[1], local_kinds=local, goal_rel=(dx, dy))
-                if (found is not None and found[1])
-                else None
+            p_moves, p_steps, next_leg = self._route_to_cell(
+                cur_seg, (px, py), goal_cell, walked, seg_blocked, local
             )
             detour = (
                 _obstacle_detour_info(gmap, goal_cell, local, reached=reached, blocked_moves=seg_blocked)
@@ -2802,39 +2487,8 @@ class PokemonStrategist:
             local_targets = [t for t in targets if gmap.area_label(cur_seg, t["cell"]) == here_loc]
             if local_targets:
                 targets = local_targets
-            else:
-                targets = []
-        if include_road_frontiers:
-            f_targets, _ = frontier_targets(gmap, local, blocked_moves=seg_blocked)
-            for ft in f_targets:
-                if multi_loc and ft.get("locality") != here_loc:
-                    continue
-                if ft.get("frontier_kind") == "local_pocket":
-                    continue
-                f_cell = (px + ft["dx"], py + ft["dy"])
-                f_tier = 1 if (ft.get("near_sign") or ft.get("has_jump") or int(ft.get("cluster_size") or 0) >= 3) else 2
-                f_label = (
-                    f"open road/corridor frontier {ft['sector']} at ({ft['dx']}, {ft['dy']}) "
-                    f"[area ({f_cell[0]}, {f_cell[1]})] ({ft['steps']} steps {ft['sector']})"
-                )
-                targets.append({
-                    "tier": f_tier,
-                    "kind": "road_or_corridor_exit",
-                    "steps": ft["steps"],
-                    "dx": ft["dx"],
-                    "dy": ft["dy"],
-                    "sector": ft["sector"],
-                    "cell": f_cell,
-                    "leads_to": None,
-                    "label": f_label,
-                    "path_steps": ft.get("path_steps"),
-                    "path_moves": ft.get("path_moves"),
-                    "next_leg": ft.get("next_leg"),
-                    "detour": None,
-                })
         targets.sort(
             key=lambda t: (
-                0 if (t.get("path_steps") is not None and t["path_steps"] <= 8 and t["tier"] <= 2) else 1,
                 t["tier"],
                 t["path_steps"] is None,
                 t["path_steps"] if t["path_steps"] is not None else t["steps"],
@@ -2844,11 +2498,10 @@ class PokemonStrategist:
         return targets
 
     def _active_goal_unexhausted_door_in_area(self) -> Optional[Dict[str, Any]]:
-        from execution.strategist.pokemon.global_map.routes import _snap, compress_moves, path_in_segment, walked_squares
+        from execution.strategist.pokemon.global_map.routes import walked_squares
         from execution.strategist.pokemon.global_map.text import (
             _mapped_paths_from_start,
             _obstacle_detour_info,
-            project_route_next_leg,
             sector,
         )
 
@@ -2864,19 +2517,7 @@ class PokemonStrategist:
         goal_desc_low = sub.root.description.lower()
         walked = walked_squares(gmap, cur_seg)
         seg_blocked = self._current_segment_blocked_moves()
-        local = (
-            cell_kinds(
-                self._identified,
-                gmap.ledge_patterns,
-                gmap.walk_patterns,
-                self._screen_people(),
-                gmap.left_ledge_patterns,
-                self._local_blocked_cells(),
-                global_map=gmap,
-            )
-            if self._identified
-            else None
-        )
+        local = self._local_cell_kinds()
         reached = _mapped_paths_from_start(gmap, blocked_moves=seg_blocked, local_kinds=local)
         for d in gmap.reachable_door_list(cur_seg):
             lt = d.get("leads_to")
@@ -2909,18 +2550,8 @@ class PokemonStrategist:
             goal_cell = min(cells, key=lambda g: abs(g[0] - px) + abs(g[1] - py))
             dx, dy = goal_cell[0] - px, goal_cell[1] - py
             steps = abs(dx) + abs(dy)
-            snapped = _snap(gmap, cur_seg, goal_cell, walked)
-            found = (
-                path_in_segment(gmap, cur_seg, (px, py), snapped, walked, blocked_moves=seg_blocked)
-                if snapped is not None
-                else None
-            )
-            p_moves = compress_moves(found[1]) if (found is not None and found[1]) else None
-            p_steps = len(found[1]) if found is not None else None
-            next_leg = (
-                project_route_next_leg(gmap, found[1], local_kinds=local, goal_rel=(dx, dy))
-                if (found is not None and found[1])
-                else None
+            p_moves, p_steps, next_leg = self._route_to_cell(
+                cur_seg, (px, py), goal_cell, walked, seg_blocked, local
             )
             detour = (
                 _obstacle_detour_info(gmap, goal_cell, local, reached=reached, blocked_moves=seg_blocked)
@@ -3051,19 +2682,7 @@ class PokemonStrategist:
         sec = sector(dx, dy) if steps else "here"
         next_area = gmap.area_label(first["to"])
         chain = " -> ".join([gmap.area_label(hops[0]["from"])] + [gmap.area_label(h["to"]) for h in hops])
-        local = (
-            cell_kinds(
-                self._identified,
-                gmap.ledge_patterns,
-                gmap.walk_patterns,
-                self._screen_people(),
-                gmap.left_ledge_patterns,
-                self._local_blocked_cells(),
-                global_map=gmap,
-            )
-            if self._identified
-            else None
-        )
+        local = self._local_cell_kinds()
         p_moves = compress_moves(first["moves"]) if first.get("moves") else None
         p_steps = len(first["moves"]) if first.get("moves") is not None else None
         next_leg = (
@@ -3098,6 +2717,40 @@ class PokemonStrategist:
             "first_step": first_step,
             "active_story": active_story,
         }
+
+    def _advance_frontier(self, n: int) -> None:
+        frontier = self.goals.frontier()
+        if frontier is not None:
+            frontier_path = self.goals.path_to(frontier)
+            if frontier_path is not None:
+                self.goals.set_frontier(frontier_path, n, episode_number=n)
+
+    def _complete_goal_and_advance(self, path: Any, note: str, n: int) -> Optional[Tuple[Any, Any]]:
+        self.goals.set_status(path, "complete", note, episode_number=n)
+        self._advance_frontier(n)
+        subtree = self.goals.frontier()
+        if subtree is None:
+            return None
+        new_path = self.goals.path_to(subtree)
+        if new_path is None:
+            return None
+        return subtree, new_path
+
+    def _add_excursion_goal(self, path: Any, description: str, details: str, source_description: str, n: int) -> None:
+        self.goals.add_under(
+            path,
+            GoalNode(
+                description=description,
+                details=details,
+                source="excursion",
+                source_description=source_description,
+                achievable_without_subgoals=n,
+                frontier_since=n,
+            ),
+            episode_number=n,
+        )
+        self.goals.edit(path, achievable_without_subgoals=None, episode_number=n)
+        self._advance_frontier(n)
 
     def _sync_excursion_goal(self, n: int) -> None:
         from execution.strategist.pokemon.global_map.text import frontier_targets
@@ -3247,88 +2900,50 @@ class PokemonStrategist:
                     )
                 return
             if "respawn checkpoint" not in (subtree.root.description or ""):
-                self.goals.add_under(
+                self._add_excursion_goal(
                     path,
-                    GoalNode(
-                        description=pc_desc,
-                        details=pc_details,
-                        source="excursion",
-                        source_description="Unentered Pokémon Center discovered in town after battles without healing",
-                        achievable_without_subgoals=n,
-                        frontier_since=n,
-                    ),
-                    episode_number=n,
+                    pc_desc,
+                    pc_details,
+                    "Unentered Pokémon Center discovered in town after battles without healing",
+                    n,
                 )
-                self.goals.edit(path, achievable_without_subgoals=None, episode_number=n)
-                new_frontier = self.goals.frontier()
-                if new_frontier is not None:
-                    new_path = self.goals.path_to(new_frontier)
-                    if new_path is not None:
-                        self.goals.set_frontier(new_path, n, episode_number=n)
                 return
 
         if subtree.root.source == "excursion" and "respawn checkpoint" in (subtree.root.description or ""):
             if self._fought_since_heal == 0 or unvisited_pc is None:
-                self.goals.set_status(
+                advanced = self._complete_goal_and_advance(
                     path,
-                    "complete",
                     "Healed at the town Pokémon Center and registered the local respawn checkpoint.",
-                    episode_number=n,
+                    n,
                 )
-                next_sub = self.goals.frontier()
-                if next_sub is not None:
-                    next_path = self.goals.path_to(next_sub)
-                    if next_path is not None:
-                        self.goals.set_frontier(next_path, n, episode_number=n)
-                subtree = self.goals.frontier()
-                if subtree is None:
+                if advanced is None:
                     return
-                path = self.goals.path_to(subtree)
-                if path is None:
-                    return
+                subtree, path = advanced
 
         if subtree.root.source == "defeat" and self._is_defeat_subgoal_already_completed_in_knowledge(
             subtree.root.description or ""
         ):
-            self.goals.set_status(
+            advanced = self._complete_goal_and_advance(
                 path,
-                "complete",
                 "Route trainers and landmarks in this preparation subgoal were already completed earlier according to the knowledge database.",
-                episode_number=n,
+                n,
             )
-            next_sub = self.goals.frontier()
-            if next_sub is not None:
-                next_path = self.goals.path_to(next_sub)
-                if next_path is not None:
-                    self.goals.set_frontier(next_path, n, episode_number=n)
-            subtree = self.goals.frontier()
-            if subtree is None:
+            if advanced is None:
                 return
-            path = self.goals.path_to(subtree)
-            if path is None:
-                return
+            subtree, path = advanced
 
         if subtree.root.source in ("excursion", "defeat") and "teach a compatible TM" in (
             subtree.root.description or ""
         ):
             if not self._needs_post_gym_defeat_preparation() or not self._unused_bag_tms_for_post_defeat_prep():
-                self.goals.set_status(
+                advanced = self._complete_goal_and_advance(
                     path,
-                    "complete",
                     "Taught a TM from the bag or checked all available bag TMs after the Gym defeat.",
-                    episode_number=n,
+                    n,
                 )
-                next_sub = self.goals.frontier()
-                if next_sub is not None:
-                    next_path = self.goals.path_to(next_sub)
-                    if next_path is not None:
-                        self.goals.set_frontier(next_path, n, episode_number=n)
-                subtree = self.goals.frontier()
-                if subtree is None:
+                if advanced is None:
                     return
-                path = self.goals.path_to(subtree)
-                if path is None:
-                    return
+                subtree, path = advanced
 
         unused_tms = self._unused_bag_tms_for_post_defeat_prep()
         if unused_tms and any(kw in " ".join(path).lower() for kw in ("gym", "leader")):
@@ -3357,24 +2972,13 @@ class PokemonStrategist:
                         episode_number=n,
                     )
                 return
-            self.goals.add_under(
+            self._add_excursion_goal(
                 path,
-                GoalNode(
-                    description=tm_desc,
-                    details=tm_details,
-                    source="excursion",
-                    source_description="Teach an unused TM from the bag after a Gym defeat with unchanged party readiness",
-                    achievable_without_subgoals=n,
-                    frontier_since=n,
-                ),
-                episode_number=n,
+                tm_desc,
+                tm_details,
+                "Teach an unused TM from the bag after a Gym defeat with unchanged party readiness",
+                n,
             )
-            self.goals.edit(path, achievable_without_subgoals=None, episode_number=n)
-            new_frontier = self.goals.frontier()
-            if new_frontier is not None:
-                new_path = self.goals.path_to(new_frontier)
-                if new_path is not None:
-                    self.goals.set_frontier(new_path, n, episode_number=n)
             return
 
         post_defeat_door = self._post_gym_defeat_unvisited_door_in_area()
@@ -3388,23 +2992,14 @@ class PokemonStrategist:
         )
         if is_post_defeat_door_excursion:
             if not self._needs_post_gym_defeat_preparation() or post_defeat_door is None:
-                self.goals.set_status(
+                advanced = self._complete_goal_and_advance(
                     path,
-                    "complete",
                     "Restocked healing items or completed town facility preparation after the Gym defeat.",
-                    episode_number=n,
+                    n,
                 )
-                next_sub = self.goals.frontier()
-                if next_sub is not None:
-                    next_path = self.goals.path_to(next_sub)
-                    if next_path is not None:
-                        self.goals.set_frontier(next_path, n, episode_number=n)
-                subtree = self.goals.frontier()
-                if subtree is None:
+                if advanced is None:
                     return
-                path = self.goals.path_to(subtree)
-                if path is None:
-                    return
+                subtree, path = advanced
                 is_post_defeat_door_excursion = False
 
         if post_defeat_door is not None:
@@ -3476,24 +3071,13 @@ class PokemonStrategist:
                     )
                 return
             if not is_post_defeat_door_excursion:
-                self.goals.add_under(
+                self._add_excursion_goal(
                     path,
-                    GoalNode(
-                        description=shop_desc,
-                        details=shop_details,
-                        source="excursion",
-                        source_description="Restock healing items or explore unexhausted town buildings after Gym defeat",
-                        achievable_without_subgoals=n,
-                        frontier_since=n,
-                    ),
-                    episode_number=n,
+                    shop_desc,
+                    shop_details,
+                    "Restock healing items or explore unexhausted town buildings after Gym defeat",
+                    n,
                 )
-                self.goals.edit(path, achievable_without_subgoals=None, episode_number=n)
-                new_frontier = self.goals.frontier()
-                if new_frontier is not None:
-                    new_path = self.goals.path_to(new_frontier)
-                    if new_path is not None:
-                        self.goals.set_frontier(new_path, n, episode_number=n)
                 return
 
         terminus = self._route_terminus_unentered_door()
@@ -3508,23 +3092,14 @@ class PokemonStrategist:
                 or (min_entered_dist is not None and min_entered_dist <= 25)
                 or len(unentered_here) >= 2
             ):
-                self.goals.set_status(
+                advanced = self._complete_goal_and_advance(
                     path,
-                    "complete",
                     "Completed the route excursion and arrived at the next destination.",
-                    episode_number=n,
+                    n,
                 )
-                next_sub = self.goals.frontier()
-                if next_sub is not None:
-                    next_path = self.goals.path_to(next_sub)
-                    if next_path is not None:
-                        self.goals.set_frontier(next_path, n, episode_number=n)
-                subtree = self.goals.frontier()
-                if subtree is None:
+                if advanced is None:
                     return
-                path = self.goals.path_to(subtree)
-                if path is None:
-                    return
+                subtree, path = advanced
 
         if self._is_party_hp_low():
             return
@@ -3559,28 +3134,17 @@ class PokemonStrategist:
                     )
                 return
             if f"({dx}, {dy})" not in (subtree.root.description or ""):
-                self.goals.add_under(
+                self._add_excursion_goal(
                     path,
-                    GoalNode(
-                        description=landmark_desc,
-                        details=landmark_details,
-                        source="excursion",
-                        source_description="Unentered building doorway reached at the terminus of a distant route excursion",
-                        achievable_without_subgoals=n,
-                        frontier_since=n,
-                    ),
-                    episode_number=n,
+                    landmark_desc,
+                    landmark_details,
+                    "Unentered building doorway reached at the terminus of a distant route excursion",
+                    n,
                 )
-                self.goals.edit(path, achievable_without_subgoals=None, episode_number=n)
-                new_frontier = self.goals.frontier()
-                if new_frontier is not None:
-                    new_path = self.goals.path_to(new_frontier)
-                    if new_path is not None:
-                        self.goals.set_frontier(new_path, n, episode_number=n)
             return
 
         if is_broad_area_exploration_goal(subtree.root.description, subtree.root.details):
-            prog_targets = self._prioritized_town_progression_targets(include_road_frontiers=True)
+            prog_targets = self._prioritized_town_progression_targets()
             if prog_targets:
                 top_t = prog_targets[0]
                 top_route = self._format_progression_target_route(top_t)
@@ -3588,15 +3152,10 @@ class PokemonStrategist:
                     f"({i}) {t['label']}{self._format_progression_target_route(t)}"
                     for i, t in enumerate(prog_targets[:4], 1)
                 ]
-                top_action = (
-                    f"walk to and uncover the {top_t['label']}{top_route}"
-                    if top_t.get("kind") == "road_or_corridor_exit"
-                    else f"walk to and enter the {top_t['label']}{top_route}"
-                )
                 new_details = (
-                    f"Prioritize checking nearest open road/corridor exits and unexhausted local town facilities in "
-                    f"nearest-first order ahead of distant or minor street-edge pockets: {'; '.join(checklist_items)}. "
-                    f"Highest priority right now: {top_action}."
+                    f"Prioritize checking major progression portals and unexhausted town facilities ahead of minor "
+                    f"street-edge squares: {'; '.join(checklist_items)}. Highest priority right now: walk to and enter "
+                    f"the {top_t['label']}{top_route}."
                 )
                 new_desc = subtree.root.description
                 if (
@@ -3696,19 +3255,7 @@ class PokemonStrategist:
             return
         if min_entered_dist is None or min_entered_dist < 35:
             return
-        local = (
-            cell_kinds(
-                self._identified,
-                gmap.ledge_patterns,
-                gmap.walk_patterns,
-                self._screen_people(),
-                gmap.left_ledge_patterns,
-                self._local_blocked_cells(),
-                global_map=gmap,
-            )
-            if self._identified
-            else None
-        )
+        local = self._local_cell_kinds()
         targets, _ = frontier_targets(gmap, local, blocked_moves=self._current_segment_blocked_moves())
         if not targets or targets[0]["steps"] > 15:
             return
@@ -3730,24 +3277,13 @@ class PokemonStrategist:
             f"battle trainers along the path for experience, and enter any unentered building doorway "
             f"at the end of the route before returning to challenge the Gym Leader.{story_suffix}"
         )
-        self.goals.add_under(
+        self._add_excursion_goal(
             path,
-            GoalNode(
-                description=excursion_desc,
-                details=excursion_details,
-                source="excursion",
-                source_description="Active outdoor route excursion far from the Gym",
-                achievable_without_subgoals=n,
-                frontier_since=n,
-            ),
-            episode_number=n,
+            excursion_desc,
+            excursion_details,
+            "Active outdoor route excursion far from the Gym",
+            n,
         )
-        self.goals.edit(path, achievable_without_subgoals=None, episode_number=n)
-        new_frontier = self.goals.frontier()
-        if new_frontier is not None:
-            new_path = self.goals.path_to(new_frontier)
-            if new_path is not None:
-                self.goals.set_frontier(new_path, n, episode_number=n)
 
     def _fill(self, prompt: str) -> str:
         notepad_text = self.notepad.text.strip()
@@ -3875,7 +3411,7 @@ class PokemonStrategist:
                 or "visit the city with the" in " ".join(self.goals.path_to(subtree) or ()).lower()
             )
         ):
-            prog_targets = self._prioritized_town_progression_targets(include_road_frontiers=True)
+            prog_targets = self._prioritized_town_progression_targets()
             if prog_targets:
                 top_t = prog_targets[0]
                 top_route = self._format_progression_target_route(top_t)
@@ -3884,9 +3420,9 @@ class PokemonStrategist:
                     for t in prog_targets[1:3]
                 )
                 p_note = (
-                    f"- Town progression & nearest-first frontier priority: Prioritize nearest open road/corridor "
-                    f"exits and unexhausted local town facilities ahead of distant or narrow street-edge pockets. "
-                    f"Highest priority target in this area right now: {top_t['label']}{top_route}"
+                    f"- Town progression portal priority: Prioritize major outgoing route/gatehouse exits and "
+                    f"unexhausted multi-floor or sign-marked town facilities ahead of minor back-alley street-edge "
+                    f"`?` squares. Highest priority portal in this area: {top_t['label']}{top_route}"
                     + (f" (next priorities: {other_str})." if other_str else ".")
                 )
                 notepad_text = f"{notepad_text}\n{p_note}".strip() if notepad_text else p_note
@@ -4028,7 +3564,7 @@ class PokemonStrategist:
         for e in reversed(self.report.episodes):
             if e.status == "completed":
                 break
-            if e.status == "out_of_calls" and self.global_map.new_cells_by_episode.get(e.n, 0) > 0:
+            if e.status == "out_of_calls" and self.global_map.new_places_by_episode.get(e.n, 1) > 0:
                 break
             streak += 1
             failed.append(e.task)
@@ -4177,10 +3713,7 @@ class PokemonStrategist:
     def _global_map_block(self) -> str:
         if not self.global_map.current:
             return ""
-        local = (cell_kinds(self._identified, self.global_map.ledge_patterns, self.global_map.walk_patterns,
-                            self._screen_people(), self.global_map.left_ledge_patterns,
-                            self._local_blocked_cells(), global_map=self.global_map)
-                 if self._identified else None)
+        local = self._local_cell_kinds()
         self.global_map.prune_routes()
         _, failed = self._failure_streak()
         gmap = self.global_map
@@ -4422,10 +3955,7 @@ class PokemonStrategist:
         if not self.global_map.current:
             return "(none)"
         self.global_map.mark_explored(self.start_episode + self._episodes_run)
-        local = (cell_kinds(self._identified, self.global_map.ledge_patterns, self.global_map.walk_patterns,
-                            self._screen_people(), self.global_map.left_ledge_patterns,
-                            self._local_blocked_cells(), global_map=self.global_map)
-                 if self._identified else None)
+        local = self._local_cell_kinds()
         seg_blocked_moves = self._current_segment_blocked_moves()
         lines = list(door_lines(self.global_map, local, blocked_moves=seg_blocked_moves))
         exp = explore_text(self.global_map, local, blocked_moves=seg_blocked_moves)
@@ -4569,16 +4099,6 @@ class PokemonStrategist:
         else:
             self.notepad.update(notes, episode_number=n)
 
-    def _absorb_notepad(self, closed: List[Tuple[Tuple[str, ...], str]], n: int) -> None:
-        if self.notepad.text.strip():
-            prompt = (self._fill(P.NOTEPAD_EXTRACT_PROMPT)
-                      .replace("[CLOSED]", "\n".join(f"- {goal_path_text(path)} [{status}]" for path, status in closed))
-                      .replace("[MAX_FACTS]", str(self.MAX_FACTS)))
-            facts = ask(self._vlm_caller("notepad_extract"), prompt, _parse_facts, "Notepad extraction",
-                        self.MAX_EXTRACT_ATTEMPTS, self._parameters)
-            self._remember_all(facts or [], n)
-        self.notepad.clear(episode_number=n)
-
     def save_all(self, episode_number: int) -> None:
         self.party.touch(episode_number)
         artifacts = [self.tiles, self.goals, self.knowledge, self.notepad, self.guide, self.global_map, self.party]
@@ -4667,22 +4187,14 @@ class PokemonStrategist:
             if unsuccessful_for <= 0 or unsuccessful_for % self._subgoal_every:
                 return
         self.global_map.clear_routes()
-        local = (cell_kinds(self._identified, self.global_map.ledge_patterns, self.global_map.walk_patterns,
-                            self._screen_people(), self.global_map.left_ledge_patterns,
-                            self._local_blocked_cells(), global_map=self.global_map)
-                 if self._identified else None)
-        seg_blocked = self._current_segment_blocked_moves()
+        local = self._local_cell_kinds()
         create_subgoals(self.goals, self.knowledge, self._current_place(),
-                        explore_text(self.global_map, local, blocked_moves=seg_blocked),
+                        explore_text(self.global_map, local, blocked_moves=self._current_segment_blocked_moves()),
                         self.notepad.text,
                         lambda request: navigate_map(self.global_map, request, self._vlm_caller, self._game,
                                                      self._parameters),
                         self._vlm_caller, self._game, n, unsuccessful_for, self._parameters,
-                        knowledge_block=self._knowledge_context_block(),
-                        global_map=self.global_map,
-                        local_kinds=local,
-                        blocked_moves=seg_blocked)
-        self._sync_excursion_goal(n)
+                        knowledge_block=self._knowledge_context_block())
 
     def _run_episode(self, n: int) -> EpisodeRecord:
         calls_from = len(self.report.event_log)
@@ -4738,7 +4250,6 @@ class PokemonStrategist:
         record.status = str(result.get("status", "unknown"))
         self.report.event_log.append(report)
         record_so_far()
-        new_blocked_moves = False
         for b_place, by_dir in (getattr(supervisor, "_blocked_moves", None) or {}).items():
             dst_by_dir = self._blocked_moves.setdefault(b_place, {})
             for b_dir, notes in by_dir.items():
@@ -4746,10 +4257,7 @@ class PokemonStrategist:
                 for note in notes:
                     if note not in dst_list:
                         dst_list.append(note)
-                        new_blocked_moves = True
         if report is not None and report.narrative:
-            if extract_blocked_moves_from_narrative(report.narrative, end_pos=self.global_map.pos):
-                new_blocked_moves = True
             self._ingest_narrative_blocked_moves(
                 report.narrative,
                 segment=self.global_map.segment,
@@ -4757,7 +4265,7 @@ class PokemonStrategist:
             )
         # Let a mid-door-warp black screen or active cutscene clear, so the next task starts from the new place.
         settle_screen(env)
-        named_new_segment = self._name_segments(report, n, step_from=step_from)
+        self._name_segments(report, n, step_from=step_from)
         self._read_conversations()
         new_warps = [w for w in self.global_map.warps if w[0] > step_from]
         events = record_events(

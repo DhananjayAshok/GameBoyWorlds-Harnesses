@@ -91,9 +91,6 @@ class StrategyGuide(StrategistArtifact):
     def rules_for(self, trigger: str) -> List[GuideRule]:
         return [r for r in self.rules if r.trigger == trigger]
 
-    def times_fired(self, rule_id: int) -> int:
-        return sum(rule_id in event.rules for event in self.events)
-
     def missing_seeds(self, seeds: Sequence[Dict[str, str]]) -> List[Dict[str, str]]:
         have = {(r.trigger, r.text) for r in self.rules + self.removed if r.source == "seed"}
         return [s for s in seeds if (s["trigger"], s["rule"].strip()) not in have]
@@ -165,17 +162,6 @@ class StrategyGuide(StrategistArtifact):
                         out.insert(0, ev)
                     break
         return out
-
-    def active_event(self, gmap: GlobalMap, episode: int,
-                     goal_completed_since_entry: bool = False,
-                     party_needs_town_heal: bool = True) -> Optional[GuideEvent]:
-        events = self.active_events(
-            gmap,
-            episode,
-            goal_completed_since_entry=goal_completed_since_entry,
-            party_needs_town_heal=party_needs_town_heal,
-        )
-        return events[0] if events else None
 
     @update
     def mark_goal_completed(self, gmap: GlobalMap) -> bool:

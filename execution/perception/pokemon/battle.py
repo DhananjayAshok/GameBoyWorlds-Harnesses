@@ -1,4 +1,3 @@
-import ast
 import re
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -687,18 +686,6 @@ def is_cutscene_frame_changing(
     )
     return changing
 
-
-def is_screen_wide_cutscene_change(
-    earlier: np.ndarray,
-    later: np.ndarray,
-    ignore_player_box: bool = False,
-    seen_frames: Optional[List[np.ndarray]] = None,
-) -> bool:
-    """Return True if a screen-wide palette flash, battle wipe, or camera scroll occurred between frames."""
-    _, screen_wide = _evaluate_cutscene_frame_change(
-        earlier, later, ignore_player_box=ignore_player_box, seen_frames=seen_frames
-    )
-    return screen_wide
 
 def is_camera_scroll_change(earlier: np.ndarray, later: np.ndarray) -> bool:
     """Return True if a screen-wide change is a rigid 1D camera scroll rather than a palette flash or battle wipe."""
@@ -3276,23 +3263,6 @@ def is_overworld_nickname_confirmation_prompt(frame: np.ndarray) -> bool:
     )
 
 
-def classify_overworld_modal_frame(frame: Optional[np.ndarray]) -> Optional[str]:
-    """Classify an overworld modal/dialogue screen into a canonical kind, or None when no modal overlay is open."""
-    if frame is None or not hasattr(frame, "shape") or frame.ndim < 2:
-        return None
-    if is_pokedex_or_fullscreen_card_screen(frame) and not has_menu_cursor(frame):
-        return "fullscreen_card"
-    if is_overworld_confirmation_subbox(frame):
-        return "confirmation_subbox"
-    if has_top_dialogue_box(frame) and not has_menu_cursor(frame):
-        return "top_box_dialogue"
-    if has_modal_preview_box(frame) and not has_menu_cursor(frame):
-        return "modal_preview"
-    if has_bottom_dialogue_box(frame) and not is_battle_screen(frame):
-        return "bottom_dialogue"
-    return None
-
-
 def is_bottom_dialogue_text_changing(earlier: Optional[np.ndarray], later: Optional[np.ndarray]) -> bool:
     """Return True if the text ink region inside the bottom dialogue box (excluding the right-hand blinking prompt arrow) changed between two frames."""
     if earlier is None or later is None:
@@ -3389,33 +3359,3 @@ def read_field_move_rejection_dialogue(frame: np.ndarray) -> Optional[str]:
             return "There isn't anything to CUT!"
         return combined
     return None
-
-
-def verify_battle_dag(module_source: Optional[str] = None) -> None:
-    """Verify that battle.py defines all screen-state and UI predicates in a strict bottom-up acyclic DAG."""
-    if module_source is None:
-        with open(__file__, encoding="utf-8") as f:
-            module_source = f.read()
-    mod_tree = ast.parse(module_source)
-    defined_funcs: List[str] = []
-    func_index: Dict[str, int] = {}
-    func_nodes: Dict[str, ast.FunctionDef] = {}
-    for node in mod_tree.body:
-        if isinstance(node, ast.FunctionDef):
-            func_index[node.name] = len(defined_funcs)
-            defined_funcs.append(node.name)
-            func_nodes[node.name] = node
-    for caller_idx, caller_name in enumerate(defined_funcs):
-        if caller_name == "verify_battle_dag":
-            continue
-        node = func_nodes[caller_name]
-        for child in ast.walk(node):
-            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
-                callee_name = child.func.id
-                if callee_name in func_index:
-                    callee_idx = func_index[callee_name]
-                    if callee_idx >= caller_idx:
-                        raise AssertionError(
-                            f"Non-bottom-up or cyclic call in battle.py: {caller_name} (#{caller_idx}) "
-                            f"calls {callee_name} (#{callee_idx})"
-                        )

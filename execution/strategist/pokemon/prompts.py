@@ -66,77 +66,6 @@ Facts:
 - <fact>
 [STOP]"""
 
-KNOWLEDGE_HEADER = """You are playing [GAME] and keep a database of what you know, organised as a tree of topics. Here is some knowledge you wish to remember:
-[KNOWLEDGE]
-"""
-
-KNOWLEDGE_NAVIGATE_PROMPT = KNOWLEDGE_HEADER + """
-You may already have this in your database. First, navigate to the place where it is best stored.
-
-You are at: [PATH]
-[DESCRIPTION]
-
-The entries under it:
-[CHILDREN]
-
-Choose the entry this knowledge belongs in, or NEW if none of them fit and it needs a new entry here.
-
-Respond in exactly this format:
-Reasoning: <which entry fits and why>
-Choice: <the number of an entry, or NEW>
-[STOP]"""
-
-KNOWLEDGE_LEAF_PROMPT = KNOWLEDGE_HEADER + """
-The closest entry in your database is:
-[PATH]
-[DESCRIPTION]
-
-Decide what to do with it:
-KNOWN: the entry already says this. Nothing changes.
-UPDATE: the entry is about the same thing but is missing this knowledge or gets it wrong. Rewrite its description so it includes the new knowledge and keeps everything still true.
-NEW: the knowledge is about something else. It gets its own entry next to this one.
-
-Respond in exactly this format:
-Reasoning: <how the knowledge compares to the entry>
-Choice: <KNOWN, UPDATE or NEW>
-New Description: <the full rewritten description if UPDATE, otherwise None>
-[STOP]"""
-
-KNOWLEDGE_CREATE_PROMPT = KNOWLEDGE_HEADER + """
-It will be stored under: [PATH]
-[DESCRIPTION]
-
-The entries already there:
-[SIBLINGS]
-
-Write the new entry. If it belongs directly under [LAST], write None for both parent lines. If it is the first of a group of related entries that deserves its own heading, give that heading as the parent and the entry will go under it.
-
-No title may repeat one of the entries already there.
-
-Respond in exactly this format:
-Reasoning: <what the knowledge is and where it fits>
-Parent Title: <a short heading, or None>
-Parent Description: <one sentence on what the heading covers, or None>
-Entry Title: <a short title>
-Entry Description: <the knowledge itself, distilled to what is worth remembering>
-[STOP]"""
-
-KNOWLEDGE_RECALL_PROMPT = """You are playing [GAME] and keep a database of what you know, organised as a tree of topics. You want to recall what you know about:
-[QUERY]
-
-You are at: [PATH]
-[DESCRIPTION]
-
-The entries under it:
-[CHILDREN]
-
-Choose up to [MAX_BRANCHES] entries that are most likely to hold something relevant, or NOT FOUND if none of them could.
-
-Respond in exactly this format:
-Reasoning: <which entries could be relevant and why>
-Choice: <the numbers of at most [MAX_BRANCHES] relevant entries, separated by commas, or NOT FOUND>
-[STOP]"""
-
 KNOWLEDGE_BATCH_UPDATE_PROMPT = """You are playing [GAME] and keep a database of what you know, organised as a tree of topics.
 
 Your database right now:
@@ -473,23 +402,4 @@ Change: ADD | <trigger> | <the rule, one sentence>
 Change: EDIT | <number of one of your rules> | <the rewritten rule>
 Change: REMOVE | <number of one of your rules>
 (at most [MAX_CHANGES] `Change:` lines, or instead the single line `Change: NONE`)
-[STOP]"""
-
-NOTEPAD_EXTRACT_PROMPT = """You are playing [GAME] and are the strategist. You have just finished with these goals:
-[CLOSED]
-
-This is your notepad of working thoughts from pursuing them. It is about to be cleared:
-[NOTEPAD]
-
-List the facts in the notepad that are worth remembering for the rest of the game, long after these goals: where places are and how they connect, what people said, what items and Pokemon were found or used, what worked, what failed and why. Leave out what only mattered for finishing these goals.
-
-Each fact is stored on its own, away from this notepad, so it must make sense without it: name the people, places and things it is about rather than saying "he", "there" or "it".
-
-Write at most [MAX_FACTS] facts, one per line. If nothing is worth remembering, write None.
-
-Keep `Reasoning:` concise (at most 2-3 sentences). Respond in exactly this format:
-Reasoning: <in 2-3 concise sentences, what in the notepad will still matter later>
-Facts:
-- <fact>
-- <fact>
 [STOP]"""

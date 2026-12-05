@@ -20,20 +20,16 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  OVERWORLD_SETTLE_REGIME_CAMERA_SCROLL,
                                                  OVERWORLD_SETTLE_REGIME_OVERLAY_OR_FADE,
                                                  OVERWORLD_SETTLE_REGIME_SCRIPTED_SPRITE_WALK,
-                                                 OVERWORLD_SETTLE_REGIME_STATIC_OR_AMBIENT,
                                                  classify_overworld_settle_tick,
-                                                 is_camera_scroll_change,
                                                  is_centered_stage_cutscene_screen,
                                                  is_cutscene_frame_changing,
                                                  is_missing_overworld_player_sprite,
-                                                 is_screen_wide_cutscene_change,
                                                  is_sprite_bbox_at_screen_edge,
                                                  is_vertical_screen_shake,
                                                  is_bottom_dialogue_text_changing,
                                                  is_empty_battle_bag_menu, is_evolution_screen,
                                                  is_false_overworld_menu_state,
                                                  is_gen1_item_list_screen, is_move_selection_screen,
-                                                 classify_overworld_modal_frame,
                                                  is_no_pp_dialogue_frame, is_overworld_confirmation_subbox,
                                                  is_overworld_menu_or_ui_screen,
                                                  is_overworld_nickname_confirmation_prompt,
@@ -48,7 +44,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_tm_hm_pack_pocket, is_tm_hm_startup_dialogue_frame,
                                                  healing_item_restore_amount,
                                                  is_healing_item_name, is_item_use_subbox_screen,
-                                                 is_party_boost_item_name, is_party_consumable_item_name,
+                                                 is_party_consumable_item_name,
                                                  is_revive_item_name,
                                                  is_status_heal_item_for_status,
                                                  is_status_heal_item_name,
@@ -83,6 +79,7 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  read_shop_money,
                                                  read_start_menu_options,
                                                  read_tm_hm_pocket_rows)
+from execution.perception.pokemon.screen import screen_of
 from execution.perception.pokemon.navigation import (BLOCKED, DIRECTIONS, LEDGE, LEDGE_LEFT, WALKABLE,
                                                      _is_npc_target_cell, approach_cells,
                                                      boundary_exit_direction, cell_kinds, compress_path,
@@ -240,6 +237,23 @@ def is_overworld_trade_offer_dialogue(frame: Optional[np.ndarray]) -> Tuple[bool
     return False, None
 
 
+CONSEQUENTIAL_PROMPT = re.compile(
+    r"\b(?:save|saving|overwrite|buy|purchase|pay|sell|toss|throw\s+away|release|forget|delete|erase|abandon|"
+    r"give\s+up|stop\s+(?:learning|trying)|quit|deposit|withdraw)\b|[¥$]\s*\d|\d+\s*(?:yen|coins?)\b",
+    re.IGNORECASE)
+
+
+def is_consequential_confirmation_prompt(frame: Optional[np.ndarray], *context: Optional[str]) -> bool:
+    if frame is None or not has_bottom_dialogue_box(frame):
+        return False
+    l1, l2 = read_dialogue_box_lines(frame, tx_start=1, tx_end=18)
+    found = CONSEQUENTIAL_PROMPT.findall(f"{l1} {l2}")
+    if not found:
+        return False
+    asked_for = " ".join(str(part) for part in context if part).lower()
+    return not any(word.lower() in asked_for for word in found)
+
+
 def should_decline_overworld_confirmation_prompt(
     frame: Optional[np.ndarray],
     *,
@@ -346,6 +360,35 @@ INTERACT_MODAL_MAX_PRESSES = 8
 MAX_INTERACT_DIALOGUE_STEPS = 10
 
 
+def has_dialogue_overlay(frame: np.ndarray) -> bool:
+    screen = screen_of(frame)
+    return bool(screen.bottom_box or screen.modal_preview or screen.card
+                or (screen.top_box and not screen.menu_cursor))
+
+
+def _is_menu_settle_ready(frame: np.ndarray) -> bool:
+    screen = screen_of(frame)
+    return bool(screen.menu_cursor or screen.in_battle or screen.top_box or screen.card or screen.false_menu)
+
+
+def _extended_cutscene_wait(
+    current_max: int,
+    waited: int,
+    post_motion_wait: int,
+    saw_post_cutscene_fade: bool,
+    camera_scroll_ticks: int,
+) -> int:
+    hold_tail = (
+        post_motion_wait
+        if saw_post_cutscene_fade
+        else max(
+            post_motion_wait,
+            CUTSCENE_OFFSCREEN_BUFFER_WAIT if camera_scroll_ticks >= 12 else post_motion_wait,
+        )
+    )
+    return max(current_max, min(FREE_MAX_CUTSCENE_WAIT, waited + hold_tail + 2))
+
+
 def settle_overworld_menu_state(
     *,
     get_state_fn,
@@ -364,14 +407,7 @@ def settle_overworld_menu_state(
     post_motion_remaining = 0
     while state == AgentState.IN_MENU and not is_done_fn() and waited < max_cutscene_wait:
         frame = get_frame_fn()
-        ready = (
-            has_menu_cursor(frame)
-            or is_battle_screen(frame)
-            or (has_top_dialogue_box(frame) and not has_menu_cursor(frame))
-            or has_top_dialogue_box(frame)
-            or is_pokedex_or_fullscreen_card_screen(frame)
-            or is_false_overworld_menu_state(frame)
-        )
+        ready = _is_menu_settle_ready(frame)
         if (not require_waited_for_ready_check or waited > 0) and ready:
             break
         if waited >= min_wait and post_motion_remaining <= 0:
@@ -382,19 +418,16 @@ def settle_overworld_menu_state(
         state = get_state_fn()
         if state != AgentState.IN_MENU or is_done_fn():
             break
-        if (
-            has_menu_cursor(after_frame)
-            or is_battle_screen(after_frame)
-            or has_top_dialogue_box(after_frame)
-            or is_pokedex_or_fullscreen_card_screen(after_frame)
-            or is_false_overworld_menu_state(after_frame)
-        ):
+        if _is_menu_settle_ready(after_frame):
             break
         if is_cutscene_frame_changing(before_frame, after_frame):
             post_motion_remaining = post_motion_wait
         elif post_motion_remaining > 0:
             post_motion_remaining -= 1
     return state
+
+
+STATIC_BOX_WAITS = 3
 
 
 def settle_overworld_free_roam(
@@ -445,6 +478,7 @@ def settle_overworld_free_roam(
     active_scripted_walk_ticks = 0
     saw_post_cutscene_fade = False
     static_stage_waits = 0
+    static_box_waits = 0
     static_missing_player_waits = 0
     static_ticks_since_event = 0
     scripted_walk_completed = False
@@ -453,17 +487,9 @@ def settle_overworld_free_roam(
     seen_frames: List[np.ndarray] = []
     effective_max_cutscene_wait = max_cutscene_wait
 
-    def _is_overlay(fr) -> bool:
-        return (
-            has_bottom_dialogue_box(fr)
-            or has_modal_preview_box(fr)
-            or is_pokedex_or_fullscreen_card_screen(fr)
-            or (has_top_dialogue_box(fr) and not has_menu_cursor(fr))
-        )
-
     while state == AgentState.FREE_ROAM and not is_done_fn() and waited < effective_max_cutscene_wait:
         frame = get_frame_fn()
-        if stop_on_overlay and (is_battle_screen(frame) or (waited > 0 and _is_overlay(frame))):
+        if stop_on_overlay and (is_battle_screen(frame) or (waited > 0 and has_dialogue_overlay(frame))):
             break
         fade_open = is_blank_or_fade_frame(frame)
         if fade_open:
@@ -520,8 +546,14 @@ def settle_overworld_free_roam(
                 state = AgentState.FREE_ROAM
         if state != AgentState.FREE_ROAM or is_done_fn():
             break
-        if stop_on_overlay and (_is_overlay(after_frame) or is_battle_screen(after_frame)):
+        if stop_on_overlay and (has_dialogue_overlay(after_frame) or is_battle_screen(after_frame)):
             break
+        if has_dialogue_overlay(after_frame) and is_same_battle_frame(before_frame, after_frame):
+            static_box_waits += 1
+            if static_box_waits >= STATIC_BOX_WAITS:
+                break
+        else:
+            static_box_waits = 0
 
         tick = classify_overworld_settle_tick(
             before_frame,
@@ -588,18 +620,9 @@ def settle_overworld_free_roam(
                     or saw_overlay_or_fade
                     or saw_emote_or_dialogue
                 ):
-                    hold_tail = (
-                        post_motion_wait
-                        if saw_post_cutscene_fade
-                        else max(
-                            post_motion_wait,
-                            CUTSCENE_OFFSCREEN_BUFFER_WAIT if active_camera_scroll_ticks >= 12 else post_motion_wait,
-                        )
-                    )
-                    effective_max_cutscene_wait = max(
-                        effective_max_cutscene_wait,
-                        min(FREE_MAX_CUTSCENE_WAIT, waited + hold_tail + 2),
-                    )
+                    effective_max_cutscene_wait = _extended_cutscene_wait(
+                        effective_max_cutscene_wait, waited, post_motion_wait,
+                        saw_post_cutscene_fade, active_camera_scroll_ticks)
                 if saw_fade and has_bottom_location_banner(after_frame):
                     post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
                 elif saw_post_cutscene_fade or (tick.missing_before and not tick.missing_after):
@@ -619,18 +642,9 @@ def settle_overworld_free_roam(
             scripted_walk_completed = False
             tracked_sprite_bbox = None
             if not pure_move_settle:
-                hold_tail = (
-                    post_motion_wait
-                    if saw_post_cutscene_fade
-                    else max(
-                        post_motion_wait,
-                        CUTSCENE_OFFSCREEN_BUFFER_WAIT if active_camera_scroll_ticks >= 12 else post_motion_wait,
-                    )
-                )
-                effective_max_cutscene_wait = max(
-                    effective_max_cutscene_wait,
-                    min(FREE_MAX_CUTSCENE_WAIT, waited + hold_tail + 2),
-                )
+                effective_max_cutscene_wait = _extended_cutscene_wait(
+                    effective_max_cutscene_wait, waited, post_motion_wait,
+                    saw_post_cutscene_fade, active_camera_scroll_ticks)
             if saw_fade and has_bottom_location_banner(after_frame):
                 post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
             elif active_camera_scroll_ticks >= 12 and not saw_post_cutscene_fade:
@@ -703,6 +717,52 @@ def settle_overworld_free_roam(
             pass
     return state, waited, saw_activity
 
+def _wait_then_press_menu_opening_dialogue(executor, step_wait_fn, keep_record_fn) -> Tuple[bool, bool]:
+    progressed = False
+    stable_waits = 0
+    for _ in range(12):
+        if (executor._agent_state() != AgentState.IN_DIALOGUE
+                or executor._last_terminated or executor._last_truncated):
+            break
+        cur_frame = executor._current_frame()
+        if has_menu_cursor(cur_frame) or is_shop_main_menu_screen(cur_frame):
+            break
+        w_before, w_after = step_wait_fn()
+        if not is_same_battle_frame(w_before, w_after):
+            progressed = True
+        if executor._last_terminated or executor._last_truncated:
+            return progressed, True
+        if (
+            executor._agent_state() != AgentState.IN_DIALOGUE
+            or has_menu_cursor(w_after)
+            or is_shop_main_menu_screen(w_after)
+        ):
+            break
+        l1, l2 = read_dialogue_box_lines(w_after)
+        if (
+            is_bottom_dialogue_text_changing(w_before, w_after)
+            or not is_same_battle_frame(w_before, w_after)
+            or (not l1 and not l2)
+        ):
+            stable_waits = 0
+        else:
+            stable_waits += 1
+            if stable_waits >= 2:
+                break
+    if (
+        executor._agent_state() == AgentState.IN_DIALOGUE
+        and not (executor._last_terminated or executor._last_truncated)
+        and not has_menu_cursor(executor._current_frame())
+        and not is_shop_main_menu_screen(executor._current_frame())
+    ):
+        btn_record = executor._take_action_string("button(a)")
+        if btn_record is not None:
+            keep_record_fn(btn_record)
+            if btn_record.frame_changed or not is_same_battle_frame(btn_record.frame_before, btn_record.frame_after):
+                progressed = True
+    return progressed, False
+
+
 class InteractionExecutor(PolicyExecutor):
     CARDINAL_DIRECTIONS = {cell: name for name, cell in CheckInteractionAction.cardinals.items()}
     MAX_ALIGN_STEPS = 14
@@ -746,11 +806,31 @@ class InteractionExecutor(PolicyExecutor):
         return self._get_state()["core"]["current_frame"]
 
     def _has_interaction_overlay(self, frame=None) -> bool:
-        frame = self._current_frame() if frame is None else frame
-        return (has_bottom_dialogue_box(frame)
-                or has_modal_preview_box(frame)
-                or is_pokedex_or_fullscreen_card_screen(frame)
-                or (has_top_dialogue_box(frame) and not has_menu_cursor(frame)))
+        return has_dialogue_overlay(self._current_frame() if frame is None else frame)
+
+    def _live_people(self):
+        if callable(self.people_fn):
+            try:
+                return self.people_fn()
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
+    def _people_map_and_kinds(self):
+        people = self._live_people()
+        gmap = getattr(self._env, "_map", None)
+        kinds = self.cell_kinds
+        if kinds is None and self.identified is not None:
+            kinds = cell_kinds(
+                self.identified,
+                getattr(self._env, "ledge_patterns", None),
+                getattr(self._env, "walk_patterns", None),
+                people,
+                getattr(self._env, "left_ledge_patterns", None),
+                getattr(self._env, "blocked_cells", None),
+                global_map=gmap,
+            )
+        return people, gmap, kinds
 
     def _step_wait_record(
         self,
@@ -814,38 +894,12 @@ class InteractionExecutor(PolicyExecutor):
         adj_dir = getattr(self, "_last_interact_direction", None) or getattr(self._env, "facing", None)
         if adj_dir in DIRECTIONS:
             dx, dy = DIRECTIONS[adj_dir]
-            people = None
-            if callable(self.people_fn):
-                try:
-                    people = self.people_fn()
-                except Exception:  # noqa: BLE001
-                    people = None
+            people = self._live_people()
             for dist in (1, 2):
                 cell = (dx * dist, dy * dist)
                 if _is_npc_target_cell(cell, self.identified, people):
                     return True
         return False
-
-    def _combined_task_context(self) -> str:
-        return " ".join(
-            part.strip()
-            for part in (self._task, self._subgoal, self._episode_task, self._guidance)
-            if part and str(part).strip()
-        )
-
-    def _task_allows_affirmative_confirmation(self, frame: Optional[np.ndarray] = None) -> bool:
-        raw_local = " ".join(part for part in (self._task, self._subgoal) if part)
-        if re.search(
-            r"\b(?:select\s+no|choose\s+no|say\s+no|decline|refuse|cancel)\b",
-            raw_local,
-            re.IGNORECASE,
-        ):
-            return False
-        return not self._should_decline_interaction_prompt(frame)
-
-    def _is_trade_offer_dialogue(self, frame: Optional[np.ndarray] = None) -> Tuple[bool, Optional[str]]:
-        fr = self._current_frame() if frame is None else frame
-        return is_overworld_trade_offer_dialogue(fr)
 
     def _should_decline_interaction_prompt(self, frame: Optional[np.ndarray] = None) -> bool:
         fr = self._current_frame() if frame is None else frame
@@ -967,6 +1021,9 @@ class InteractionExecutor(PolicyExecutor):
             return self._dismiss_unrequested_interaction_menu(records)
         top_opt, _, selected_opt = subbox_state
         should_decline = self._should_decline_interaction_prompt(frame)
+        if not should_decline and is_consequential_confirmation_prompt(
+                frame, getattr(self, "_task", None), getattr(self, "_subgoal", None)):
+            return state
         if should_decline:
             act_rec = self._take_action(MenuAction, menu_action="back")
             records.append(act_rec)
@@ -1064,47 +1121,10 @@ class InteractionExecutor(PolicyExecutor):
         return self._agent_state()
 
     def _advance_menu_opening_dialogue_step(self, records: List[EnvironmentStepRecord]) -> bool:
-        progressed = False
-        stable_waits = 0
-        for _ in range(12):
-            if self._agent_state() != AgentState.IN_DIALOGUE or self._last_terminated or self._last_truncated:
-                break
-            cur_frame = self._current_frame()
-            if has_menu_cursor(cur_frame) or is_shop_main_menu_screen(cur_frame):
-                break
-            w_before, w_after = self._step_wait_record(records)
-            if not is_same_battle_frame(w_before, w_after):
-                progressed = True
-            if self._last_terminated or self._last_truncated:
-                return True
-            if (
-                self._agent_state() != AgentState.IN_DIALOGUE
-                or has_menu_cursor(w_after)
-                or is_shop_main_menu_screen(w_after)
-            ):
-                break
-            l1, l2 = read_dialogue_box_lines(w_after)
-            if (
-                is_bottom_dialogue_text_changing(w_before, w_after)
-                or not is_same_battle_frame(w_before, w_after)
-                or (not l1 and not l2)
-            ):
-                stable_waits = 0
-            else:
-                stable_waits += 1
-                if stable_waits >= 2:
-                    break
-        if (
-            self._agent_state() == AgentState.IN_DIALOGUE
-            and not (self._last_terminated or self._last_truncated)
-            and not has_menu_cursor(self._current_frame())
-            and not is_shop_main_menu_screen(self._current_frame())
-        ):
-            btn_record = self._take_action_string("button(a)")
-            if btn_record is not None:
-                records.append(btn_record)
-                if btn_record.frame_changed or not is_same_battle_frame(btn_record.frame_before, btn_record.frame_after):
-                    progressed = True
+        progressed, ended = _wait_then_press_menu_opening_dialogue(
+            self, lambda: self._step_wait_record(records), records.append)
+        if ended:
+            return True
         if not (self._last_terminated or self._last_truncated):
             self._settle_after_interaction_dialogue_step(records)
         return progressed
@@ -1219,24 +1239,7 @@ class InteractionExecutor(PolicyExecutor):
         allowed_facings: Optional[set] = None,
         preferred_stand_cell: Optional[Tuple[int, int]] = None,
     ) -> Optional[str]:
-        people = None
-        if callable(self.people_fn):
-            try:
-                people = self.people_fn()
-            except Exception:  # noqa: BLE001
-                people = None
-        gmap = getattr(self._env, "_map", None)
-        kinds = self.cell_kinds
-        if kinds is None and self.identified is not None:
-            kinds = cell_kinds(
-                self.identified,
-                getattr(self._env, "ledge_patterns", None),
-                getattr(self._env, "walk_patterns", None),
-                people,
-                getattr(self._env, "left_ledge_patterns", None),
-                getattr(self._env, "blocked_cells", None),
-                global_map=gmap,
-            )
+        people, gmap, kinds = self._people_map_and_kinds()
         if not kinds:
             return None
         if is_bottom_edge_overhang_only_cell(target_cell, identified=self.identified, global_map=gmap):
@@ -1416,12 +1419,7 @@ class InteractionExecutor(PolicyExecutor):
                     refresh_npcs(frame, self.identified, free=True)
                 except Exception:  # noqa: BLE001
                     pass
-        people = None
-        if callable(self.people_fn):
-            try:
-                people = self.people_fn()
-            except Exception:  # noqa: BLE001
-                people = None
+        people = self._live_people()
         if self.identified is not None:
             self.cell_kinds = cell_kinds(
                 self.identified,
@@ -1587,6 +1585,75 @@ class InteractionExecutor(PolicyExecutor):
             return None, None
         return align_dir, adj_npc
 
+    def _stopped_by_interruption(self, records: List[EnvironmentStepRecord]) -> bool:
+        if self._last_terminated or self._last_truncated:
+            return True
+        if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
+            if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
+                self._advance_interaction_overlay(records)
+            if self._agent_state() == AgentState.IN_MENU:
+                self._settle_interaction_menu_state(records)
+            if self._agent_state() == AgentState.IN_DIALOGUE:
+                self._clear_interaction_dialogue(records)
+            return True
+        return False
+
+    def _stopped_by_state_change(self, records: List[EnvironmentStepRecord]) -> bool:
+        if self._last_terminated or self._last_truncated:
+            return True
+        if self._agent_state() != AgentState.FREE_ROAM:
+            if self._agent_state() == AgentState.IN_DIALOGUE:
+                self._clear_interaction_dialogue(records)
+            return True
+        return False
+
+    def _redirect_after_walkable_step(
+        self,
+        direction: Optional[str],
+        target_cell: Optional[Tuple[int, int]],
+        allowed_facings: Optional[set],
+        records: List[EnvironmentStepRecord],
+    ) -> Tuple[Optional[int], Optional[str], Optional[Tuple[int, int]]]:
+        rec_dir, rec_cell = self._recover_direction_after_walkable_step(
+            allowed_facings, records=records, stepped_direction=direction
+        )
+        if self._stopped_by_interruption(records):
+            return self._finish(records), direction, target_cell
+        if rec_dir is not None:
+            direction = rec_dir
+            target_cell = rec_cell
+            if getattr(self._env, "facing", None) != direction:
+                pre_taken2 = self._pre_turn_align(direction, records)
+                if self._stopped_by_state_change(records):
+                    return self._finish(records), direction, target_cell
+                if pre_taken2:
+                    rec_dir = None
+        if rec_dir is None:
+            found_cells_str = (
+                (self.check_result or {}).get("found_cells_str")
+                or coords_to_string([target_cell] if target_cell is not None else [])
+            )
+            code = self._fail("target_cell_walkable",
+                              f"Pressed {direction} to face the target at {found_cells_str}, "
+                              "but the player walked onto that cell instead, so nothing is there")
+            return code, direction, target_cell
+        return None, direction, target_cell
+
+    def _resolve_overlay_after_interact(
+        self,
+        records: List[EnvironmentStepRecord],
+        state: AgentState,
+    ) -> Tuple[AgentState, bool]:
+        saw_overlay = any(self._has_interaction_overlay(r.frame_after) for r in records)
+        if state == AgentState.FREE_ROAM and self._has_interaction_overlay():
+            saw_overlay = True
+            state = self._advance_interaction_overlay(records)
+            if self._last_terminated or self._last_truncated:
+                return state, saw_overlay
+        if state == AgentState.IN_MENU and not (self._last_terminated or self._last_truncated):
+            state = self._settle_interaction_menu_state(records)
+        return state, saw_overlay
+
     def _execute(self) -> int:
         self._last_terminated = False
         self._last_truncated = False
@@ -1595,24 +1662,7 @@ class InteractionExecutor(PolicyExecutor):
             return self._fail("not_free_roam")
 
         records = []
-        people = None
-        if callable(self.people_fn):
-            try:
-                people = self.people_fn()
-            except Exception:  # noqa: BLE001
-                people = None
-        gmap = getattr(self._env, "_map", None)
-        kinds = self.cell_kinds
-        if kinds is None and self.identified is not None:
-            kinds = cell_kinds(
-                self.identified,
-                getattr(self._env, "ledge_patterns", None),
-                getattr(self._env, "walk_patterns", None),
-                people,
-                getattr(self._env, "left_ledge_patterns", None),
-                getattr(self._env, "blocked_cells", None),
-                global_map=gmap,
-            )
+        people, gmap, kinds = self._people_map_and_kinds()
         target_cell, allowed_facings, preferred_stand_cell = resolve_interaction_target_and_constraints(
             self._task,
             kinds=kinds,
@@ -1637,15 +1687,7 @@ class InteractionExecutor(PolicyExecutor):
                 allowed_facings=allowed_facings,
                 preferred_stand_cell=preferred_stand_cell,
             )
-            if self._last_terminated or self._last_truncated:
-                return self._finish(records)
-            if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
-                if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
-                    self._advance_interaction_overlay(records)
-                if self._agent_state() == AgentState.IN_MENU:
-                    self._settle_interaction_menu_state(records)
-                if self._agent_state() == AgentState.IN_DIALOGUE:
-                    self._clear_interaction_dialogue(records)
+            if self._stopped_by_interruption(records):
                 return self._finish(records)
             if records:
                 target_cell, direction, info, kinds, people = self._update_target_and_realign_after_walk(
@@ -1656,15 +1698,7 @@ class InteractionExecutor(PolicyExecutor):
                     allowed_facings=allowed_facings,
                     preferred_stand_cell=preferred_stand_cell,
                 )
-                if self._last_terminated or self._last_truncated:
-                    return self._finish(records)
-                if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
-                    if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
-                        self._advance_interaction_overlay(records)
-                    if self._agent_state() == AgentState.IN_MENU:
-                        self._settle_interaction_menu_state(records)
-                    if self._agent_state() == AgentState.IN_DIALOGUE:
-                        self._clear_interaction_dialogue(records)
+                if self._stopped_by_interruption(records):
                     return self._finish(records)
 
         if direction is None:
@@ -1707,15 +1741,7 @@ class InteractionExecutor(PolicyExecutor):
                         allowed_facings=allowed_facings,
                         preferred_stand_cell=preferred_stand_cell,
                     )
-                    if self._last_terminated or self._last_truncated:
-                        return self._finish(records)
-                    if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
-                        if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
-                            self._advance_interaction_overlay(records)
-                        if self._agent_state() == AgentState.IN_MENU:
-                            self._settle_interaction_menu_state(records)
-                        if self._agent_state() == AgentState.IN_DIALOGUE:
-                            self._clear_interaction_dialogue(records)
+                    if self._stopped_by_interruption(records):
                         return self._finish(records)
                     if len(records) > rec_before:
                         target_cell, direction, info, kinds, people = self._update_target_and_realign_after_walk(
@@ -1726,15 +1752,7 @@ class InteractionExecutor(PolicyExecutor):
                             allowed_facings=allowed_facings,
                             preferred_stand_cell=preferred_stand_cell,
                         )
-                        if self._last_terminated or self._last_truncated:
-                            return self._finish(records)
-                        if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
-                            if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
-                                self._advance_interaction_overlay(records)
-                            if self._agent_state() == AgentState.IN_MENU:
-                                self._settle_interaction_menu_state(records)
-                            if self._agent_state() == AgentState.IN_DIALOGUE:
-                                self._clear_interaction_dialogue(records)
+                        if self._stopped_by_interruption(records):
                             return self._finish(records)
                 if direction is None:
                     return self._fail("target_only_diagonal",
@@ -1759,97 +1777,32 @@ class InteractionExecutor(PolicyExecutor):
                 and target_cell not in CheckInteractionAction.counter_cardinals.values()
             ):
                 pre_taken = self._pre_turn_align(direction, records)
-                if self._last_terminated or self._last_truncated:
-                    return self._finish(records)
-                if self._agent_state() != AgentState.FREE_ROAM:
-                    if self._agent_state() == AgentState.IN_DIALOGUE:
-                        self._clear_interaction_dialogue(records)
+                if self._stopped_by_state_change(records):
                     return self._finish(records)
                 if pre_taken:
-                    rec_dir, rec_cell = self._recover_direction_after_walkable_step(
-                        allowed_facings, records=records, stepped_direction=direction
+                    code, direction, target_cell = self._redirect_after_walkable_step(
+                        direction, target_cell, allowed_facings, records
                     )
-                    if self._last_terminated or self._last_truncated:
-                        return self._finish(records)
-                    if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
-                        if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
-                            self._advance_interaction_overlay(records)
-                        if self._agent_state() == AgentState.IN_MENU:
-                            self._settle_interaction_menu_state(records)
-                        if self._agent_state() == AgentState.IN_DIALOGUE:
-                            self._clear_interaction_dialogue(records)
-                        return self._finish(records)
-                    if rec_dir is not None:
-                        direction = rec_dir
-                        target_cell = rec_cell
-                        if getattr(self._env, "facing", None) != direction:
-                            pre_taken2 = self._pre_turn_align(direction, records)
-                            if self._last_terminated or self._last_truncated:
-                                return self._finish(records)
-                            if self._agent_state() != AgentState.FREE_ROAM:
-                                if self._agent_state() == AgentState.IN_DIALOGUE:
-                                    self._clear_interaction_dialogue(records)
-                                return self._finish(records)
-                            if pre_taken2:
-                                rec_dir = None
-                    if rec_dir is None:
-                        found_cells_str = (
-                            (self.check_result or {}).get("found_cells_str")
-                            or coords_to_string([target_cell] if target_cell is not None else [])
-                        )
-                        return self._fail("target_cell_walkable",
-                                          f"Pressed {direction} to face the target at {found_cells_str}, "
-                                          "but the player walked onto that cell instead, so nothing is there")
+                    if code is not None:
+                        return code
             else:
                 turn = self._take_action(MoveStepsAction, direction=direction, steps=1)
                 records.append(turn)
-                if self._last_terminated or self._last_truncated:
+                if self._stopped_by_state_change(records):
                     return self._finish(records)
-                if self._agent_state() != AgentState.FREE_ROAM:
-                    if self._agent_state() == AgentState.IN_DIALOGUE:
-                        self._clear_interaction_dialogue(records)
-                    return self._finish(records)
-                action_return = turn.transition_states[-1]["core"].get("action_return") or {}
+                action_return = (turn.transition_states[-1]["core"].get("action_return") or {}) \
+                    if turn.transition_states else {}
                 steps_taken = action_return.get("n_steps_taken", 0)
                 if steps_taken and not (
                     not aligned_walked
                     and steps_taken == 1
                     and target_cell in CheckInteractionAction.counter_cardinals.values()
                 ):
-                    rec_dir, rec_cell = self._recover_direction_after_walkable_step(
-                        allowed_facings, records=records, stepped_direction=direction
+                    code, direction, target_cell = self._redirect_after_walkable_step(
+                        direction, target_cell, allowed_facings, records
                     )
-                    if self._last_terminated or self._last_truncated:
-                        return self._finish(records)
-                    if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
-                        if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
-                            self._advance_interaction_overlay(records)
-                        if self._agent_state() == AgentState.IN_MENU:
-                            self._settle_interaction_menu_state(records)
-                        if self._agent_state() == AgentState.IN_DIALOGUE:
-                            self._clear_interaction_dialogue(records)
-                        return self._finish(records)
-                    if rec_dir is not None:
-                        direction = rec_dir
-                        target_cell = rec_cell
-                        if getattr(self._env, "facing", None) != direction:
-                            pre_taken2 = self._pre_turn_align(direction, records)
-                            if self._last_terminated or self._last_truncated:
-                                return self._finish(records)
-                            if self._agent_state() != AgentState.FREE_ROAM:
-                                if self._agent_state() == AgentState.IN_DIALOGUE:
-                                    self._clear_interaction_dialogue(records)
-                                return self._finish(records)
-                            if pre_taken2:
-                                rec_dir = None
-                    if rec_dir is None:
-                        found_cells_str = (
-                            (self.check_result or {}).get("found_cells_str")
-                            or coords_to_string([target_cell] if target_cell is not None else [])
-                        )
-                        return self._fail("target_cell_walkable",
-                                          f"Pressed {direction} to face the target at {found_cells_str}, "
-                                          "but the player walked onto that cell instead, so nothing is there")
+                    if code is not None:
+                        return code
 
         self._last_interact_direction = direction or getattr(self._env, "facing", None)
         interact = self._take_action(InteractAction)
@@ -1870,16 +1823,9 @@ class InteractionExecutor(PolicyExecutor):
             state = self._wait_for_interaction(records, ignore_localized_motion=adj_empty_after_a)
             if self._last_terminated or self._last_truncated:
                 return self._finish(records)
-        saw_overlay = any(self._has_interaction_overlay(r.frame_after) for r in records)
-        if state == AgentState.FREE_ROAM and self._has_interaction_overlay():
-            saw_overlay = True
-            state = self._advance_interaction_overlay(records)
-            if self._last_terminated or self._last_truncated:
-                return self._finish(records)
-        if state == AgentState.IN_MENU and not (self._last_terminated or self._last_truncated):
-            state = self._settle_interaction_menu_state(records)
-            if self._last_terminated or self._last_truncated:
-                return self._finish(records)
+        state, saw_overlay = self._resolve_overlay_after_interact(records, state)
+        if self._last_terminated or self._last_truncated:
+            return self._finish(records)
         if (
             interact.action_success != 1
             and state == AgentState.FREE_ROAM
@@ -1914,15 +1860,7 @@ class InteractionExecutor(PolicyExecutor):
                             records,
                             allowed_facings=allowed_facings,
                         )
-                        if self._last_terminated or self._last_truncated:
-                            return self._finish(records)
-                        if self._agent_state() != AgentState.FREE_ROAM or self._has_interaction_overlay():
-                            if self._agent_state() == AgentState.FREE_ROAM and self._has_interaction_overlay():
-                                self._advance_interaction_overlay(records)
-                            if self._agent_state() == AgentState.IN_MENU:
-                                self._settle_interaction_menu_state(records)
-                            if self._agent_state() == AgentState.IN_DIALOGUE:
-                                self._clear_interaction_dialogue(records)
+                        if self._stopped_by_interruption(records):
                             return self._finish(records)
                         if len(records) > rec_before_retry:
                             shifted_after_miss, retry_dir, _, retry_kinds, retry_people = (
@@ -1953,16 +1891,9 @@ class InteractionExecutor(PolicyExecutor):
                                 state = self._wait_for_interaction(records)
                                 if self._last_terminated or self._last_truncated:
                                     return self._finish(records)
-                        saw_overlay = any(self._has_interaction_overlay(r.frame_after) for r in records)
-                        if state == AgentState.FREE_ROAM and self._has_interaction_overlay():
-                            saw_overlay = True
-                            state = self._advance_interaction_overlay(records)
-                            if self._last_terminated or self._last_truncated:
-                                return self._finish(records)
-                        if state == AgentState.IN_MENU and not (self._last_terminated or self._last_truncated):
-                            state = self._settle_interaction_menu_state(records)
-                            if self._last_terminated or self._last_truncated:
-                                return self._finish(records)
+                        state, saw_overlay = self._resolve_overlay_after_interact(records, state)
+                        if self._last_terminated or self._last_truncated:
+                            return self._finish(records)
         if (interact.action_success != 1
                 and state == AgentState.FREE_ROAM
                 and not captured_dialogue_crops(records)
@@ -2172,6 +2103,8 @@ class GridMoveExecutor(PolicyExecutor):
         return False
 
     def _record_empirical_block(self, direction: str, *, physical_block: bool = True) -> None:
+        if not self._last_accepted:
+            return
         place = self._current_map_place()
         if direction in DIRECTIONS:
             step_cell = DIRECTIONS[direction]
@@ -3061,10 +2994,6 @@ class OffScreenMoveExecutor(GridMoveExecutor):
         )
         return kinds, identified
 
-    def _live_cell_kinds(self) -> Optional[Dict[Tuple[int, int], str]]:
-        kinds, _ = self._live_perception()
-        return kinds
-
     def _task_targets_warp(self) -> bool:
         warp_pat = r"\b(?:ladder|stair(?:s|case)?|door(?:way)?|entrance|exit|elevator|warp|gate(?:house)?)\b"
         if re.search(warp_pat, self._task or "", re.IGNORECASE):
@@ -3400,6 +3329,21 @@ Direction: <up, down, left or right>
 Location: <(x, y) or Not Found>
 [STOP]"""
 
+    def _finish_blocked_at_edge(self, target: Tuple[int, int], direction: str, scrolled_to_edge: bool) -> int:
+        if scrolled_to_edge:
+            state = self._settle_free_roam()
+            if self._last_terminated:
+                return self._fail(MOVE_TERMINATED, "terminated")
+            if self._last_truncated:
+                return self._fail(MOVE_TRUNCATED, "truncated")
+            interrupted = self._check_post_settle_interruption(state, f"at {target} on the {direction} edge")
+            if interrupted is not None:
+                return interrupted
+            self.report.termination_reason = "left_screen"
+            self.report.notes = f"Walked to {target} at the {direction} edge (further movement {direction} blocked at {target})"
+            return MOVE_OK
+        return self._fail(MOVE_BLOCKED, "move_blocked", f"Blocked at {target} moving {direction}")
+
     def _execute(self) -> int:
         self._last_terminated = False
         self._last_truncated = False
@@ -3726,33 +3670,9 @@ Location: <(x, y) or Not Found>
                         identified=live_identified2, global_map=getattr(self._env, "_map", None)
                     ):
                         self._record_empirical_block(direction)
-                    if scrolled_to_edge:
-                        state = self._settle_free_roam()
-                        if self._last_terminated:
-                            return self._fail(MOVE_TERMINATED, "terminated")
-                        if self._last_truncated:
-                            return self._fail(MOVE_TRUNCATED, "truncated")
-                        interrupted = self._check_post_settle_interruption(state, f"at {target} on the {direction} edge")
-                        if interrupted is not None:
-                            return interrupted
-                        self.report.termination_reason = "left_screen"
-                        self.report.notes = f"Walked to {target} at the {direction} edge (further movement {direction} blocked at {target})"
-                        return MOVE_OK
-                    return self._fail(MOVE_BLOCKED, "move_blocked", f"Blocked at {target} moving {direction}")
+                    return self._finish_blocked_at_edge(target, direction, scrolled_to_edge)
             else:
-                if scrolled_to_edge:
-                    state = self._settle_free_roam()
-                    if self._last_terminated:
-                        return self._fail(MOVE_TERMINATED, "terminated")
-                    if self._last_truncated:
-                        return self._fail(MOVE_TRUNCATED, "truncated")
-                    interrupted = self._check_post_settle_interruption(state, f"at {target} on the {direction} edge")
-                    if interrupted is not None:
-                        return interrupted
-                    self.report.termination_reason = "left_screen"
-                    self.report.notes = f"Walked to {target} at the {direction} edge (further movement {direction} blocked at {target})"
-                    return MOVE_OK
-                return self._fail(MOVE_BLOCKED, "move_blocked", f"Blocked at {target} moving {direction}")
+                return self._finish_blocked_at_edge(target, direction, scrolled_to_edge)
         live_kinds_step, _ = self._live_perception()
         step_cell_now = DIRECTIONS.get(direction)
         final_move_kind = (
@@ -3850,34 +3770,30 @@ LEFT_BATTLE_CODES = {
 }
 
 
+def _track_bag_cursor_step(executor, step_dir: str, n_vis: int, has_more: bool) -> None:
+    max_idx = n_vis if not has_more else max(0, n_vis - 1)
+    if executor._bag_cursor_idx is not None:
+        if step_dir == "down":
+            executor._bag_cursor_idx = min(max_idx, executor._bag_cursor_idx + 1)
+        elif step_dir == "up":
+            executor._bag_cursor_idx = max(0, executor._bag_cursor_idx - 1)
+
+
+def _note_bag_scroll_limit(executor, step_dir: str, list_ended: bool, unchanged: bool) -> None:
+    if step_dir == "down" and (list_ended or unchanged):
+        executor._saw_bag_bottom = True
+        if executor._party_state is not None:
+            executor._party_state.saw_bottom = True
+        executor._saw_bag_end = bool(executor._saw_bag_top and executor._saw_bag_bottom)
+    elif step_dir == "up" and unchanged:
+        executor._saw_bag_top = True
+        if executor._party_state is not None:
+            executor._party_state.saw_top = True
+        executor._saw_bag_end = bool(executor._saw_bag_top and executor._saw_bag_bottom)
+
+
 def effective_agent_state(raw_state: AgentState, frame: np.ndarray) -> AgentState:
-    if raw_state == AgentState.IN_MENU:
-        if not has_menu_cursor(frame):
-            if is_battle_screen(frame):
-                return AgentState.IN_BATTLE
-            if (
-                has_top_dialogue_box(frame)
-                or is_evolution_screen(frame)
-                or is_pokedex_or_fullscreen_card_screen(frame)
-            ):
-                return AgentState.IN_DIALOGUE
-            if is_false_overworld_menu_state(frame):
-                return AgentState.FREE_ROAM
-    elif raw_state == AgentState.IN_DIALOGUE:
-        if (
-            (is_overworld_menu_or_ui_screen(frame) or is_tm_hm_startup_dialogue_frame(frame))
-            and not is_battle_screen(frame)
-            and not is_pokedex_or_fullscreen_card_screen(frame)
-            and not (has_top_dialogue_box(frame) and not has_menu_cursor(frame))
-        ):
-            return AgentState.IN_MENU
-    elif raw_state == AgentState.FREE_ROAM:
-        if (has_bottom_dialogue_box(frame)
-                or has_modal_preview_box(frame)
-                or is_pokedex_or_fullscreen_card_screen(frame)
-                or (has_top_dialogue_box(frame) and not has_menu_cursor(frame))):
-            return AgentState.IN_DIALOGUE
-    return raw_state
+    return screen_of(frame).effective(raw_state)
 
 
 class CombatExecutor(PolicyExecutor):
@@ -6179,13 +6095,7 @@ Press: <one of up, down, left, right, confirm, back>
 
             self._ensure_scripted("navigate in-battle bag")
             self._bag_scrolled_in_opening = True
-            n_vis = len(vis_items)
-            max_idx = n_vis if not has_more else max(0, n_vis - 1)
-            if self._bag_cursor_idx is not None:
-                if step_dir == "down":
-                    self._bag_cursor_idx = min(max_idx, self._bag_cursor_idx + 1)
-                elif step_dir == "up":
-                    self._bag_cursor_idx = max(0, self._bag_cursor_idx - 1)
+            _track_bag_cursor_step(self, step_dir, len(vis_items), has_more)
             rec = self._take_battle_menu_press(step_dir)
             turn_records.append(rec)
             if self._last_terminated or self._last_truncated:
@@ -6194,23 +6104,10 @@ Press: <one of up, down, left, right, confirm, back>
             if after_info is None:
                 break
             after_items, after_more, after_cursor = after_info
-            if step_dir == "down" and (
-                not after_more
-                or (after_items == vis_items and after_cursor == cursor_row)
-                or is_same_battle_frame(rec.frame_before, rec.frame_after)
-            ):
-                self._saw_bag_bottom = True
-                if self._party_state is not None:
-                    self._party_state.saw_bottom = True
-                self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
-            elif step_dir == "up" and (
+            _note_bag_scroll_limit(
+                self, step_dir, not after_more,
                 (after_items == vis_items and after_cursor == cursor_row)
-                or is_same_battle_frame(rec.frame_before, rec.frame_after)
-            ):
-                self._saw_bag_top = True
-                if self._party_state is not None:
-                    self._party_state.saw_top = True
-                self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
+                or is_same_battle_frame(rec.frame_before, rec.frame_after))
 
         cur_frame = self._current_frame()
         bag_info = self._scan_bag_menu_frame(cur_frame)
@@ -7148,6 +7045,14 @@ Press: <one of up, down, left, right, confirm, back>
         self.report.notes = "\n".join(notes_lines)
         return code
 
+    def _pick_attack(self, move: int) -> Tuple[EnvironmentStepRecord, Optional[Tuple[int, int]]]:
+        pre_pp = self._move_pp.get(move)
+        attack = self._take_action(PickAttackAction, option=move)
+        self._scan_record_move_frames(attack)
+        if pre_pp is None:
+            pre_pp = self._move_pp.get(move)
+        return attack, pre_pp
+
     def _execute(self) -> int:
         self._last_terminated = False
         self._last_truncated = False
@@ -7292,7 +7197,7 @@ Press: <one of up, down, left, right, confirm, back>
                             not is_same_battle_frame(r.frame_before, r.frame_after) for r in turn_records
                         )
                         if not progressed:
-                            wait_rec = self._take_action(WaitAction)
+                            self._take_action(WaitAction)
                             if self._last_terminated:
                                 return self._fail(BATTLE_TERMINATED, "terminated")
                             if self._last_truncated:
@@ -7637,11 +7542,7 @@ Press: <one of up, down, left, right, confirm, back>
                 if move is None:
                     entry += ", but no move number was given"
                 else:
-                    pre_pp = self._move_pp.get(move)
-                    attack = self._take_action(PickAttackAction, option=move)
-                    self._scan_record_move_frames(attack)
-                    if pre_pp is None:
-                        pre_pp = self._move_pp.get(move)
+                    attack, pre_pp = self._pick_attack(move)
                     if self._last_terminated:
                         return self._fail(BATTLE_TERMINATED, "terminated")
                     if self._last_truncated:
@@ -7779,21 +7680,13 @@ Press: <one of up, down, left, right, confirm, back>
                         if move is None:
                             entry += ", but no move number was given"
                         else:
-                            pre_pp = self._move_pp.get(move)
-                            attack = self._take_action(PickAttackAction, option=move)
-                            self._scan_record_move_frames(attack)
-                            if pre_pp is None:
-                                pre_pp = self._move_pp.get(move)
+                            attack, pre_pp = self._pick_attack(move)
                     elif record.action_success == -1:
                         move = parse_int(output, "Move", lo=1, hi=4)
                         if move is not None:
                             move = self._choose_move(output)
                         if move is not None:
-                            pre_pp = self._move_pp.get(move)
-                            attack = self._take_action(PickAttackAction, option=move)
-                            self._scan_record_move_frames(attack)
-                            if pre_pp is None:
-                                pre_pp = self._move_pp.get(move)
+                            attack, pre_pp = self._pick_attack(move)
                             if attack.action_success != -1:
                                 consecutive_failures = 0
                                 entry = f"- step {step + 1}: chose fight"
@@ -9331,24 +9224,7 @@ Press: <one of up, down, left, right, confirm, back>
                     self._scan_bag_frame(self._get_state()["core"]["current_frame"])
                 if self._last_terminated or self._last_truncated:
                     return
-                self._active_menu_item = target_label
-                self._pending_bag_item = target_label
-                sel_rec = self._take_action(MenuAction, menu_action="confirm")
-                drop_prefix_crops(captured_dialogue_crops([sel_rec]), self.dialogue_crops)
-                self.presses.append("confirm")
-                self.press_outcomes.append(f"confirm (selected {target_label})")
-                if self._last_terminated or self._last_truncated:
-                    return
-                after_sel = self._get_state()["core"]["current_frame"]
-                if is_item_use_subbox_screen(after_sel):
-                    use_rec = self._take_action(MenuAction, menu_action="confirm")
-                    drop_prefix_crops(captured_dialogue_crops([use_rec]), self.dialogue_crops)
-                    if self._last_terminated or self._last_truncated:
-                        return
-                    if self._advance_tm_hm_use_to_party_screen():
-                        if self._last_terminated or self._last_truncated:
-                            return
-                        self._handle_tm_hm_party_screen(target_label)
+                self._confirm_tm_hm_bag_row(target_label)
             return
         for _ in range(3):
             if self._last_terminated or self._last_truncated or self._completed_tm_hm_party_attempt:
@@ -9405,13 +9281,7 @@ Press: <one of up, down, left, right, confirm, back>
                     else:
                         break
                 self._bag_scrolled_in_opening = True
-                n_vis = len(cur_vis)
-                max_idx = n_vis if not cur_more else max(0, n_vis - 1)
-                if self._bag_cursor_idx is not None:
-                    if step_dir == "down":
-                        self._bag_cursor_idx = min(max_idx, self._bag_cursor_idx + 1)
-                    elif step_dir == "up":
-                        self._bag_cursor_idx = max(0, self._bag_cursor_idx - 1)
+                _track_bag_cursor_step(self, step_dir, len(cur_vis), cur_more)
                 step_rec = self._take_action(MenuAction, menu_action=step_dir)
                 drop_prefix_crops(captured_dialogue_crops([step_rec]), self.dialogue_crops)
                 self.presses.append(step_dir)
@@ -9424,46 +9294,36 @@ Press: <one of up, down, left, right, confirm, back>
                     break
                 after_items, after_more = after_info
                 after_cursor = read_bag_cursor_row(after_fr, tracked_index=self._bag_cursor_idx)
-                if step_dir == "down" and (
-                    not after_more
-                    or (after_items == cur_vis and after_cursor == cur_row)
-                    or is_same_battle_frame(step_rec.frame_before, step_rec.frame_after)
-                ):
-                    self._saw_bag_bottom = True
-                    if self._party_state is not None:
-                        self._party_state.saw_bottom = True
-                    self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
-                elif step_dir == "up" and (
+                _note_bag_scroll_limit(
+                    self, step_dir, not after_more,
                     (after_items == cur_vis and after_cursor == cur_row)
-                    or is_same_battle_frame(step_rec.frame_before, step_rec.frame_after)
-                ):
-                    self._saw_bag_top = True
-                    if self._party_state is not None:
-                        self._party_state.saw_top = True
-                    self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
+                    or is_same_battle_frame(step_rec.frame_before, step_rec.frame_after))
             if self._last_terminated or self._last_truncated or not target_label:
                 return
-            self._active_menu_item = target_label
-            self._pending_bag_item = target_label
-            sel_rec = self._take_action(MenuAction, menu_action="confirm")
-            drop_prefix_crops(captured_dialogue_crops([sel_rec]), self.dialogue_crops)
-            self.presses.append("confirm")
-            self.press_outcomes.append(f"confirm (selected {target_label})")
-            if self._last_terminated or self._last_truncated:
-                return
-            after_sel = self._get_state()["core"]["current_frame"]
-            if is_item_use_subbox_screen(after_sel):
-                use_rec = self._take_action(MenuAction, menu_action="confirm")
-                drop_prefix_crops(captured_dialogue_crops([use_rec]), self.dialogue_crops)
-                if self._last_terminated or self._last_truncated:
-                    return
-                if self._advance_tm_hm_use_to_party_screen():
-                    if self._last_terminated or self._last_truncated:
-                        return
-                    if self._handle_tm_hm_party_screen(target_label):
-                        break
-                    continue
+            if self._confirm_tm_hm_bag_row(target_label) is False:
+                continue
             break
+
+    def _confirm_tm_hm_bag_row(self, target_label: str) -> Optional[bool]:
+        self._active_menu_item = target_label
+        self._pending_bag_item = target_label
+        sel_rec = self._take_action(MenuAction, menu_action="confirm")
+        drop_prefix_crops(captured_dialogue_crops([sel_rec]), self.dialogue_crops)
+        self.presses.append("confirm")
+        self.press_outcomes.append(f"confirm (selected {target_label})")
+        if self._last_terminated or self._last_truncated:
+            return None
+        after_sel = self._get_state()["core"]["current_frame"]
+        if is_item_use_subbox_screen(after_sel):
+            use_rec = self._take_action(MenuAction, menu_action="confirm")
+            drop_prefix_crops(captured_dialogue_crops([use_rec]), self.dialogue_crops)
+            if self._last_terminated or self._last_truncated:
+                return None
+            if self._advance_tm_hm_use_to_party_screen():
+                if self._last_terminated or self._last_truncated:
+                    return None
+                return bool(self._handle_tm_hm_party_screen(target_label))
+        return None
 
     def _auto_navigate_overworld_party_field_move(self) -> None:
         if (
@@ -9740,13 +9600,7 @@ Press: <one of up, down, left, right, confirm, back>
                         break
 
                 self._bag_scrolled_in_opening = True
-                n_vis = len(vis_items)
-                max_idx = n_vis if not has_more else max(0, n_vis - 1)
-                if self._bag_cursor_idx is not None:
-                    if step_dir == "down":
-                        self._bag_cursor_idx = min(max_idx, self._bag_cursor_idx + 1)
-                    elif step_dir == "up":
-                        self._bag_cursor_idx = max(0, self._bag_cursor_idx - 1)
+                _track_bag_cursor_step(self, step_dir, len(vis_items), has_more)
                 rec = self._take_action(MenuAction, menu_action=step_dir)
                 drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
                 if self._last_terminated or self._last_truncated:
@@ -9757,23 +9611,10 @@ Press: <one of up, down, left, right, confirm, back>
                     break
                 after_items, after_more = after_info
                 after_cursor = read_bag_cursor_row(after_fr, tracked_index=self._bag_cursor_idx)
-                if step_dir == "down" and (
-                    not after_more
-                    or (after_items == vis_items and after_cursor == cursor_row)
-                    or is_same_battle_frame(rec.frame_before, rec.frame_after)
-                ):
-                    self._saw_bag_bottom = True
-                    if self._party_state is not None:
-                        self._party_state.saw_bottom = True
-                    self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
-                elif step_dir == "up" and (
+                _note_bag_scroll_limit(
+                    self, step_dir, not after_more,
                     (after_items == vis_items and after_cursor == cursor_row)
-                    or is_same_battle_frame(rec.frame_before, rec.frame_after)
-                ):
-                    self._saw_bag_top = True
-                    if self._party_state is not None:
-                        self._party_state.saw_top = True
-                    self._saw_bag_end = bool(self._saw_bag_top and self._saw_bag_bottom)
+                    or is_same_battle_frame(rec.frame_before, rec.frame_after))
 
             if (
                 matched_target
@@ -10562,6 +10403,17 @@ Press: <one of up, down, left, right, confirm, back>
                 if item_name in self._seen_bag_items:
                     self._seen_bag_items.remove(item_name)
 
+    def _finish_if_ended_or_menu_left(self) -> Optional[int]:
+        if self._last_terminated:
+            return self._finish(MENU_TERMINATED, "terminated")
+        if self._last_truncated:
+            return self._finish(MENU_TRUNCATED, "truncated")
+        closed_state = self._effective_menu_state(self._get_state()["core"]["current_frame"])
+        if closed_state != AgentState.IN_MENU:
+            code, reason = LEFT_MENU_OUTCOMES.get(closed_state, (MENU_OK, "menu_closed"))
+            return self._finish(code, reason)
+        return None
+
     def _execute(self) -> int:
         self._last_terminated = False
         self._last_truncated = False
@@ -10618,15 +10470,9 @@ Press: <one of up, down, left, right, confirm, back>
                 needs_menu_closed or self._completed_field_move_rejection
             ):
                 self._auto_close_completed_overworld_menu()
-                if self._last_terminated:
-                    return self._finish(MENU_TERMINATED, "terminated")
-                if self._last_truncated:
-                    return self._finish(MENU_TRUNCATED, "truncated")
-                closed_frame = self._get_state()["core"]["current_frame"]
-                closed_state = self._effective_menu_state(closed_frame)
-                if closed_state != AgentState.IN_MENU:
-                    code, reason = LEFT_MENU_OUTCOMES.get(closed_state, (MENU_OK, "menu_closed"))
-                    return self._finish(code, reason)
+                closed_code = self._finish_if_ended_or_menu_left()
+                if closed_code is not None:
+                    return closed_code
             self._auto_scroll_bag_for_status_item()
             if self._last_terminated:
                 return self._finish(MENU_TERMINATED, "terminated")
@@ -10634,26 +10480,14 @@ Press: <one of up, down, left, right, confirm, back>
                 return self._finish(MENU_TRUNCATED, "truncated")
             if self._confirmed_bag_items and needs_menu_closed:
                 self._auto_close_completed_overworld_menu()
-                if self._last_terminated:
-                    return self._finish(MENU_TERMINATED, "terminated")
-                if self._last_truncated:
-                    return self._finish(MENU_TRUNCATED, "truncated")
-                closed_frame = self._get_state()["core"]["current_frame"]
-                closed_state = self._effective_menu_state(closed_frame)
-                if closed_state != AgentState.IN_MENU:
-                    code, reason = LEFT_MENU_OUTCOMES.get(closed_state, (MENU_OK, "menu_closed"))
-                    return self._finish(code, reason)
+                closed_code = self._finish_if_ended_or_menu_left()
+                if closed_code is not None:
+                    return closed_code
             if needs_menu_closed and self._shop_money_spent > 0:
                 self._auto_close_completed_shop_menu()
-                if self._last_terminated:
-                    return self._finish(MENU_TERMINATED, "terminated")
-                if self._last_truncated:
-                    return self._finish(MENU_TRUNCATED, "truncated")
-                closed_shop_frame = self._get_state()["core"]["current_frame"]
-                closed_shop_state = self._effective_menu_state(closed_shop_frame)
-                if closed_shop_state != AgentState.IN_MENU:
-                    code, reason = LEFT_MENU_OUTCOMES.get(closed_shop_state, (MENU_OK, "menu_closed"))
-                    return self._finish(code, reason)
+                closed_code = self._finish_if_ended_or_menu_left()
+                if closed_code is not None:
+                    return closed_code
             self._auto_adjust_quantity_selector()
             if self._last_terminated:
                 return self._finish(MENU_TERMINATED, "terminated")
@@ -11103,25 +10937,21 @@ class _DialogueSettlingExecutor(PolicyExecutor):
     def _current_frame(self):
         return self._get_state()["core"]["current_frame"]
 
+    def _screen(self, frame=None):
+        return screen_of(self._current_frame() if frame is None else frame)
+
     def _is_fullscreen_card_dialogue(self, frame=None) -> bool:
-        frame = self._current_frame() if frame is None else frame
-        return is_pokedex_or_fullscreen_card_screen(frame) and not has_menu_cursor(frame)
+        return self._screen(frame).fullscreen_card
 
     def _is_phone_top_box_dialogue(self, frame=None) -> bool:
-        frame = self._current_frame() if frame is None else frame
-        return (
-            has_top_dialogue_box(frame)
-            and not is_pokedex_or_fullscreen_card_screen(frame)
-            and not has_menu_cursor(frame)
-        )
+        return self._screen(frame).top_box_dialogue
 
     def _is_top_box_dialogue(self, frame=None) -> bool:
-        frame = self._current_frame() if frame is None else frame
-        return self._is_fullscreen_card_dialogue(frame) or self._is_phone_top_box_dialogue(frame)
+        screen = self._screen(frame)
+        return screen.fullscreen_card or screen.top_box_dialogue
 
     def _is_overworld_confirmation_dialogue(self, frame=None) -> bool:
-        frame = self._current_frame() if frame is None else frame
-        return is_overworld_confirmation_subbox(frame)
+        return self._screen(frame).confirmation is not None
 
     def _effective_state(self, frame=None, raw_state=None) -> AgentState:
         raw = self._agent_state() if raw_state is None else raw_state
@@ -11223,13 +11053,12 @@ class _DialogueSettlingExecutor(PolicyExecutor):
             progressed = True
         if self._last_terminated or self._last_truncated:
             return True
-        if self._agent_state() != AgentState.IN_MENU or not self._is_fullscreen_card_dialogue():
+        if not self._is_fullscreen_card_dialogue():
             self._settle_after_step()
             return True
         for _ in range(DIALOGUE_TOP_BOX_SCROLL_WAITS):
             if (
-                self._agent_state() != AgentState.IN_MENU
-                or not self._is_fullscreen_card_dialogue()
+                not self._is_fullscreen_card_dialogue()
                 or self._last_terminated
                 or self._last_truncated
             ):
@@ -11242,7 +11071,7 @@ class _DialogueSettlingExecutor(PolicyExecutor):
                 break
         if self._last_terminated or self._last_truncated:
             return True
-        if self._agent_state() != AgentState.IN_MENU or not self._is_fullscreen_card_dialogue():
+        if not self._is_fullscreen_card_dialogue():
             self._settle_after_step()
             return True
         self._capture_current_frame_dialogue_crop()
@@ -11254,7 +11083,7 @@ class _DialogueSettlingExecutor(PolicyExecutor):
                     progressed = True
                 if self._last_terminated or self._last_truncated:
                     return True
-                if self._agent_state() != AgentState.IN_MENU or not self._is_fullscreen_card_dialogue():
+                if not self._is_fullscreen_card_dialogue():
                     self._settle_after_step()
                     return True
                 wait_rec = self._take_action(WaitAction)
@@ -11263,28 +11092,33 @@ class _DialogueSettlingExecutor(PolicyExecutor):
                     progressed = True
                 if self._last_terminated or self._last_truncated:
                     return True
-                if self._agent_state() != AgentState.IN_MENU or not self._is_fullscreen_card_dialogue():
+                if not self._is_fullscreen_card_dialogue():
                     self._settle_after_step()
                     return True
                 self._capture_current_frame_dialogue_crop()
         return progressed
 
-    def _step_overworld_confirmation_subbox(self, button: str = "a") -> bool:
+    def _step_overworld_confirmation_subbox(self, button: str = "a", chosen: bool = False) -> bool:
         frame = self._current_frame()
         subbox_state = read_overworld_confirmation_subbox_state(frame)
         if subbox_state is None:
             return False
         self._capture_current_frame_dialogue_crop(frame)
         top_opt, _, selected_opt = subbox_state
-        should_decline = button == "b" or should_decline_overworld_confirmation_prompt(
+        if chosen:
+            rec = self._take_action(MenuAction, menu_action="back" if button == "b" else "confirm")
+            drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
+        elif button != "b" and is_consequential_confirmation_prompt(
+                frame, getattr(self, "_task", None), getattr(self, "_subgoal", None)):
+            return False
+        elif button == "b" or should_decline_overworld_confirmation_prompt(
             frame,
             task=getattr(self, "_task", None),
             subgoal=getattr(self, "_subgoal", None),
             episode_task=getattr(self, "_episode_task", None),
             guidance=getattr(self, "_guidance", None),
             party_state=getattr(self, "_party_state", None),
-        )
-        if should_decline:
+        ):
             rec = self._take_action(MenuAction, menu_action="back")
             drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops)
         else:
@@ -11299,12 +11133,12 @@ class _DialogueSettlingExecutor(PolicyExecutor):
             return True
         self._settle_after_step()
         self._capture_current_frame_dialogue_crop()
-        return True
+        return rec.accepted and (rec.changed or not is_same_battle_frame(frame, self._current_frame()))
 
     def _advance_dialogue_box(self, button: str = "a") -> bool:
-        if self._agent_state() == AgentState.IN_MENU and self._is_overworld_confirmation_dialogue():
+        if self._is_overworld_confirmation_dialogue():
             return self._step_overworld_confirmation_subbox(button)
-        if self._agent_state() == AgentState.IN_MENU and self._is_fullscreen_card_dialogue():
+        if self._is_fullscreen_card_dialogue():
             return self._advance_fullscreen_card(button)
         if self._agent_state() == AgentState.IN_MENU and self._is_phone_top_box_dialogue():
             menu_action = "back" if button == "b" else "confirm"
@@ -11423,47 +11257,13 @@ class _DialogueSettlingExecutor(PolicyExecutor):
                 raw_ctx,
                 re.IGNORECASE,
             ):
-                progressed = False
-                stable_waits = 0
-                for _ in range(12):
-                    if self._agent_state() != AgentState.IN_DIALOGUE or self._last_terminated or self._last_truncated:
-                        break
-                    cur_frame = self._current_frame()
-                    if has_menu_cursor(cur_frame) or is_shop_main_menu_screen(cur_frame):
-                        break
-                    w_before, w_after = self._step_wait_with_crops()
-                    if not is_same_battle_frame(w_before, w_after):
-                        progressed = True
-                    if self._last_terminated or self._last_truncated:
-                        return True
-                    if (
-                        self._agent_state() != AgentState.IN_DIALOGUE
-                        or has_menu_cursor(w_after)
-                        or is_shop_main_menu_screen(w_after)
-                    ):
-                        break
-                    l1, l2 = read_dialogue_box_lines(w_after)
-                    if (
-                        is_bottom_dialogue_text_changing(w_before, w_after)
-                        or not is_same_battle_frame(w_before, w_after)
-                        or (not l1 and not l2)
-                    ):
-                        stable_waits = 0
-                    else:
-                        stable_waits += 1
-                        if stable_waits >= 2:
-                            break
-                if (
-                    self._agent_state() == AgentState.IN_DIALOGUE
-                    and not (self._last_terminated or self._last_truncated)
-                    and not has_menu_cursor(self._current_frame())
-                    and not is_shop_main_menu_screen(self._current_frame())
-                ):
-                    btn_record = self._take_action_string("button(a)")
-                    if btn_record is not None:
-                        drop_prefix_crops(captured_dialogue_crops([btn_record]), self.dialogue_crops)
-                        if btn_record.frame_changed or not is_same_battle_frame(btn_record.frame_before, btn_record.frame_after):
-                            progressed = True
+                progressed, ended = _wait_then_press_menu_opening_dialogue(
+                    self,
+                    self._step_wait_with_crops,
+                    lambda rec: drop_prefix_crops(captured_dialogue_crops([rec]), self.dialogue_crops),
+                )
+                if ended:
+                    return True
                 if not (self._last_terminated or self._last_truncated):
                     self._settle_after_step()
                 return progressed or self._agent_state() != AgentState.IN_DIALOGUE
@@ -11550,10 +11350,9 @@ class DialogueExecutor(_DialogueSettlingExecutor):
         return code
 
     def _in_dialogue_loop_state(self, state: AgentState) -> bool:
-        return state == AgentState.IN_DIALOGUE or (
-            state == AgentState.IN_MENU
-            and (self._is_top_box_dialogue() or self._is_overworld_confirmation_dialogue())
-        )
+        return (state == AgentState.IN_DIALOGUE or self._is_fullscreen_card_dialogue()
+                or self._is_overworld_confirmation_dialogue()
+                or (state == AgentState.IN_MENU and self._is_phone_top_box_dialogue()))
 
     def _execute(self) -> int:
         self._last_terminated = False
@@ -11777,6 +11576,8 @@ Press: <one of a, b, start, up, down, left, right>
             return None
 
     def _record_blocked_direction(self, place: Tuple[int, Tuple[int, int]], direction: str) -> None:
+        if not self._last_accepted:
+            return
         blocked_list = self._blocked_at_place.setdefault(place, [])
         if direction in blocked_list:
             self._repeated_blocked_presses += 1
@@ -11870,6 +11671,7 @@ Press: <one of a, b, start, up, down, left, right>
         return (
             state == AgentState.IN_DIALOGUE
             or has_bottom_dialogue_box(fr)
+            or self._is_fullscreen_card_dialogue(fr)
             or (state == AgentState.IN_MENU and self._is_top_box_dialogue(fr))
         )
 
@@ -11934,19 +11736,22 @@ Press: <one of a, b, start, up, down, left, right>
         from execution.strategist.pokemon.global_map.registration import register
 
         state = self._agent_state()
-        in_confirmation_subbox = state == AgentState.IN_MENU and self._is_overworld_confirmation_dialogue()
-        if press in ("a", "b") and in_confirmation_subbox:
-            self._step_overworld_confirmation_subbox(press)
-            self.press_outcomes.append(f"{press} (answered confirmation prompt)")
+        if press in ("a", "b") and self._is_overworld_confirmation_dialogue():
+            answered = self._step_overworld_confirmation_subbox(press, chosen=True)
+            self.press_outcomes.append(f"{press} (answered confirmation prompt)" if answered
+                                       else f"{press} (no effect: the prompt did not respond)")
             return True
-        in_top_box_dialogue = state == AgentState.IN_MENU and self._is_top_box_dialogue()
+        in_top_box_dialogue = self._is_fullscreen_card_dialogue() or (
+            state == AgentState.IN_MENU and self._is_phone_top_box_dialogue())
         if press in ("a", "b") and (state == AgentState.IN_DIALOGUE or in_top_box_dialogue):
-            self._advance_dialogue_box(press)
-            self.press_outcomes.append(f"{press} (advanced dialogue)")
+            advanced = self._advance_dialogue_box(press)
+            self.press_outcomes.append(f"{press} (advanced dialogue)" if advanced
+                                       else f"{press} (no effect: the screen did not change)")
             return True
         if press in DIRECTIONS and in_top_box_dialogue:
-            self._advance_dialogue_box("a")
-            self.press_outcomes.append(f"{press} (blocked by open dialogue; advanced dialogue)")
+            advanced = self._advance_dialogue_box("a")
+            self.press_outcomes.append(f"{press} (blocked by open dialogue; advanced dialogue)" if advanced
+                                       else f"{press} (blocked by open dialogue; pressing a did not change it)")
             return True
         was_free = (
             state == AgentState.FREE_ROAM
@@ -11962,13 +11767,7 @@ Press: <one of a, b, start, up, down, left, right>
         if self._last_terminated or self._last_truncated:
             self.press_outcomes.append(press)
             return True
-        step_ev = getattr(self._env, "last_step_event", None)
-        step_status = getattr(step_ev, "status", None) if step_ev is not None else None
-        passed = (
-            record.transition_states[-1]["core"].get("transition_passed_frames")
-            if record.transition_states
-            else (step_ev.info.get("core", {}).get("transition_passed_frames") if (step_ev is not None and step_ev.info) else None)
-        )
+        step_status, passed = self._step_status_and_passed_frames(record)
         scrolled_on_screen = False
         if (
             before_place is not None
@@ -12051,17 +11850,7 @@ Press: <one of a, b, start, up, down, left, right>
                 if self._last_terminated or self._last_truncated:
                     self.press_outcomes.append(press)
                     return True
-                step_ev = getattr(self._env, "last_step_event", None)
-                step_status = getattr(step_ev, "status", None) if step_ev is not None else None
-                passed = (
-                    record.transition_states[-1]["core"].get("transition_passed_frames")
-                    if record.transition_states
-                    else (
-                        step_ev.info.get("core", {}).get("transition_passed_frames")
-                        if (step_ev is not None and step_ev.info)
-                        else None
-                    )
-                )
+                step_status, passed = self._step_status_and_passed_frames(record)
                 if step_status == "moved":
                     scrolled_on_screen = True
                 elif record.frame_before is not None and record.frame_after is not None:
@@ -12170,6 +11959,38 @@ Press: <one of a, b, start, up, down, left, right>
         self.press_outcomes.append(outcome_label)
         return True
 
+    def _step_status_and_passed_frames(self, record: EnvironmentStepRecord) -> Tuple[Optional[str], Any]:
+        step_ev = getattr(self._env, "last_step_event", None)
+        step_status = getattr(step_ev, "status", None) if step_ev is not None else None
+        passed = (
+            record.transition_states[-1]["core"].get("transition_passed_frames")
+            if record.transition_states
+            else (
+                step_ev.info.get("core", {}).get("transition_passed_frames")
+                if (step_ev is not None and step_ev.info)
+                else None
+            )
+        )
+        return step_status, passed
+
+    @staticmethod
+    def _steps_taken(record: EnvironmentStepRecord) -> int:
+        action_return = (
+            (record.transition_states[-1]["core"].get("action_return") or {})
+            if record.transition_states
+            else {}
+        )
+        return int(action_return.get("n_steps_taken", 0) or 0)
+
+    def _finish_leg_if_ended(self, d_leg: str) -> Optional[int]:
+        if self._last_terminated:
+            self.press_outcomes.append(d_leg)
+            return self._finish(FREE_TERMINATED, "terminated")
+        if self._last_truncated:
+            self.press_outcomes.append(d_leg)
+            return self._finish(FREE_TRUNCATED, "truncated")
+        return None
+
     def _extract_counted_directional_legs(self) -> List[Tuple[str, int]]:
         task_str = self._task or ""
         if not self._is_directional_movement_task(task_str, self.termination):
@@ -12202,29 +12023,11 @@ Press: <one of a, b, start, up, down, left, right>
                     return self._finish(FREE_OUT_OF_STEPS, "out_of_steps")
                 self.presses.append(d_leg)
                 drop_prefix_crops(captured_dialogue_crops([record]), self.dialogue_crops)
-                if self._last_terminated:
-                    self.press_outcomes.append(d_leg)
-                    return self._finish(FREE_TERMINATED, "terminated")
-                if self._last_truncated:
-                    self.press_outcomes.append(d_leg)
-                    return self._finish(FREE_TRUNCATED, "truncated")
-                action_return = (
-                    (record.transition_states[-1]["core"].get("action_return") or {})
-                    if record.transition_states
-                    else {}
-                )
-                taken = int(action_return.get("n_steps_taken", 0) or 0)
-                step_ev = getattr(self._env, "last_step_event", None)
-                step_status = getattr(step_ev, "status", None) if step_ev is not None else None
-                passed = (
-                    record.transition_states[-1]["core"].get("transition_passed_frames")
-                    if record.transition_states
-                    else (
-                        step_ev.info.get("core", {}).get("transition_passed_frames")
-                        if (step_ev is not None and step_ev.info)
-                        else None
-                    )
-                )
+                ended = self._finish_leg_if_ended(d_leg)
+                if ended is not None:
+                    return ended
+                taken = self._steps_taken(record)
+                step_status, passed = self._step_status_and_passed_frames(record)
                 after_frame = self._get_state()["core"]["current_frame"]
                 after_place = self._current_map_place()
                 if (
@@ -12253,12 +12056,9 @@ Press: <one of a, b, start, up, down, left, right>
                         or is_battle_screen(after_frame)
                     ):
                         self._settle_after_step(settle_wait=FREE_SETTLE_WAIT)
-                        if self._last_terminated:
-                            self.press_outcomes.append(d_leg)
-                            return self._finish(FREE_TERMINATED, "terminated")
-                        if self._last_truncated:
-                            self.press_outcomes.append(d_leg)
-                            return self._finish(FREE_TRUNCATED, "truncated")
+                        ended = self._finish_leg_if_ended(d_leg)
+                        if ended is not None:
+                            return ended
                         after_frame = self._get_state()["core"]["current_frame"]
                         after_place = self._current_map_place()
                         if (
@@ -12273,29 +12073,11 @@ Press: <one of a, b, start, up, down, left, right>
                             if retry_rec is not None:
                                 record = retry_rec
                                 drop_prefix_crops(captured_dialogue_crops([record]), self.dialogue_crops)
-                                if self._last_terminated:
-                                    self.press_outcomes.append(d_leg)
-                                    return self._finish(FREE_TERMINATED, "terminated")
-                                if self._last_truncated:
-                                    self.press_outcomes.append(d_leg)
-                                    return self._finish(FREE_TRUNCATED, "truncated")
-                                action_return = (
-                                    (record.transition_states[-1]["core"].get("action_return") or {})
-                                    if record.transition_states
-                                    else {}
-                                )
-                                taken = int(action_return.get("n_steps_taken", 0) or 0)
-                                step_ev = getattr(self._env, "last_step_event", None)
-                                step_status = getattr(step_ev, "status", None) if step_ev is not None else None
-                                passed = (
-                                    record.transition_states[-1]["core"].get("transition_passed_frames")
-                                    if record.transition_states
-                                    else (
-                                        step_ev.info.get("core", {}).get("transition_passed_frames")
-                                        if (step_ev is not None and step_ev.info)
-                                        else None
-                                    )
-                                )
+                                ended = self._finish_leg_if_ended(d_leg)
+                                if ended is not None:
+                                    return ended
+                                taken = self._steps_taken(record)
+                                step_status, passed = self._step_status_and_passed_frames(record)
                                 after_frame = self._get_state()["core"]["current_frame"]
                 if self._agent_state() == AgentState.FREE_ROAM:
                     box_or_emote = (
@@ -12305,12 +12087,9 @@ Press: <one of a, b, start, up, down, left, right>
                     )
                     if box_or_emote:
                         self._settle_after_step(settle_wait=FREE_SETTLE_WAIT)
-                        if self._last_terminated:
-                            self.press_outcomes.append(d_leg)
-                            return self._finish(FREE_TERMINATED, "terminated")
-                        if self._last_truncated:
-                            self.press_outcomes.append(d_leg)
-                            return self._finish(FREE_TRUNCATED, "truncated")
+                        ended = self._finish_leg_if_ended(d_leg)
+                        if ended is not None:
+                            return ended
                         after_frame = self._get_state()["core"]["current_frame"]
                 after_place = self._current_map_place()
                 cur_ev = getattr(self._env, "last_step_event", None)

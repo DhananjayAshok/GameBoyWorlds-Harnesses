@@ -6,7 +6,8 @@ from .routes import _snap, compress_moves, path_in_segment, plan_route, walked_s
 from .text import (LEGEND, _door_priority_tier, _mapped_paths_from_start, _obstacle_detour_info,
                    _outdoor_town_door_context, _unentered_door_cues, ascii_window, blocked_moves_lines,
                    current_locality_has_active_targets, cuttable_obstacle_lines, door_lines, elsewhere_lines,
-                   frontier_targets, project_route_next_leg, route_lines, sector, traversed_walkway_lines)
+                   frontier_tag, frontier_targets, project_route_next_leg, route_lines, sector,
+                   traversed_walkway_lines)
 
 if TYPE_CHECKING:
     from .model import Cell, GlobalMap
@@ -14,6 +15,8 @@ if TYPE_CHECKING:
 # Episodes without a new cell, or failed in a row, before the strategist is asked whether it is stuck.
 STALE_EPISODES = 3
 FAILURE_EPISODES = 3
+# Episodes that reached no new place, whatever cells they added, before the same question is asked.
+STALE_PLACE_EPISODES = 6
 # Episodes exploration stays in charge once the strategist judges itself stuck.
 EXPLORE_EPISODES = 3
 
@@ -128,12 +131,7 @@ def explore_text(
             for t in targets:
                 t_loc = gmap.area_label(gmap.segment, (px + t["dx"], py + t["dy"])) if multi_loc else here
                 loc_tag = f" [in {t_loc}]" if (multi_loc and t_loc != here) else ""
-                f_kind = t.get("frontier_kind")
-                kind_tag = (
-                    " [open road/corridor exit]"
-                    if f_kind == "road_or_corridor_exit"
-                    else (" [narrow local pocket]" if f_kind == "local_pocket" else "")
-                )
+                kind_tag = frontier_tag(t) if "frontier_kind" in t else ""
                 leg_note = f" [next on-screen leg: {t['next_leg']}]" if t.get("next_leg") else ""
                 route_note = f" (mapped route, {t['path_steps']} moves: {t['path_moves']}{leg_note})" if t.get("path_moves") else ""
                 lines.append(f"  - nearest unexplored edge {t['sector']} at ({t['dx']}, {t['dy']}){loc_tag}{kind_tag}, {t['steps']} steps{route_note}")
@@ -250,6 +248,10 @@ def stuck_signs(gmap: GlobalMap, recent_episodes: Iterable[int], failure_streak:
     signs = []
     if stale >= STALE_EPISODES:
         signs.append(f"the last {stale} episodes found nothing new for your map")
+    nowhere = gmap.episodes_without_new_place(list(recent_episodes))
+    if nowhere >= STALE_PLACE_EPISODES and stale < STALE_EPISODES:
+        signs.append(f"the last {nowhere} episodes reached no new place: the map only grew at its edges, so the "
+                     "player is going round an area it already knows")
     if failure_streak >= FAILURE_EPISODES:
         signs.append(f"the last {failure_streak} episodes did not complete their task")
     return " and ".join(signs) if signs else None
@@ -298,12 +300,7 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
         for t in targets:
             t_loc = gmap.area_label(gmap.segment, (px + t["dx"], py + t["dy"])) if multi_loc else here_label
             loc_tag = f" [in {t_loc}]" if (multi_loc and t_loc != here_label) else ""
-            f_kind = t.get("frontier_kind")
-            kind_tag = (
-                " [open road/corridor exit]"
-                if f_kind == "road_or_corridor_exit"
-                else (" [narrow local pocket]" if f_kind == "local_pocket" else "")
-            )
+            kind_tag = frontier_tag(t) if "frontier_kind" in t else ""
             where = "on screen, reachable" if t["on_screen"] else "off screen"
             leg_note = f" [next on-screen leg: {t['next_leg']}]" if t.get("next_leg") else ""
             if t.get("path_moves"):
@@ -483,9 +480,9 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
             d["steps"],
         )
     )
-    last_new_cells = gmap.new_cells_by_episode.get(max(recent), 0) if recent else 0
+    last_new_places = gmap.new_places_by_episode.get(max(recent), 0) if recent else 0
     if not explore and exploring(gmap, episode):
-        if last_new_cells > 0 or any(d["path_moves"] is not None for d in unentered_door_routes):
+        if last_new_places > 0 or any(d["path_moves"] is not None for d in unentered_door_routes):
             gmap.exploring_until = None
     override = None
     triggered = explore and episode is not None

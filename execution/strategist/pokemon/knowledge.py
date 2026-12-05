@@ -13,7 +13,6 @@ from utils.lm_inference import clean_value, parse_key_value
 KnowledgePath = Tuple[str, ...]
 
 KNOWLEDGE_ATTEMPTS = 3
-RECALL_MAX_BRANCHES = 3
 
 
 @dataclass
@@ -123,127 +122,6 @@ class PokemonKnowledgeTree(KnowledgeTree):
 
 def _path_text(path: KnowledgePath) -> str:
     return " > ".join(path)
-
-
-def _node_prompt(template: str, game: str, text: str, path: KnowledgePath, node: KnowledgeSubtree) -> str:
-    children = "\n".join(f"{i}. {child.root.title}: {child.root.description}"
-                         for i, child in enumerate(node.leaves))
-    siblings = "\n".join(f"- {child.root.title}" for child in node.leaves)
-    return (template.replace("[GAME]", game)
-            .replace("[KNOWLEDGE]", text)
-            .replace("[QUERY]", text)
-            .replace("[PATH]", _path_text(path))
-            .replace("[DESCRIPTION]", node.root.description)
-            .replace("[CHILDREN]", children)
-            .replace("[SIBLINGS]", siblings or "(none)")
-            .replace("[LAST]", node.root.title))
-
-
-def _child_index(choice: str, children: List[KnowledgeSubtree]) -> Optional[int]:
-    choice = choice.strip().rstrip(".").strip()
-    numbered = re.match(r"(\d+)\s*[.):\-]?\s+(.+)$", choice)
-    if numbered and int(numbered.group(1)) < len(children):
-        title = children[int(numbered.group(1))].root.title.strip().lower()
-        if numbered.group(2).strip().lower() == title:
-            choice = numbered.group(1)
-    if choice.isdigit():
-        return int(choice) if int(choice) < len(children) else None
-    matches = [i for i, child in enumerate(children) if child.root.title.strip().lower() == choice.lower()]
-    return matches[0] if len(matches) == 1 else None
-
-
-def _parse_navigation(children: List[KnowledgeSubtree]) -> Parser:
-    valid = f"one of the entry numbers 0 to {len(children) - 1}, or NEW"
-
-    def parse(output: str) -> Tuple[Any, Optional[str]]:
-        choice = clean_value(parse_key_value(output, "Choice"))
-        if choice is None:
-            return None, f"The `Choice:` line was missing or empty. It must be {valid}."
-        if choice.upper() == "NEW":
-            return "NEW", None
-        index = _child_index(choice, children)
-        if index is None:
-            return None, f"{choice!r} is not a valid choice. It must be {valid}."
-        return index, None
-    return parse
-
-
-def _parse_recall(children: List[KnowledgeSubtree]) -> Parser:
-    valid = (f"at most {RECALL_MAX_BRANCHES} entry numbers from 0 to {len(children) - 1} separated by commas, "
-             "or NOT FOUND")
-
-    def parse(output: str) -> Tuple[Any, Optional[str]]:
-        choice = clean_value(parse_key_value(output, "Choice"))
-        if choice is None:
-            return None, f"The `Choice:` line was missing or empty. It must be {valid}."
-        if choice.upper().replace("_", " ") == "NOT FOUND":
-            return [], None
-        indices: List[int] = []
-        for part in choice.split(","):
-            index = _child_index(part, children)
-            if index is None:
-                return None, f"{part.strip()!r} is not a valid entry. The choice must be {valid}."
-            if index not in indices:
-                indices.append(index)
-        if len(indices) > RECALL_MAX_BRANCHES:
-            return None, f"{len(indices)} entries were chosen. The choice must be {valid}."
-        return indices, None
-    return parse
-
-
-def _parse_leaf(output: str) -> Tuple[Any, Optional[str]]:
-    choice = clean_value(parse_key_value(output, "Choice"))
-    if choice is None or choice.upper() not in ("KNOWN", "UPDATE", "NEW"):
-        return None, f"The `Choice:` line must be KNOWN, UPDATE or NEW, got {choice!r}."
-    choice = choice.upper()
-    description = clean_value(parse_key_value(output, "New Description"))
-    if choice == "UPDATE" and description is None:
-        return None, "UPDATE needs the full rewritten description on the `New Description:` line."
-    return (choice, description), None
-
-
-def _parse_create(sibling_titles: List[str]) -> Parser:
-    taken = {title.strip().lower() for title in sibling_titles}
-
-    def parse(output: str) -> Tuple[Any, Optional[str]]:
-        parent_title = clean_value(parse_key_value(output, "Parent Title"))
-        parent_description = clean_value(parse_key_value(output, "Parent Description"))
-        entry_title = clean_value(parse_key_value(output, "Entry Title"))
-        entry_description = clean_value(parse_key_value(output, "Entry Description"))
-        if entry_title is None or entry_description is None:
-            return None, "Both `Entry Title:` and `Entry Description:` must be filled in."
-        if (parent_title is None) != (parent_description is None):
-            return None, "`Parent Title:` and `Parent Description:` must both be filled in, or both be None."
-        top_title = parent_title or entry_title
-        if top_title.strip().lower() in taken:
-            return None, f"The title {top_title!r} is already used by an entry there. Choose a different title."
-        if parent_title is not None and parent_title.strip().lower() == entry_title.strip().lower():
-            return None, "The entry's title must differ from its parent's."
-        entry = KnowledgeNode(title=entry_title, description=entry_description)
-        if parent_title is None:
-            return KnowledgeSubtree(entry), None
-        return KnowledgeSubtree(KnowledgeNode(title=parent_title, description=parent_description),
-                                [KnowledgeSubtree(entry)]), None
-    return parse
-
-
-def _create(knowledge: KnowledgeTree, knowledge_text: str, path: KnowledgePath, vlm_call: Callable[..., str],
-            game: str, episode_number: int, parameters: Optional[dict]) -> Dict[str, Any]:
-    at = knowledge.tree.at(path)
-    prompt = _node_prompt(P.KNOWLEDGE_CREATE_PROMPT, game, knowledge_text, path, at)
-    subtree = ask(vlm_call, prompt, _parse_create([child.root.title for child in at.leaves]),
-                  "Knowledge create", KNOWLEDGE_ATTEMPTS, parameters)
-    if subtree is None:
-        return {"outcome": "failed", "stage": "create", "path": path}
-    knowledge.add_under(path, subtree, episode_number=episode_number)
-    added = path + tuple(node.title for node in [subtree.root] + [leaf.root for leaf in subtree.leaves])
-    return {"outcome": "added", "path": added}
-
-
-def remember(knowledge: KnowledgeTree, knowledge_text: str, vlm_call: Callable[..., str], game: str,
-             episode_number: int, parameters: Optional[dict] = None) -> Dict[str, Any]:
-    outcomes = remember_all(knowledge, [knowledge_text], vlm_call, game, episode_number, parameters)
-    return outcomes[0] if outcomes else {"outcome": "known", "path": (knowledge.tree.root.title,)}
 
 
 DEFAULT_CATEGORY_DESCRIPTIONS = {
@@ -458,25 +336,3 @@ def recall_queries(knowledge: KnowledgeTree, queries: List[str], vlm_call: Calla
         path, node = entries[idx]
         found.append({"path": path, "title": node.title, "description": node.description})
     return found
-
-
-def _recall_at(node: KnowledgeSubtree, path: KnowledgePath, query: str, vlm_call: Callable[..., str],
-               game: str, parameters: Optional[dict]) -> List[Dict[str, Any]]:
-    if not node.leaves:
-        if len(path) == 1:
-            return []
-        return [{"path": path, "title": node.root.title, "description": node.root.description}]
-    prompt = (_node_prompt(P.KNOWLEDGE_RECALL_PROMPT, game, query, path, node)
-              .replace("[MAX_BRANCHES]", str(RECALL_MAX_BRANCHES)))
-    indices = ask(vlm_call, prompt, _parse_recall(node.leaves), "Knowledge recall", KNOWLEDGE_ATTEMPTS,
-                  parameters)
-    found: List[Dict[str, Any]] = []
-    for index in indices or []:
-        child = node.leaves[index]
-        found += _recall_at(child, path + (child.root.title,), query, vlm_call, game, parameters)
-    return found
-
-
-def recall(knowledge: KnowledgeTree, query: str, vlm_call: Callable[..., str], game: str,
-           parameters: Optional[dict] = None) -> List[Dict[str, Any]]:
-    return recall_queries(knowledge, [query], vlm_call, game, parameters)
