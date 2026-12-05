@@ -1,5 +1,6 @@
 import ast
 import re
+from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 
@@ -733,6 +734,166 @@ def is_camera_scroll_change(earlier: np.ndarray, later: np.ndarray) -> bool:
             if mis_h < best_mismatch:
                 best_mismatch = mis_h
     return best_mismatch <= 0.05
+
+
+OVERWORLD_SETTLE_REGIME_OVERLAY_OR_FADE = "OVERLAY_OR_FADE"
+OVERWORLD_SETTLE_REGIME_CAMERA_SCROLL = "CAMERA_SCROLL"
+OVERWORLD_SETTLE_REGIME_SCRIPTED_SPRITE_WALK = "SCRIPTED_SPRITE_WALK"
+OVERWORLD_SETTLE_REGIME_STATIC_OR_AMBIENT = "STATIC_OR_AMBIENT"
+
+
+def extract_sprite_cluster_bbox(raw_active_mask: Optional[np.ndarray]) -> Optional[Tuple[int, int, int, int]]:
+    """Extract the tile-grid bounding box (r0, r1, c0, c1) of the dominant active foreground sprite cluster."""
+    if raw_active_mask is None or not np.any(raw_active_mask):
+        return None
+    ys, xs = np.where(raw_active_mask)
+    if len(ys) == 0:
+        return None
+    coords = list(zip(ys.tolist(), xs.tolist()))
+    visited = set()
+    best_comp = []
+    for pt in coords:
+        if pt in visited:
+            continue
+        comp = []
+        queue = [pt]
+        visited.add(pt)
+        while queue:
+            r, c = queue.pop()
+            comp.append((r, c))
+            for nr, nc in coords:
+                if (nr, nc) not in visited and abs(nr - r) <= 2 and abs(nc - c) <= 2:
+                    visited.add((nr, nc))
+                    queue.append((nr, nc))
+        if len(comp) > len(best_comp):
+            best_comp = comp
+    if not best_comp:
+        return None
+    rs = [r for r, _ in best_comp]
+    cs = [c for _, c in best_comp]
+    return (min(rs), max(rs), min(cs), max(cs))
+
+
+def bboxes_are_spatially_continuous(
+    prev_bbox: Optional[Tuple[int, int, int, int]],
+    curr_bbox: Optional[Tuple[int, int, int, int]],
+    max_tile_gap: int = 3,
+) -> bool:
+    """Return True if two sprite tile bounding boxes are within max_tile_gap along a continuous walk path."""
+    if prev_bbox is None or curr_bbox is None:
+        return True
+    pr0, pr1, pc0, pc1 = prev_bbox
+    cr0, cr1, cc0, cc1 = curr_bbox
+    row_gap = max(0, cr0 - pr1, pr0 - cr1)
+    col_gap = max(0, cc0 - pc1, pc0 - cc1)
+    return row_gap <= max_tile_gap and col_gap <= max_tile_gap
+
+
+def is_sprite_bbox_at_screen_edge(bbox: Optional[Tuple[int, int, int, int]]) -> bool:
+    """Return True if a sprite tile bounding box touches the perimeter/doorway exit margin of the 18x20 tile grid."""
+    if bbox is None:
+        return False
+    r0, r1, c0, c1 = bbox
+    return r0 <= 1 or r1 >= 15 or c0 <= 1 or c1 >= 18
+
+
+@dataclass
+class OverworldSettleTickClassification:
+    regime: str
+    frame_changing: bool
+    screen_wide: bool
+    camera_scroll: bool
+    vert_shake: bool
+    fade_now: bool
+    missing_before: bool
+    missing_after: bool
+    emote_or_dialogue_now: bool
+    stage_now: bool
+    sprite_bbox: Optional[Tuple[int, int, int, int]] = None
+    active_tiles: int = 0
+
+
+def classify_overworld_settle_tick(
+    before_frame: np.ndarray,
+    after_frame: np.ndarray,
+    *,
+    seen_frames: Optional[List[np.ndarray]] = None,
+    stop_on_overlay: bool = False,
+    include_top_box: bool = True,
+    pure_move_settle: bool = False,
+    ignore_localized_motion: bool = False,
+    saw_emote_or_dialogue: bool = False,
+    static_ticks_since_event: int = 0,
+    scripted_walk_completed: bool = False,
+    tracked_sprite_bbox: Optional[Tuple[int, int, int, int]] = None,
+) -> OverworldSettleTickClassification:
+    """Classify an overworld WaitAction transition into one of four disjoint physical settling regimes."""
+    fade_now = is_blank_or_fade_frame(before_frame) or is_blank_or_fade_frame(after_frame)
+    stage_now = (
+        (is_centered_stage_cutscene_screen(before_frame) and not has_bottom_dialogue_box(before_frame))
+        or (is_centered_stage_cutscene_screen(after_frame) and not has_bottom_dialogue_box(after_frame))
+    )
+    missing_before = is_missing_overworld_player_sprite(before_frame)
+    missing_after = is_missing_overworld_player_sprite(after_frame)
+    emote_or_dialogue_now = (
+        has_emote_bubble(before_frame)
+        or has_emote_bubble(after_frame)
+        or stage_now
+        or (not stop_on_overlay and has_bottom_dialogue_box(after_frame))
+        or (not stop_on_overlay and include_top_box and has_top_dialogue_box(after_frame) and not has_menu_cursor(after_frame))
+    )
+    overlay_or_emote_now = emote_or_dialogue_now or fade_now
+
+    vert_shake = is_vertical_screen_shake(before_frame, after_frame)
+    _, _, raw_mask = _evaluate_single_cutscene_frame_change(
+        before_frame, after_frame, seen_frames=seen_frames
+    )
+    cum_chg, cum_sw = _evaluate_cutscene_frame_change(
+        before_frame, after_frame, seen_frames=seen_frames
+    )
+    frame_changing = vert_shake or cum_chg
+    camera_scroll = (not fade_now) and is_camera_scroll_change(before_frame, after_frame)
+    screen_wide = (
+        vert_shake
+        or (
+            frame_changing
+            and cum_sw
+            and not (pure_move_settle and not fade_now and camera_scroll)
+        )
+    )
+    if ignore_localized_motion and not overlay_or_emote_now and not screen_wide and not saw_emote_or_dialogue:
+        frame_changing = False
+
+    sprite_bbox = extract_sprite_cluster_bbox(raw_mask) if (raw_mask is not None and not screen_wide) else None
+    active_tiles = int(raw_mask.sum()) if raw_mask is not None else 0
+
+    if overlay_or_emote_now or missing_before or missing_after:
+        regime = OVERWORLD_SETTLE_REGIME_OVERLAY_OR_FADE
+    elif screen_wide:
+        regime = OVERWORLD_SETTLE_REGIME_CAMERA_SCROLL
+    elif frame_changing:
+        is_continuous = bboxes_are_spatially_continuous(tracked_sprite_bbox, sprite_bbox, max_tile_gap=3)
+        if not scripted_walk_completed and static_ticks_since_event <= 3 and is_continuous:
+            regime = OVERWORLD_SETTLE_REGIME_SCRIPTED_SPRITE_WALK
+        else:
+            regime = OVERWORLD_SETTLE_REGIME_STATIC_OR_AMBIENT
+    else:
+        regime = OVERWORLD_SETTLE_REGIME_STATIC_OR_AMBIENT
+
+    return OverworldSettleTickClassification(
+        regime=regime,
+        frame_changing=frame_changing,
+        screen_wide=screen_wide,
+        camera_scroll=camera_scroll,
+        vert_shake=vert_shake,
+        fade_now=fade_now,
+        missing_before=missing_before,
+        missing_after=missing_after,
+        emote_or_dialogue_now=emote_or_dialogue_now,
+        stage_now=stage_now,
+        sprite_bbox=sprite_bbox,
+        active_tiles=active_tiles,
+    )
 
 
 def is_horizontal_border_tile(raw_tile: np.ndarray) -> bool:

@@ -17,11 +17,17 @@ from execution.perception.pokemon.battle import (has_bottom_dialogue_box, has_bo
                                                  is_battle_opponent_critical_hp,
                                                  read_battle_opponent_hp_bar_pixels,
                                                  is_battle_screen, is_blank_or_fade_frame,
+                                                 OVERWORLD_SETTLE_REGIME_CAMERA_SCROLL,
+                                                 OVERWORLD_SETTLE_REGIME_OVERLAY_OR_FADE,
+                                                 OVERWORLD_SETTLE_REGIME_SCRIPTED_SPRITE_WALK,
+                                                 OVERWORLD_SETTLE_REGIME_STATIC_OR_AMBIENT,
+                                                 classify_overworld_settle_tick,
                                                  is_camera_scroll_change,
                                                  is_centered_stage_cutscene_screen,
                                                  is_cutscene_frame_changing,
                                                  is_missing_overworld_player_sprite,
                                                  is_screen_wide_cutscene_change,
+                                                 is_sprite_bbox_at_screen_edge,
                                                  is_vertical_screen_shake,
                                                  is_bottom_dialogue_text_changing,
                                                  is_empty_battle_bag_menu, is_evolution_screen,
@@ -409,7 +415,7 @@ def settle_overworld_free_roam(
     ignore_localized_motion: bool = False,
     settle_menu_fn=None,
 ) -> Tuple[AgentState, int, bool]:
-    """Shared overworld FREE_ROAM cutscene and pre-battle settling state machine."""
+    """Phase-based overworld FREE_ROAM cutscene, post-dialogue, and pre-battle settling state machine."""
     state = get_state_fn()
     cur_step = getattr(getattr(env, "_emulator", None), "step_count", None)
     if respect_last_settled and state == AgentState.FREE_ROAM and cur_step is not None:
@@ -435,10 +441,14 @@ def settle_overworld_free_roam(
     saw_emote_or_dialogue = False
     saw_activity = False
     active_cutscene_ticks = 0
-    active_screen_wide_ticks = 0
+    active_camera_scroll_ticks = 0
+    active_scripted_walk_ticks = 0
     saw_post_cutscene_fade = False
     static_stage_waits = 0
     static_missing_player_waits = 0
+    static_ticks_since_event = 0
+    scripted_walk_completed = False
+    tracked_sprite_bbox: Optional[Tuple[int, int, int, int]] = None
     pure_move_settle = not record_dialogue_settled and not include_top_box
     seen_frames: List[np.ndarray] = []
     effective_max_cutscene_wait = max_cutscene_wait
@@ -477,6 +487,9 @@ def settle_overworld_free_roam(
         if box_open:
             saw_activity = True
             saw_overlay_or_fade = True
+            static_ticks_since_event = 0
+            scripted_walk_completed = False
+            tracked_sprite_bbox = None
         elif frame is not None and not seen_frames:
             seen_frames.append(frame)
         if (
@@ -488,7 +501,12 @@ def settle_overworld_free_roam(
         ):
             break
         map_lost = int(getattr(getattr(env, "_map", None), "lost", 0) or 0) if pure_move_settle else 0
-        if waited >= settle_wait and not box_open and post_motion_remaining <= 0 and (map_lost <= 0 or waited >= 3):
+        min_settle_ticks = (
+            min(settle_wait, 3)
+            if (record_dialogue_settled and not saw_activity and not saw_overlay_or_fade and not saw_emote_or_dialogue)
+            else settle_wait
+        )
+        if waited >= min_settle_ticks and not box_open and post_motion_remaining <= 0 and (map_lost <= 0 or waited >= 3):
             break
         before_frame, after_frame = step_wait_fn()
         waited += 1
@@ -504,53 +522,42 @@ def settle_overworld_free_roam(
             break
         if stop_on_overlay and (_is_overlay(after_frame) or is_battle_screen(after_frame)):
             break
-        fade_now = is_blank_or_fade_frame(before_frame) or is_blank_or_fade_frame(after_frame)
-        if fade_now:
+
+        tick = classify_overworld_settle_tick(
+            before_frame,
+            after_frame,
+            seen_frames=seen_frames,
+            stop_on_overlay=stop_on_overlay,
+            include_top_box=include_top_box,
+            pure_move_settle=pure_move_settle,
+            ignore_localized_motion=ignore_localized_motion,
+            saw_emote_or_dialogue=saw_emote_or_dialogue,
+            static_ticks_since_event=static_ticks_since_event,
+            scripted_walk_completed=scripted_walk_completed,
+            tracked_sprite_bbox=tracked_sprite_bbox,
+        )
+
+        if tick.fade_now:
             saw_fade = True
-        stage_now = (
-            (is_centered_stage_cutscene_screen(before_frame) and not has_bottom_dialogue_box(before_frame))
-            or (is_centered_stage_cutscene_screen(after_frame) and not has_bottom_dialogue_box(after_frame))
-        )
-        missing_before = is_missing_overworld_player_sprite(before_frame)
-        missing_after = is_missing_overworld_player_sprite(after_frame)
-        emote_or_dialogue_now = (
-            has_emote_bubble(before_frame)
-            or has_emote_bubble(after_frame)
-            or stage_now
-            or (not stop_on_overlay and has_bottom_dialogue_box(after_frame))
-            or (not stop_on_overlay and include_top_box and has_top_dialogue_box(after_frame) and not has_menu_cursor(after_frame))
-        )
-        if emote_or_dialogue_now:
+        if tick.emote_or_dialogue_now:
             saw_emote_or_dialogue = True
-        overlay_or_emote_now = emote_or_dialogue_now or fade_now
-        if overlay_or_emote_now or missing_before or missing_after:
+        if tick.regime == OVERWORLD_SETTLE_REGIME_OVERLAY_OR_FADE:
             saw_overlay_or_fade = True
         elif after_frame is not None:
             seen_frames.append(after_frame)
             if len(seen_frames) > 16:
                 del seen_frames[:-16]
-        vert_shake = is_vertical_screen_shake(before_frame, after_frame)
-        frame_changing = vert_shake or is_cutscene_frame_changing(before_frame, after_frame, seen_frames=seen_frames)
-        screen_wide = (
-            vert_shake
-            or (
-                frame_changing
-                and is_screen_wide_cutscene_change(before_frame, after_frame, seen_frames=seen_frames)
-                and not (pure_move_settle and not fade_now and is_camera_scroll_change(before_frame, after_frame))
-            )
-        )
-        if screen_wide:
+        if tick.regime == OVERWORLD_SETTLE_REGIME_CAMERA_SCROLL:
             saw_overlay_or_fade = True
-        if ignore_localized_motion and not overlay_or_emote_now and not screen_wide and not saw_emote_or_dialogue:
-            frame_changing = False
-        if missing_after and not frame_changing and not fade_now:
+
+        if tick.missing_after and not tick.frame_changing and not tick.fade_now:
             static_missing_player_waits += 1
         else:
             static_missing_player_waits = 0
         if (
-            stage_now
-            and not frame_changing
-            and not fade_now
+            tick.stage_now
+            and not tick.frame_changing
+            and not tick.fade_now
             and not has_emote_bubble(before_frame)
             and not has_emote_bubble(after_frame)
         ):
@@ -559,26 +566,65 @@ def settle_overworld_free_roam(
                 break
         else:
             static_stage_waits = 0
-        active_now = frame_changing or overlay_or_emote_now or (missing_before and not missing_after)
-        if active_now:
+
+        if tick.regime == OVERWORLD_SETTLE_REGIME_OVERLAY_OR_FADE:
+            overlay_active = (
+                tick.frame_changing
+                or tick.emote_or_dialogue_now
+                or tick.fade_now
+                or (tick.missing_before and not tick.missing_after)
+            )
+            static_ticks_since_event = 0
+            scripted_walk_completed = False
+            tracked_sprite_bbox = None
+            if overlay_active:
+                saw_activity = True
+                active_cutscene_ticks += 1
+                if (tick.fade_now or tick.missing_before or tick.missing_after) and active_cutscene_ticks >= 4:
+                    saw_post_cutscene_fade = True
+                    post_motion_remaining = min(post_motion_remaining, post_motion_wait)
+                if not pure_move_settle and (
+                    active_cutscene_ticks >= 12
+                    or saw_overlay_or_fade
+                    or saw_emote_or_dialogue
+                ):
+                    hold_tail = (
+                        post_motion_wait
+                        if saw_post_cutscene_fade
+                        else max(
+                            post_motion_wait,
+                            CUTSCENE_OFFSCREEN_BUFFER_WAIT if active_camera_scroll_ticks >= 12 else post_motion_wait,
+                        )
+                    )
+                    effective_max_cutscene_wait = max(
+                        effective_max_cutscene_wait,
+                        min(FREE_MAX_CUTSCENE_WAIT, waited + hold_tail + 2),
+                    )
+                if saw_fade and has_bottom_location_banner(after_frame):
+                    post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
+                elif saw_post_cutscene_fade or (tick.missing_before and not tick.missing_after):
+                    post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
+                elif is_blank_or_fade_frame(after_frame) and not saw_emote_or_dialogue:
+                    post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 2))
+                else:
+                    post_motion_remaining = max(post_motion_remaining, post_motion_wait)
+            elif post_motion_remaining > 0:
+                post_motion_remaining -= 1
+
+        elif tick.regime == OVERWORLD_SETTLE_REGIME_CAMERA_SCROLL:
             saw_activity = True
             active_cutscene_ticks += 1
-            if screen_wide:
-                active_screen_wide_ticks += 1
-            if (fade_now or missing_before or missing_after) and active_cutscene_ticks >= 4:
-                saw_post_cutscene_fade = True
-                post_motion_remaining = min(post_motion_remaining, post_motion_wait)
-            if not pure_move_settle and (
-                active_cutscene_ticks >= 12
-                or saw_overlay_or_fade
-                or saw_emote_or_dialogue
-            ):
+            active_camera_scroll_ticks += 1
+            static_ticks_since_event = 0
+            scripted_walk_completed = False
+            tracked_sprite_bbox = None
+            if not pure_move_settle:
                 hold_tail = (
                     post_motion_wait
                     if saw_post_cutscene_fade
                     else max(
                         post_motion_wait,
-                        CUTSCENE_OFFSCREEN_BUFFER_WAIT if active_screen_wide_ticks >= 12 else post_motion_wait,
+                        CUTSCENE_OFFSCREEN_BUFFER_WAIT if active_camera_scroll_ticks >= 12 else post_motion_wait,
                     )
                 )
                 effective_max_cutscene_wait = max(
@@ -587,29 +633,58 @@ def settle_overworld_free_roam(
                 )
             if saw_fade and has_bottom_location_banner(after_frame):
                 post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
-            elif active_screen_wide_ticks >= 12 and not saw_post_cutscene_fade:
+            elif active_camera_scroll_ticks >= 12 and not saw_post_cutscene_fade:
                 post_motion_remaining = max(post_motion_remaining, max(post_motion_wait, CUTSCENE_OFFSCREEN_BUFFER_WAIT))
             elif saw_post_cutscene_fade:
                 post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
-            elif missing_before and not missing_after:
-                post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
-            elif not saw_emote_or_dialogue and (
-                not screen_wide or (pure_move_settle and not is_blank_or_fade_frame(after_frame) and not vert_shake)
-            ):
-                if is_blank_or_fade_frame(after_frame):
-                    post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 2))
-                elif (record_dialogue_settled or saw_overlay_or_fade) and not ignore_localized_motion:
-                    post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
-                else:
-                    post_motion_remaining = max(post_motion_remaining - 1, 1)
             else:
                 post_motion_remaining = max(
                     post_motion_remaining,
-                    min(post_motion_wait, 3) if vert_shake else post_motion_wait,
+                    min(post_motion_wait, 3) if tick.vert_shake else post_motion_wait,
                 )
-        elif post_motion_remaining > 0:
-            post_motion_remaining -= 1
 
+        elif tick.regime == OVERWORLD_SETTLE_REGIME_SCRIPTED_SPRITE_WALK:
+            saw_activity = True
+            active_cutscene_ticks += 1
+            active_scripted_walk_ticks += 1
+            static_ticks_since_event = 0
+            if tick.sprite_bbox is not None and not (
+                active_scripted_walk_ticks == 1 and is_sprite_bbox_at_screen_edge(tick.sprite_bbox)
+            ):
+                tracked_sprite_bbox = tick.sprite_bbox
+            if not pure_move_settle and (
+                active_cutscene_ticks >= 12
+                or saw_overlay_or_fade
+                or saw_emote_or_dialogue
+                or record_dialogue_settled
+            ):
+                effective_max_cutscene_wait = max(
+                    effective_max_cutscene_wait,
+                    min(FREE_MAX_CUTSCENE_WAIT, waited + min(post_motion_wait, 3) + 2),
+                )
+            if saw_fade and has_bottom_location_banner(after_frame):
+                post_motion_remaining = max(post_motion_remaining, post_warp_banner_wait)
+            elif saw_post_cutscene_fade:
+                post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
+            elif (record_dialogue_settled or saw_overlay_or_fade or saw_emote_or_dialogue) and not ignore_localized_motion:
+                post_motion_remaining = max(post_motion_remaining, min(post_motion_wait, 3))
+            else:
+                post_motion_remaining = max(post_motion_remaining - 1, 1)
+
+        else:  # OVERWORLD_SETTLE_REGIME_STATIC_OR_AMBIENT
+            static_ticks_since_event += 1
+            if post_motion_remaining > 0:
+                post_motion_remaining -= 1
+            if active_scripted_walk_ticks > 0 and static_ticks_since_event >= 3:
+                scripted_walk_completed = True
+                if active_camera_scroll_ticks < 12 or saw_post_cutscene_fade:
+                    post_motion_remaining = 0
+
+    min_settle_ticks = (
+        min(settle_wait, 3)
+        if (record_dialogue_settled and not saw_activity and not saw_overlay_or_fade and not saw_emote_or_dialogue)
+        else settle_wait
+    )
     end_step = getattr(getattr(env, "_emulator", None), "step_count", None)
     if end_step is not None and waited > 0 and (
         state != AgentState.FREE_ROAM
@@ -618,16 +693,15 @@ def settle_overworld_free_roam(
     ):
         try:
             if record_dialogue_settled:
-                if waited >= max(5, settle_wait):
+                if waited >= max(5, min_settle_ticks):
                     env._last_settled_step = end_step
-                elif waited >= settle_wait:
+                elif waited >= min_settle_ticks:
                     env._last_dialogue_settled_step = end_step
             else:
                 env._last_settled_step = end_step
         except Exception:  # noqa: BLE001
             pass
     return state, waited, saw_activity
-
 
 class InteractionExecutor(PolicyExecutor):
     CARDINAL_DIRECTIONS = {cell: name for name, cell in CheckInteractionAction.cardinals.items()}
