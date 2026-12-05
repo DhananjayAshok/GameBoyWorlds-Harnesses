@@ -1465,7 +1465,16 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if (
                 all(rt in seg and rt not in cur_frontiers for rt in rel_targets)
                 and any(
-                    cur_pos == rt or visits.get(rt, 0) > 0 or (abs(cur_pos[0] - rt[0]) + abs(cur_pos[1] - rt[1]) <= 1)
+                    cur_pos == rt
+                    or visits.get(rt, 0) > 0
+                    or (abs(cur_pos[0] - rt[0]) + abs(cur_pos[1] - rt[1]) <= 1)
+                    or (
+                        in_bounds((rt[0] - cur_pos[0], rt[1] - cur_pos[1]))
+                        and not any(
+                            abs(fx - rt[0]) + abs(fy - rt[1]) <= 2
+                            for fx, fy in cur_frontiers
+                        )
+                    )
                     for rt in rel_targets
                 )
             ):
