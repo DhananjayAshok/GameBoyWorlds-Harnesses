@@ -5,8 +5,8 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 from .routes import _snap, compress_moves, path_in_segment, plan_route, walked_squares
 from .text import (LEGEND, _door_priority_tier, _mapped_paths_from_start, _obstacle_detour_info,
                    _outdoor_town_door_context, _unentered_door_cues, ascii_window, blocked_moves_lines,
-                   cuttable_obstacle_lines, door_lines, elsewhere_lines, frontier_targets, project_route_next_leg,
-                   route_lines, sector, traversed_walkway_lines)
+                   current_locality_has_active_targets, cuttable_obstacle_lines, door_lines, elsewhere_lines,
+                   frontier_targets, project_route_next_leg, route_lines, sector, traversed_walkway_lines)
 
 if TYPE_CHECKING:
     from .model import Cell, GlobalMap
@@ -109,8 +109,11 @@ def explore_text(
             from collections import Counter as _Counter
             by_loc: _Counter = _Counter(gmap.area_label(gmap.segment, fc) for fc in frontier_cells)
             here_cnt = by_loc.get(here, 0)
+            suppress_prior = current_locality_has_active_targets(gmap, gmap.segment)
             other_parts = [f"{cnt} in connected {loc}" for loc, cnt in by_loc.items() if loc != here and cnt > 0]
-            if other_parts:
+            if suppress_prior and here_cnt > 0:
+                lines.append(f"- {here}, where you are: {here_cnt} unexplored edge square{'s' if here_cnt != 1 else ''}.")
+            elif other_parts:
                 lines.append(
                     f"- {here}, where you are: {here_cnt} unexplored edge square{'s' if here_cnt != 1 else ''} here "
                     f"(plus {', '.join(other_parts)}; {edge} total on contiguous outdoor map)."
@@ -125,9 +128,15 @@ def explore_text(
             for t in targets:
                 t_loc = gmap.area_label(gmap.segment, (px + t["dx"], py + t["dy"])) if multi_loc else here
                 loc_tag = f" [in {t_loc}]" if (multi_loc and t_loc != here) else ""
+                f_kind = t.get("frontier_kind")
+                kind_tag = (
+                    " [open road/corridor exit]"
+                    if f_kind == "road_or_corridor_exit"
+                    else (" [narrow local pocket]" if f_kind == "local_pocket" else "")
+                )
                 leg_note = f" [next on-screen leg: {t['next_leg']}]" if t.get("next_leg") else ""
                 route_note = f" (mapped route, {t['path_steps']} moves: {t['path_moves']}{leg_note})" if t.get("path_moves") else ""
-                lines.append(f"  - nearest unexplored edge {t['sector']} at ({t['dx']}, {t['dy']}){loc_tag}, {t['steps']} steps{route_note}")
+                lines.append(f"  - nearest unexplored edge {t['sector']} at ({t['dx']}, {t['dy']}){loc_tag}{kind_tag}, {t['steps']} steps{route_note}")
             lines.append("  - most unexplored edge lies: " + ", ".join(f"{s} ({n} squares)" for s, n in mass.most_common(3)) + ".")
     if unentered:
         lines.append(f"- {here}, where you are: {unentered} door(s) or stairs not entered yet.")
@@ -186,6 +195,7 @@ def explore_text(
                 f"  - unentered door/stairs at ({dx}, {dy}) [area ({goal_cell[0]}, {goal_cell[1]}){loc_tag}], {steps} steps {sector(dx, dy) if steps else 'here'}: "
                 f"NOT entered yet{cues}{route_note}"
             )
+    suppress_prior_doors = multi_loc and current_locality_has_active_targets(gmap, gmap.segment)
     for door in doors:
         leads_to = door["leads_to"]
         if leads_to is None or gmap.resolve(leads_to, (0, 0))[0] == gmap.segment:
@@ -193,6 +203,8 @@ def explore_text(
         door_cell = door["cells"][0] if door.get("cells") else None
         door_here = gmap.area_label(gmap.segment, door_cell) if (multi_loc and door_cell is not None) else here
         branch = gmap.branch_exploration(gmap.segment, leads_to)
+        if suppress_prior_doors and door_here != here and branch["exhausted"]:
+            continue
         chain = " -> ".join(gmap.area_label(si) for si in branch["segments"])
         if branch["exhausted"]:
             lines.append(
@@ -286,6 +298,12 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
         for t in targets:
             t_loc = gmap.area_label(gmap.segment, (px + t["dx"], py + t["dy"])) if multi_loc else here_label
             loc_tag = f" [in {t_loc}]" if (multi_loc and t_loc != here_label) else ""
+            f_kind = t.get("frontier_kind")
+            kind_tag = (
+                " [open road/corridor exit]"
+                if f_kind == "road_or_corridor_exit"
+                else (" [narrow local pocket]" if f_kind == "local_pocket" else "")
+            )
             where = "on screen, reachable" if t["on_screen"] else "off screen"
             leg_note = f" [next on-screen leg: {t['next_leg']}]" if t.get("next_leg") else ""
             if t.get("path_moves"):
@@ -294,7 +312,7 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                 route_note = f"{where}; no direct mapped path yet"
             else:
                 route_note = where
-            lines.append(f"- ({t['dx']}, {t['dy']}){loc_tag}: {t['steps']} steps {t['sector']} ({route_note})")
+            lines.append(f"- ({t['dx']}, {t['dy']}){loc_tag}{kind_tag}: {t['steps']} steps {t['sector']} ({route_note})")
         lines.append("Most unexplored edge lies: " +
                      ", ".join(f"{s} ({n} squares)" for s, n in mass.most_common(3)) + ".")
         doors_here = gmap.reachable_door_list()

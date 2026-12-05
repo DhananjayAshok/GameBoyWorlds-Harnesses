@@ -310,23 +310,213 @@ def project_route_next_leg(
     return None
 
 
+def classify_frontier_cells(
+    gmap: GlobalMap,
+    frontier_cells: Optional[Iterable[Cell]] = None,
+    previous: Optional[Dict[Any, Any]] = None,
+    segment: Optional[int] = None,
+) -> Dict[Cell, Dict[str, Any]]:
+    from collections import deque
+    from .model import DIRECTIONS
+
+    si = gmap.resolve(gmap.segment if segment is None else segment, (0, 0))[0]
+    seg = gmap.segments[si] if 0 <= si < len(gmap.segments) else {}
+    is_outdoor = gmap.info(si).kind == "outdoors"
+    multi_loc = bool(
+        is_outdoor
+        and hasattr(gmap, "has_multiple_outdoor_localities")
+        and gmap.has_multiple_outdoor_localities(si)
+    )
+    raw_cells = list(gmap.frontier(si) if frontier_cells is None else frontier_cells)
+    if previous is None and gmap.resolve(gmap.segment, (0, 0))[0] == si:
+        previous = _mapped_paths_from_start(gmap)
+    fset = set(raw_cells)
+    seen = set()
+    cell_meta: Dict[Cell, Dict[str, Any]] = {}
+    for f in sorted(fset):
+        if f in seen:
+            continue
+        comp: List[Cell] = []
+        q = deque([f])
+        seen.add(f)
+        while q:
+            cur = q.popleft()
+            comp.append(cur)
+            for ox in (-1, 0, 1):
+                for oy in (-1, 0, 1):
+                    if (ox, oy) == (0, 0):
+                        continue
+                    nb = (cur[0] + ox, cur[1] + oy)
+                    if nb in fset and nb not in seen:
+                        seen.add(nb)
+                        q.append(nb)
+        if not is_outdoor:
+            loc = gmap.area_label(si)
+            for c in comp:
+                cell_meta[c] = {
+                    "frontier_kind": "corridor_frontier",
+                    "cluster_size": len(comp),
+                    "locality": loc,
+                    "near_sign": False,
+                    "has_jump": False,
+                }
+            continue
+        open_dirs = set()
+        has_jump = False
+        for c in comp:
+            if previous is not None:
+                m_c = _reconstruct_moves(previous, c)
+                if m_c and any(m == "jump" for _, m in m_c):
+                    has_jump = True
+            for d_name, (dx, dy) in DIRECTIONS.items():
+                if (c[0] + dx, c[1] + dy) not in seg:
+                    open_dirs.add(d_name)
+        near_sign = any(
+            seg.get((c[0] + ox, c[1] + oy)) is not None and "sign" in seg[(c[0] + ox, c[1] + oy)].tags
+            for c in comp
+            for ox in range(-3, 4)
+            for oy in range(-3, 4)
+        )
+        xs = [c[0] for c in comp]
+        ys = [c[1] for c in comp]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        flanked_both_sides = False
+        if len(open_dirs) == 1:
+            d0 = next(iter(open_dirs))
+            if d0 in ("left", "right"):
+                top_blocked = any(
+                    seg.get((x, max_y + dy)) is not None
+                    and (
+                        seg[(x, max_y + dy)].kind in (BLOCKED, LEDGE, LEDGE_LEFT)
+                        or "water" in seg[(x, max_y + dy)].tags
+                    )
+                    for x in range(min_x, max_x + 1)
+                    for dy in (1, 2)
+                )
+                bot_blocked = any(
+                    seg.get((x, min_y - dy)) is not None
+                    and (
+                        seg[(x, min_y - dy)].kind in (BLOCKED, LEDGE, LEDGE_LEFT)
+                        or "water" in seg[(x, min_y - dy)].tags
+                    )
+                    for x in range(min_x, max_x + 1)
+                    for dy in (1, 2)
+                )
+                flanked_both_sides = top_blocked and bot_blocked
+            else:
+                left_blocked = any(
+                    seg.get((min_x - dx, y)) is not None
+                    and (
+                        seg[(min_x - dx, y)].kind in (BLOCKED, LEDGE, LEDGE_LEFT)
+                        or "water" in seg[(min_x - dx, y)].tags
+                    )
+                    for y in range(min_y, max_y + 1)
+                    for dx in (1, 2)
+                )
+                right_blocked = any(
+                    seg.get((max_x + dx, y)) is not None
+                    and (
+                        seg[(max_x + dx, y)].kind in (BLOCKED, LEDGE, LEDGE_LEFT)
+                        or "water" in seg[(max_x + dx, y)].tags
+                    )
+                    for y in range(min_y, max_y + 1)
+                    for dx in (1, 2)
+                )
+                flanked_both_sides = left_blocked and right_blocked
+        is_pocket = (
+            len(comp) <= 2
+            and len(open_dirs) == 1
+            and not near_sign
+            and not has_jump
+            and (len(comp) == 1 or flanked_both_sides)
+        )
+        f_kind = "local_pocket" if is_pocket else "road_or_corridor_exit"
+        for c in comp:
+            loc = gmap.area_label(si, c) if multi_loc else gmap.area_label(si)
+            cell_meta[c] = {
+                "frontier_kind": f_kind,
+                "cluster_size": len(comp),
+                "locality": loc,
+                "near_sign": near_sign,
+                "has_jump": has_jump,
+            }
+    return cell_meta
+
+
+def current_locality_has_active_targets(
+    gmap: GlobalMap,
+    segment: Optional[int] = None,
+    cell_meta: Optional[Dict[Cell, Dict[str, Any]]] = None,
+) -> bool:
+    si = gmap.resolve(gmap.segment if segment is None else segment, (0, 0))[0]
+    if gmap.info(si).kind != "outdoors":
+        return False
+    if not (hasattr(gmap, "has_multiple_outdoor_localities") and gmap.has_multiple_outdoor_localities(si)):
+        return False
+    pos = gmap.pos if gmap.resolve(gmap.segment, (0, 0))[0] == si else None
+    here_loc = gmap.area_label(si, pos)
+    for d in gmap.reachable_door_list(si):
+        cells = d.get("cells") or []
+        if not cells or gmap.area_label(si, cells[0]) != here_loc:
+            continue
+        lt = d.get("leads_to")
+        if lt is None:
+            return True
+        if gmap.resolve(lt, (0, 0))[0] != si and not gmap.branch_exploration(si, lt)["exhausted"]:
+            return True
+    if cell_meta is None:
+        cell_meta = classify_frontier_cells(gmap, segment=si)
+    return any(
+        m.get("locality") == here_loc and m.get("frontier_kind") == "road_or_corridor_exit"
+        for m in cell_meta.values()
+    )
+
+
 def frontier_targets(
     gmap: GlobalMap,
     local_kinds: Optional[Dict[Cell, str]] = None,
     limit: int = 8,
     blocked_moves: Optional[Dict[Cell, Iterable[str]]] = None,
+    include_other_localities: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Counter]:
     # dx, dy are relative to the player: x right, y up
     from execution.perception.pokemon.navigation import shortest_path, in_bounds
     from .routes import compress_moves
 
     px, py = gmap.pos
+    si = gmap.resolve(gmap.segment, (0, 0))[0]
+    multi_loc = bool(
+        gmap.info(si).kind == "outdoors"
+        and hasattr(gmap, "has_multiple_outdoor_localities")
+        and gmap.has_multiple_outdoor_localities(si)
+    )
+    here_loc = gmap.area_label(si, gmap.pos) if multi_loc else gmap.area_label(si)
     previous = _mapped_paths_from_start(gmap, blocked_moves=blocked_moves, local_kinds=local_kinds)
+    raw_frontiers = list(gmap.frontier())
+    cell_meta = classify_frontier_cells(gmap, raw_frontiers, previous=previous, segment=si)
+    suppress_prior = (
+        multi_loc
+        and not include_other_localities
+        and current_locality_has_active_targets(gmap, si, cell_meta=cell_meta)
+    )
     mass: Counter = Counter()
     nearest: Dict[str, Dict[str, Any]] = {}
-    for g in gmap.frontier():
+    for g in raw_frontiers:
         dx, dy = g[0] - px, g[1] - py
         if (dx, dy) == (0, 0):
+            continue
+        meta = cell_meta.get(
+            g,
+            {
+                "frontier_kind": "road_or_corridor_exit",
+                "cluster_size": 1,
+                "locality": here_loc,
+                "near_sign": False,
+                "has_jump": False,
+            },
+        )
+        if suppress_prior and meta["locality"] != here_loc:
             continue
         on_screen = local_kinds is not None and in_bounds((dx, dy))
         if on_screen and shortest_path(local_kinds, (0, 0), [(dx, dy)]) is None:
@@ -341,19 +531,42 @@ def frontier_targets(
             "path_steps": len(moves) if moves is not None else None,
             "path_moves": compress_moves(moves) if moves else None,
             "next_leg": project_route_next_leg(gmap, moves, local_kinds=local_kinds, goal_rel=(dx, dy)) if moves else None,
+            "frontier_kind": meta["frontier_kind"],
+            "cluster_size": meta["cluster_size"],
+            "locality": meta["locality"],
+            "near_sign": bool(meta.get("near_sign")),
+            "has_jump": bool(meta.get("has_jump")),
         }
         mass[t["sector"]] += 1
         cur = nearest.get(t["sector"])
         if cur is None:
             nearest[t["sector"]] = t
         else:
-            t_key = (t["path_steps"] is None, t["path_steps"] or t["steps"], t["steps"])
-            cur_key = (cur["path_steps"] is None, cur["path_steps"] or cur["steps"], cur["steps"])
+            t_key = (
+                t["path_steps"] is None,
+                t["locality"] != here_loc,
+                t["frontier_kind"] == "local_pocket",
+                t["path_steps"] or t["steps"],
+                t["steps"],
+            )
+            cur_key = (
+                cur["path_steps"] is None,
+                cur["locality"] != here_loc,
+                cur["frontier_kind"] == "local_pocket",
+                cur["path_steps"] or cur["steps"],
+                cur["steps"],
+            )
             if t_key < cur_key:
                 nearest[t["sector"]] = t
     out = sorted(
         nearest.values(),
-        key=lambda t: (t["path_steps"] is None, t["path_steps"] or t["steps"], t["steps"]),
+        key=lambda t: (
+            t["path_steps"] is None,
+            t["locality"] != here_loc,
+            t["frontier_kind"] == "local_pocket",
+            t["path_steps"] or t["steps"],
+            t["steps"],
+        ),
     )
     return out[:limit], mass
 
@@ -923,12 +1136,20 @@ def door_lines(
         return []
     here_loc = gmap.area_label(gmap.segment, gmap.pos)
     multi_loc = bool(hasattr(gmap, "has_multiple_outdoor_localities") and gmap.has_multiple_outdoor_localities(gmap.segment))
+    suppress_prior = multi_loc and current_locality_has_active_targets(gmap, gmap.segment)
+    if suppress_prior:
+        filtered_doors = [
+            d for d in doors
+            if gmap.area_label(gmap.segment, d[12]) == here_loc or d[4] is None or d[0] < 5
+        ]
+        if filtered_doors:
+            doors = filtered_doors
     lines = ["Doors and stairs in this area (x = steps to the right, y = steps up, measured from you):"]
     for _tier, steps, dx, dy, leads_to, path_steps, path_moves, next_leg, on_screen_blocked, detour_info, cues, d_cells, goal_cell, cut_gate in sorted(
         doors,
         key=lambda d: (
-            d[0],
             multi_loc and gmap.area_label(gmap.segment, d[12]) != here_loc,
+            d[0],
             d[1],
             d[2],
             d[3],
@@ -1355,7 +1576,21 @@ def cuttable_obstacle_info(
             "approaches": approaches,
             "unlocked_doors": unlocked_doors,
         })
+    here_loc = gmap.area_label(si, (px, py) if cur_seg == si else None)
+    multi_loc = bool(
+        gmap.info(si).kind == "outdoors"
+        and hasattr(gmap, "has_multiple_outdoor_localities")
+        and gmap.has_multiple_outdoor_localities(si)
+    )
+    if multi_loc and cur_seg == si and current_locality_has_active_targets(gmap, si):
+        items = [
+            it for it in items
+            if gmap.area_label(si, it["pos"]) == here_loc
+            or bool(it["unlocked_doors"])
+            or it["steps"] <= 20
+        ]
     items.sort(key=lambda it: (
+        multi_loc and gmap.area_label(si, it["pos"]) != here_loc,
         not bool(it["unlocked_doors"]),
         it["best_approach"]["path_steps"] is None,
         it["best_approach"]["path_steps"] if it["best_approach"]["path_steps"] is not None else it["steps"],
