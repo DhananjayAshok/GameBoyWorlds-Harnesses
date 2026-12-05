@@ -1789,7 +1789,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return None
         cur_seg, cur_pos = place
         s_seg, s_pos = gmap.resolve(self._start_place[0], self._start_place[1])
-        if cur_seg != s_seg:
+        if cur_seg != s_seg or self._has_visited_other_segment(s_seg, gmap=gmap):
             return None
         task_text = self._task or ""
         from execution.strategist.pokemon.global_map.routes import _snap, path_in_segment, walked_squares
@@ -2832,6 +2832,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     people=after_people if after_state == AgentState.FREE_ROAM else None,
                     judge_output=f"{output}\n{summary}",
                     move_tag=move_tag,
+                    request=request,
                 )
             if unfinished_note is None:
                 unfinished_note = self._unfinished_corridor_traversal_note(after_kinds, subgoal=final_subgoal)
@@ -3054,6 +3055,41 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return "quit", reason or "No new plan was given.", []
         return "replan", None, subgoals
 
+    def _has_visited_other_segment(self, start_seg: int, *, gmap: Optional[Any] = None) -> bool:
+        if gmap is None:
+            gmap = self._global_map()
+        if gmap is None:
+            return False
+        for stop_seg, stop_pos in getattr(self, "_leg_stops", ()):
+            try:
+                if gmap.resolve(stop_seg, stop_pos)[0] != start_seg:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        for b_place, _, a_place in getattr(self, "_leg_departures", ()):
+            try:
+                if gmap.resolve(b_place[0], b_place[1])[0] != start_seg or gmap.resolve(a_place[0], a_place[1])[0] != start_seg:
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    @staticmethod
+    def _has_unconditional_portal_target(text: Optional[str]) -> bool:
+        if not text:
+            return False
+        if not re.search(r"\b(?:ladder|stair(?:s|case)?|door(?:way)?|exit)\b", text, re.IGNORECASE):
+            return False
+        if re.search(
+            r"\b(?:enter(?:ed|ing)?|take|taking|taken|step(?:ped|ping)?\s+onto)\s+any\s+(?:unentered\s+|new(?:ly\s+discovered)?\s+|outgoing\s+)*(?:building\s+|interior\s+|house\s+)*(?:ladder|stair(?:s|case)?|door(?:way)?s?|exit)\b"
+            r"|\b(?:or\s+(?:read(?:ing)?|talk(?:ing)?|check(?:ing)?|inspect(?:ing)?)|(?:read(?:ing)?|talk(?:ing)?|check(?:ing)?|inspect(?:ing)?)\s+[^.]{0,40}\bor\s+enter(?:ed|ing)?)\b"
+            r"|\b(?:ladder|stair(?:s|case)?|door(?:way)?s?)\s+(?:you\s+find|found|if\s+(?:any|present|found|revealed|discovered))\b",
+            text,
+            re.IGNORECASE,
+        ):
+            return False
+        return True
+
     def _unfinished_open_corridor_target_note(
         self,
         subgoal: str,
@@ -3063,6 +3099,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         people: Optional[List[Tuple[int, int]]] = None,
         judge_output: Optional[str] = None,
         move_tag: Optional[str] = None,
+        request: Optional[str] = None,
     ) -> Optional[str]:
         remaining_calls = max(0, self._max_steps - self._calls)
         if remaining_calls < 1 or local_kinds is None:
@@ -3071,6 +3108,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return None
         if move_tag and "entered new area" in move_tag.lower():
             return None
+        if request is not None and not request.startswith("MoveOff("):
+            return None
         if re.search(
             r"\bexit(?:ed|ing)?\s+(?:the\s+|this\s+)?(?:cabin|room|building|house|shop|mart|center|gym|hall|chamber|interior)\b"
             r"|\bback\s+(?:out\s+)?(?:into|to)\s+the\b",
@@ -3078,8 +3117,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
             re.IGNORECASE,
         ):
             return None
-        combined = f"{self._task or ''} {subgoal or ''}"
-        if not re.search(r"\b(?:ladder|stair(?:s|case)?|door(?:way)?|exit)\b", combined, re.IGNORECASE):
+        if subgoal and subgoal.strip():
+            if not self._has_unconditional_portal_target(subgoal):
+                return None
+        elif not self._has_unconditional_portal_target(self._task):
             return None
         gmap = self._global_map()
         if gmap is not None and self._start_place is not None:
@@ -3087,23 +3128,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if cur_place is not None:
                 c_seg, _ = gmap.resolve(cur_place[0], cur_place[1])
                 s_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
-                if c_seg != s_seg:
+                if c_seg != s_seg or self._has_visited_other_segment(s_seg, gmap=gmap):
                     return None
-                for stop_seg, stop_pos in getattr(self, "_leg_stops", ()):
-                    try:
-                        if gmap.resolve(stop_seg, stop_pos)[0] != s_seg:
-                            return None
-                    except Exception:  # noqa: BLE001
-                        pass
-                for b_place, _, a_place in self._leg_departures:
-                    try:
-                        if gmap.resolve(b_place[0], b_place[1])[0] != s_seg or gmap.resolve(a_place[0], a_place[1])[0] != s_seg:
-                            return None
-                    except Exception:  # noqa: BLE001
-                        pass
         if not self._leg_departures:
             return None
-        last_dep_req = self._leg_departures[-1][1]
+        last_dep_req = request if (request and request.startswith("MoveOff(")) else self._leg_departures[-1][1]
         if not last_dep_req.startswith("MoveOff("):
             return None
         last_move_dir = parse_edge_direction(last_dep_req[len("MoveOff("):-1])
