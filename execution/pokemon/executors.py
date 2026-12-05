@@ -11853,6 +11853,7 @@ Press: <one of a, b, start, up, down, left, right>
                 f"facing {facing_now} — do NOT press {press} here again)"
             )
         self.press_outcomes.append(outcome_label)
+        return True
 
     def _extract_counted_directional_legs(self) -> List[Tuple[str, int]]:
         task_str = self._task or ""
@@ -12186,6 +12187,13 @@ Press: <one of a, b, start, up, down, left, right>
                     ):
                         break
                     new_p = self._current_map_place()
+                    if (
+                        cur_p is not None
+                        and new_p is not None
+                        and new_p[0] != cur_p[0]
+                        and (is_directional_walk or self._is_warp_transition_task(self._task or "", self.termination))
+                    ):
+                        return self._finish(FREE_OK, "termination_met")
                     if new_p == cur_p and not self._last_was_turn_at_place:
                         break
             if self._effective_state(after_frame) == AgentState.IN_BATTLE or is_battle_screen(after_frame):
