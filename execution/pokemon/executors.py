@@ -212,9 +212,15 @@ def captured_dialogue_crops(records: List[EnvironmentStepRecord]) -> List[Any]:
                         and not has_menu_cursor(candidate_frame)
                     )
                     or is_overworld_confirmation_subbox(candidate_frame)
+                    or (
+                        has_bottom_dialogue_box(candidate_frame)
+                        and not has_menu_cursor(candidate_frame)
+                        and not is_battle_screen(candidate_frame)
+                    )
                 ):
                     crop = extract_bottom_dialogue_crop(candidate_frame)
-                    if crop is not None:
+                    last = rec_crops[-1] if rec_crops else (crops[-1] if crops else None)
+                    if crop is not None and not (last is not None and np.array_equal(last, crop)):
                         rec_crops.append(crop)
         crops.extend(rec_crops)
     return crops
