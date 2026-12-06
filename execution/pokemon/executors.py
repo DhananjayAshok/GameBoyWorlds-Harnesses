@@ -9999,6 +9999,9 @@ Press: <one of up, down, left, right, confirm, back>
             return False
         if not q_before and q_after:
             return False
+        lines_after = read_dialogue_box_lines(after_frame)
+        if not q_before and any(lines_after) and read_dialogue_box_lines(before_frame) == lines_after:
+            return False
         return True
 
     def _should_settle_mid_menu_typewriter_dialogue(
