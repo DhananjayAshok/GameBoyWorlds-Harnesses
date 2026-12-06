@@ -26,8 +26,19 @@ STILL_LIMIT = 40
 STILL_BUTTONS = ("a", "b")
 
 
+def gamma_table(gamma: float) -> Optional[np.ndarray]:
+    if gamma <= 0 or gamma == 1.0:
+        return None
+    return np.round(255.0 * (np.arange(256) / 255.0) ** gamma).astype(np.uint8)
+
+
+FRAME_GAMMA_TABLE = gamma_table(float(os.environ.get("FRAME_GAMMA") or 1.0))
+
+
 def to_frame(png: bytes) -> np.ndarray:
     frame = np.array(Image.open(io.BytesIO(png)))
+    if FRAME_GAMMA_TABLE is not None and frame.dtype == np.uint8:
+        frame = FRAME_GAMMA_TABLE[frame]
     return frame[:, :, None] if frame.ndim == 2 else frame
 
 
