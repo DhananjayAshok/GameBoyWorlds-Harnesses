@@ -81,6 +81,8 @@ def cell_part(quarters) -> str:
 
 SIGN_OBJECT_TAGS = ("sign", "interactable object", "item")
 WARP_QUARTER_TAGS = ("entrance", "staircase", "elevator")
+WALKED_GROUND = "ground the player has walked across"
+WALKED_RELABEL_TAGS = ("obstacle", "water")
 REACHABILITY_OBJECT_TAGS = ("entrance", "staircase", "elevator", "interactable object", "item", "npc", "sign")
 MIN_WARP_QUARTERS = 2
 TABLETOP_OBJECT_PATTERN = re.compile(
@@ -461,6 +463,8 @@ def is_plain_tabletop_quarter(
 
 
 def normalize_tabletop_tag(tag: str, description: Optional[str], image: Optional[np.ndarray] = None) -> str:
+    if description == WALKED_GROUND:
+        return "ground"
     if is_solid_shade_piece(image) and int(image.max()) <= 60:
         return "obstacle"
     if tag in WARP_QUARTER_TAGS and is_solid_shade_piece(image):
@@ -917,7 +921,8 @@ class TileRecognizer(StrategistArtifact):
         if not water_tiles:
             return
         for tile in getattr(self, "tiles", ()):
-            if tile.tag in ("ground", "ground decoration", "obstacle", "unknown") and tile.image is not None:
+            if (tile.tag in ("ground", "ground decoration", "obstacle", "unknown") and tile.image is not None
+                    and tile.description != WALKED_GROUND):
                 arr = np.squeeze(np.asarray(tile.image))
                 if arr.shape != (8, 8):
                     continue

@@ -25,7 +25,8 @@ from execution.perception.pokemon.navigation import (BUILDING_WALL_INTERIOR_DESC
                                                      infer_spatial_patterned_floor_cells,
                                                      is_ridge_stair_step_cell,
                                                      is_walkable_pattern_learnable)
-from execution.perception.pokemon.tiles import (TileRecognizer, filter_cell_warp_quarter_tags,
+from execution.perception.pokemon.tiles import (WALKED_GROUND, WALKED_RELABEL_TAGS, TileRecognizer,
+                                                filter_cell_warp_quarter_tags, is_solid_shade_piece,
                                                 normalize_tabletop_tag)
 
 from .registration import (BLACK_LEVEL, _local_cells, _screen, _still_lit, grid_offset, grid_residual, has_structure,
@@ -49,6 +50,8 @@ TRANSITION_FLASH_CELLS = 40
 IRIS_WIPE_CELLS = 30
 MIN_MID_TONE_CELLS = 10
 MAX_STEP_FILL = 8
+WALKED_CELLS_NEEDED = 2
+SURF_TEXT = re.compile(r"\bsurf", re.IGNORECASE)
 # A cell counts as unchanged by a wipe if at most this fraction of its pixels changed.
 WIPE_CELL_CHANGE = 0.2
 # A wipe leaves at least this many unchanged cells for every changed one; a new room changes nearly all.
@@ -744,6 +747,8 @@ class GlobalMap(StrategistArtifact):
         self.ledge_patterns: set = set()
         self.left_ledge_patterns: set = set()
         self.walk_patterns: set = set()
+        self.walked_tiles: Dict[str, set] = {}
+        self.surf_used = False
         self.blocked_cells: List[set] = [set()]
         self.blocked_moves: List[Dict[Cell, set]] = [{}]
         self.healed_shifts: List[Dict[str, Any]] = []
@@ -888,6 +893,8 @@ class GlobalMap(StrategistArtifact):
         self.__dict__.setdefault("ledge_patterns", set())
         self.__dict__.setdefault("left_ledge_patterns", set())
         self.__dict__.setdefault("walk_patterns", set())
+        self.__dict__.setdefault("walked_tiles", {})
+        self.__dict__.setdefault("surf_used", False)
         self.__dict__.setdefault("blocked_cells", [set() for _ in self.segments])
         while len(self.blocked_cells) < len(self.segments):
             self.blocked_cells.append(set())
@@ -1653,6 +1660,41 @@ class GlobalMap(StrategistArtifact):
             return WALKABLE
         return kind
 
+    def _note_walked_cells(self, base_pos: Cell, delta: Cell, reported: Optional[int]) -> None:
+        lookup = getattr(self, "_tile_lookup", None)
+        dist = abs(delta[0]) + abs(delta[1])
+        if not lookup or self.anchor is None or (delta[0] == 0) == (delta[1] == 0) or dist > MAX_STEP_FILL:
+            return
+        sx = (delta[0] > 0) - (delta[0] < 0)
+        sy = (delta[1] > 0) - (delta[1] < 0)
+        pieces = dict(_local_cells(self.anchor))
+        for i in (range(1, dist + 1) if dist == (reported or 1) else (dist,)):
+            piece = pieces.get((sx * i, sy * i))
+            if piece is None:
+                continue
+            place = (self.segment, (base_pos[0] + sx * i, base_pos[1] + sy * i))
+            for tile_hash in set(self._cell_hashes(split_quarters(piece))):
+                tile = lookup.get(tile_hash)
+                if tile is None or is_solid_shade_piece(getattr(tile, "image", None)):
+                    continue
+                tag = self._normalized_tile_tag(tile_hash, tile)
+                if tag not in WALKED_RELABEL_TAGS or (tag == "water" and self.surf_used):
+                    continue
+                self.walked_tiles.setdefault(tile_hash, set()).add(place)
+        self._relabel_walked_tiles(lookup)
+
+    def _relabel_walked_tiles(self, lookup: Dict[str, Any]) -> None:
+        relabelled = 0
+        for tile_hash, places in self.walked_tiles.items():
+            tile = lookup.get(tile_hash)
+            if tile is not None and len(places) >= WALKED_CELLS_NEEDED and tile.description != WALKED_GROUND:
+                tile.tag, tile.description = "ground", WALKED_GROUND
+                relabelled += 1
+        if relabelled:
+            self.stats["walked_tiles_relabelled"] += relabelled
+            self._refresh_global_sig = None
+            self._refresh_seg_sigs = None
+
     def _learn_walkable(self, cell: "MapCell") -> int:
         pattern = cell.hashes
         if any(h is None for h in pattern) or not self._can_learn_walkable(cell.tags, pattern, cell.pixels):
@@ -1783,6 +1825,8 @@ class GlobalMap(StrategistArtifact):
             else getattr(self, "_tile_lookup", None)
         )
         text = (dialogue_text or "").strip()
+        if SURF_TEXT.search(text):
+            self.surf_used = True
         if text and self.GUARD_REFUSAL_DIALOGUE_PATTERN.search(text):
             self.record_guarded_chokepoint(target=target)
         if text and re.search(r"\bfruit[-\s]*bearing\s+tree\b", text, re.IGNORECASE):
@@ -2811,6 +2855,8 @@ class GlobalMap(StrategistArtifact):
                         placement_rejected = True
             if not placement_rejected:
                 if not structural:
+                    if prev_residual == (0, 0) and self.residual == (0, 0):
+                        self._note_walked_cells(base_pos, delta, reported)
                     self._learn_ledges(base_pos, pos, direction)
                     if (delta[0] == 0) != (delta[1] == 0) and 1 < abs(delta[0]) + abs(delta[1]) <= MAX_STEP_FILL:
                         sx = (delta[0] > 0) - (delta[0] < 0)
@@ -6448,6 +6494,7 @@ class GlobalMap(StrategistArtifact):
 
     def refresh(self, tile_lookup: Dict[str, Any]) -> int:
         self._tile_lookup = tile_lookup
+        self._relabel_walked_tiles(tile_lookup)
         self._sync_guarded_refusal_targets_from_npcs()
         while len(self.blocked_cells) < len(self.segments):
             self.blocked_cells.append(set())
