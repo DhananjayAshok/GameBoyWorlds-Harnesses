@@ -51,6 +51,8 @@ IRIS_WIPE_CELLS = 30
 MIN_MID_TONE_CELLS = 10
 MAX_STEP_FILL = 8
 WALKED_CELLS_NEEDED = 2
+RARE_PATTERN_CELLS = 2
+UNTRIED_OBJECTS_SHOWN = 4
 SURF_TEXT = re.compile(r"\bsurf", re.IGNORECASE)
 # A cell counts as unchanged by a wipe if at most this fraction of its pixels changed.
 WIPE_CELL_CHANGE = 0.2
@@ -748,6 +750,7 @@ class GlobalMap(StrategistArtifact):
         self.left_ledge_patterns: set = set()
         self.walk_patterns: set = set()
         self.walked_tiles: Dict[str, set] = {}
+        self.probed: Dict[int, set] = {}
         self.surf_used = False
         self.blocked_cells: List[set] = [set()]
         self.blocked_moves: List[Dict[Cell, set]] = [{}]
@@ -894,6 +897,7 @@ class GlobalMap(StrategistArtifact):
         self.__dict__.setdefault("left_ledge_patterns", set())
         self.__dict__.setdefault("walk_patterns", set())
         self.__dict__.setdefault("walked_tiles", {})
+        self.__dict__.setdefault("probed", {})
         self.__dict__.setdefault("surf_used", False)
         self.__dict__.setdefault("blocked_cells", [set() for _ in self.segments])
         while len(self.blocked_cells) < len(self.segments):
@@ -1682,6 +1686,34 @@ class GlobalMap(StrategistArtifact):
                     continue
                 self.walked_tiles.setdefault(tile_hash, set()).add(place)
         self._relabel_walked_tiles(lookup)
+
+    def note_probe(self, place: Tuple[int, Cell], direction: str) -> None:
+        if direction not in DIRECTIONS:
+            return
+        segment, pos = self.resolve(*place)
+        dx, dy = DIRECTIONS[direction]
+        self.probed.setdefault(segment, set()).add((pos[0] + dx, pos[1] + dy))
+
+    def untried_objects(self, limit: int = UNTRIED_OBJECTS_SHOWN) -> List[Cell]:
+        seg = self.segments[self.segment]
+        if not seg or self.pos is None:
+            return []
+        probed = self.probed.get(self.segment, set())
+        reachable = self.reachable_cells(self.segment)
+        counts = Counter(c.hashes for c in seg.values())
+        found = []
+        for cell, c in seg.items():
+            if (c.kind != BLOCKED or is_door(c) or "npc" in (c.tags or ()) or None in c.hashes
+                    or counts[c.hashes] > RARE_PATTERN_CELLS
+                    or c.pixels is None or int(c.pixels.min()) == int(c.pixels.max())):
+                continue
+            around = [(cell[0] + dx, cell[1] + dy) for dx, dy in DIRECTIONS.values()]
+            if cell in probed or any(near in probed for near in around):
+                continue
+            if any(near in reachable for near in around):
+                found.append(cell)
+        found.sort(key=lambda cell: abs(cell[0] - self.pos[0]) + abs(cell[1] - self.pos[1]))
+        return found[:limit]
 
     def _relabel_walked_tiles(self, lookup: Dict[str, Any]) -> None:
         relabelled = 0

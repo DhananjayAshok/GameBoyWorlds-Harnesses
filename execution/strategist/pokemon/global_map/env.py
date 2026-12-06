@@ -97,7 +97,8 @@ class MappingEnvironment:
         self.last_step_event: Optional[StepEvent] = None
 
     def step_high_level_action(self, action, **kwargs):
-        from execution.game_api import AgentState, MenuAction, OpenMenuAction
+        from execution.game_api import (AgentState, InteractAction, LowLevelAction, LowLevelActions, MenuAction,
+                                        OpenMenuAction)
         from execution.perception.pokemon.battle import (
             is_battle_screen,
             is_blank_or_fade_frame,
@@ -113,9 +114,15 @@ class MappingEnvironment:
         elif before_state == AgentState.FREE_ROAM and before_frame is not None and is_pokedex_or_fullscreen_card_screen(before_frame):
             before_state = AgentState.IN_DIALOGUE
         was_free = before_state == AgentState.FREE_ROAM
+        pressed_a = isinstance(action, type) and (
+            issubclass(action, InteractAction)
+            or (issubclass(action, LowLevelAction) and LowLevelActions.PRESS_BUTTON_A in kwargs.values()))
+        probe = ((self._map.segment, self._map.pos), self.facing) if was_free and pressed_a and self.facing else None
         result = self._env.step_high_level_action(action, **kwargs)
         try:
             info = result[4] or {}
+            if probe is not None and not info.get("invalid_action"):
+                self._map.note_probe(*probe)
             if (info.get("pokemon_core", {}).get("n_battles_lost", 0)
                     > before.get("pokemon_core", {}).get("n_battles_lost", 0)):
                 self._map.record_defeat()

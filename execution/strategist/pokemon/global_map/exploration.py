@@ -7,7 +7,7 @@ from .text import (LEGEND, _door_priority_tier, _mapped_paths_from_start, _obsta
                    _outdoor_town_door_context, _unentered_door_cues, ascii_window, blocked_moves_lines,
                    current_locality_has_active_targets, cuttable_obstacle_lines, door_lines, elsewhere_lines,
                    frontier_tag, frontier_targets, project_route_next_leg, route_lines, sector,
-                   traversed_walkway_lines)
+                   traversed_walkway_lines, untried_object_lines)
 
 if TYPE_CHECKING:
     from .model import Cell, GlobalMap
@@ -69,6 +69,8 @@ def explore_text(
     lines += cuttable_obstacle_lines(gmap, local_kinds, blocked_moves=blocked_moves)
     frontier_cells = list(gmap.frontier())
     edge = len(frontier_cells)
+    if not edge:
+        lines += untried_object_lines(gmap)
     doors = gmap.reachable_door_list()
     unentered = sum(door["leads_to"] is None for door in doors)
     visits_here = gmap.visits[gmap.segment] if 0 <= gmap.segment < len(gmap.visits) else {}

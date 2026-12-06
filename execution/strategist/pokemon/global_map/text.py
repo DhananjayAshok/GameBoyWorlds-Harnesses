@@ -458,6 +458,21 @@ EXIT_BUCKET = 4
 EXIT_TRIES_LIMIT = 2
 
 
+def untried_object_lines(gmap: GlobalMap) -> List[str]:
+    if gmap.is_indoor_building_segment(gmap.segment) or any(
+            door["leads_to"] is None for door in gmap.reachable_door_list()):
+        return []
+    cells = gmap.untried_objects()
+    if not cells:
+        return []
+    px, py = gmap.pos
+    spots = ", ".join(f"({x - px}, {y - py})" for x, y in cells)
+    return [f"Before treating this area as a dead end: {len(cells)} object(s) beside the walkable ground look unlike "
+            f"anything else here and nobody has pressed A on them yet, at {spots} (x = steps right, y = steps up from "
+            f"the player). Stand next to each, face it and press A; a hole, a crack, a switch or an odd rock can be "
+            f"the way on."]
+
+
 def exit_key(segment: int, cell: Cell) -> Tuple[int, int, int]:
     return segment, cell[0] // EXIT_BUCKET, cell[1] // EXIT_BUCKET
 

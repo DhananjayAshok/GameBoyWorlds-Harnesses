@@ -58,6 +58,7 @@ from execution.strategist.pokemon.global_map.text import (
     door_lines,
     frontier_targets,
     traversed_walkway_lines,
+    untried_object_lines,
 )
 from execution.report import ExecutorReport
 from execution.supervisors.base import Supervisor
@@ -1205,6 +1206,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 lines.append(f"- ({t['dx']}, {t['dy']}): {t['steps']} steps {t['sector']} ({route_note})")
         elif frontier_count == 0:
             lines.append("All reachable map edges in this area have been explored (0 unexplored edge squares remaining).")
+            lines += untried_object_lines(gmap)
         hp_block = self._party_hp_block()
         if hp_block:
             lines.insert(1 if lines else 0, hp_block)
