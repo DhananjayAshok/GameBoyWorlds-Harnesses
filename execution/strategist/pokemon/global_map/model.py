@@ -53,6 +53,7 @@ MAX_STEP_FILL = 8
 WALKED_CELLS_NEEDED = 2
 RARE_PATTERN_CELLS = 2
 UNTRIED_OBJECTS_SHOWN = 4
+UNTRIED_OFFERS_PER_AREA = 8
 SURF_TEXT = re.compile(r"\bsurf", re.IGNORECASE)
 # A cell counts as unchanged by a wipe if at most this fraction of its pixels changed.
 WIPE_CELL_CHANGE = 0.2
@@ -751,6 +752,8 @@ class GlobalMap(StrategistArtifact):
         self.walk_patterns: set = set()
         self.walked_tiles: Dict[str, set] = {}
         self.probed: Dict[int, set] = {}
+        self.offered: Dict[int, Dict[Cell, int]] = {}
+        self.offer_episode = 0
         self.surf_used = False
         self.blocked_cells: List[set] = [set()]
         self.blocked_moves: List[Dict[Cell, set]] = [{}]
@@ -898,6 +901,8 @@ class GlobalMap(StrategistArtifact):
         self.__dict__.setdefault("walk_patterns", set())
         self.__dict__.setdefault("walked_tiles", {})
         self.__dict__.setdefault("probed", {})
+        self.__dict__.setdefault("offered", {})
+        self.__dict__.setdefault("offer_episode", 0)
         self.__dict__.setdefault("surf_used", False)
         self.__dict__.setdefault("blocked_cells", [set() for _ in self.segments])
         while len(self.blocked_cells) < len(self.segments):
@@ -1712,8 +1717,14 @@ class GlobalMap(StrategistArtifact):
                 continue
             if any(near in reachable for near in around):
                 found.append(cell)
-        found.sort(key=lambda cell: abs(cell[0] - self.pos[0]) + abs(cell[1] - self.pos[1]))
-        return found[:limit]
+        offered = self.offered.setdefault(self.segment, {})
+        found = [cell for cell in found if offered.get(cell, self.offer_episode) >= self.offer_episode]
+        found.sort(key=lambda cell: (cell not in offered, abs(cell[0] - self.pos[0]) + abs(cell[1] - self.pos[1])))
+        room = max(0, UNTRIED_OFFERS_PER_AREA - sum(1 for cell in offered if cell not in found))
+        found = found[:min(limit, room)]
+        for cell in found:
+            offered.setdefault(cell, self.offer_episode)
+        return found
 
     def _relabel_walked_tiles(self, lookup: Dict[str, Any]) -> None:
         relabelled = 0

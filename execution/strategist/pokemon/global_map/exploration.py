@@ -267,6 +267,8 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
     """The map section of the dispatch prompt and, when exploring, the target that overrides the task.
     Does not change the map: the caller applies override["until"] with `keep_exploring`."""
     recent = list(recent_episodes)
+    if episode is not None:
+        gmap.offer_episode = episode
     stale = gmap.episodes_without_new_cells(recent)
     targets, mass = frontier_targets(gmap, local_kinds, blocked_moves=blocked_moves)
     import re
