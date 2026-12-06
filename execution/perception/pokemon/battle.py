@@ -1,8 +1,12 @@
 import re
+from collections import deque
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
 import numpy as np
 
+PLAYER_SPRITE_WINDOW = 12
+PLAYER_SPRITE_MISS_LIMIT = 4
+_walked_frames_missing: deque = deque(maxlen=PLAYER_SPRITE_WINDOW)
 TILE_SIZE = 8
 GRID_COLS = 20
 GRID_ROWS = 18
@@ -3029,7 +3033,19 @@ def has_party_subbox(frame: np.ndarray) -> bool:
     return False
 
 
+def note_walked_frame(frame: np.ndarray) -> None:
+    _walked_frames_missing.append(_player_sprite_looks_missing(frame))
+
+
+def player_sprite_readable() -> bool:
+    return sum(_walked_frames_missing) < PLAYER_SPRITE_MISS_LIMIT
+
+
 def is_missing_overworld_player_sprite(frame: np.ndarray) -> bool:
+    return player_sprite_readable() and _player_sprite_looks_missing(frame)
+
+
+def _player_sprite_looks_missing(frame: np.ndarray) -> bool:
     """Return True if the overworld player sprite is absent from the center tile [64:80, 64:80] (e.g. during a drop-in warp)."""
     if frame is None:
         return False

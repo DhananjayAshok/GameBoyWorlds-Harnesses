@@ -412,6 +412,12 @@ class RemoteEnvironment:
     def _finish(self, action: Type, kwargs: dict, out: dict, transition: dict, action_success):
         self._absorb(out, frame_changed=bool(transition.get("frame_changed")))
         action_return = transition.get("action_return")
+        if (isinstance(action, type) and issubclass(action, MoveStepsAction)
+                and int((action_return or {}).get("n_steps_taken") or 0) > 0
+                and self._info["pokemon_core"]["screen"].kind == "overworld"):
+            from execution.perception.pokemon.battle import note_walked_frame
+
+            note_walked_frame(self._info["core"]["current_frame"])
         states = [{"core": {}, "ocr": {"ocr_regions": {kind: to_frames(crops) for kind, crops in ocr.items()
                                                        if crops}}}
                   for ocr in (transition.get("ocr") or [{}])]
