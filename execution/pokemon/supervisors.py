@@ -5043,44 +5043,25 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return None
         cur_seg, cur_pos = place
         s_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
-        if cur_seg == s_seg:
+        if cur_seg == s_seg or not gmap.is_indoor_building_segment(cur_seg):
             return None
-        is_indoor = (
-            gmap.is_indoor_building_segment(cur_seg)
-            if hasattr(gmap, "is_indoor_building_segment")
-            else (gmap.info(cur_seg).kind == "building")
-        )
-        if not is_indoor:
+        if self._pending_invited_table_object_target(self._active_subgoal or self._task or "", [], self._current_frame()) is not None:
             return None
-        interacted_here_count = 0
-        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-            try:
-                if gmap.resolve(p_seg, p_pos)[0] == cur_seg:
-                    interacted_here_count += 1
-            except Exception:  # noqa: BLE001
-                pass
-        completed_1door = (
-            hasattr(gmap, "is_completed_single_door_room")
-            and gmap.is_completed_single_door_room(
-                cur_seg,
-                extra_interacted_count=interacted_here_count,
-            )
-        )
-        if not completed_1door and max(0, self._max_steps - self._calls) < 2:
-            return None
-        if gmap.frontier(cur_seg) and not completed_1door:
-            return None
-        if not completed_1door and hasattr(gmap, "is_compact_enclosed_room") and not gmap.is_compact_enclosed_room(cur_seg):
+        interacted_here = self._places_in_segment(gmap, getattr(self, "_interacted_places", ()), cur_seg)
+        completed_1door = gmap.is_completed_single_door_room(cur_seg, extra_interacted_count=len(interacted_here))
+        if not completed_1door and (
+            max(0, self._max_steps - self._calls) < 2
+            or gmap.frontier(cur_seg)
+            or not gmap.is_compact_enclosed_room(cur_seg)
+        ):
             return None
         seg_cells = gmap.segments[cur_seg] if 0 <= cur_seg < len(gmap.segments) else {}
         walk_cells = [g for g, mc in seg_cells.items() if mc.kind == WALKABLE]
-        max_walk_cells = 90 if completed_1door else 64
-        if not walk_cells or len(walk_cells) > max_walk_cells:
+        if not walk_cells or len(walk_cells) > (90 if completed_1door else 64):
             return None
         w_xmin, w_xmax = min(g[0] for g in walk_cells), max(g[0] for g in walk_cells)
         w_ymin, w_ymax = min(g[1] for g in walk_cells), max(g[1] for g in walk_cells)
-        max_w_height = 12 if completed_1door else 8
-        if (w_xmax - w_xmin + 1) > 10 or (w_ymax - w_ymin + 1) > max_w_height:
+        if (w_xmax - w_xmin + 1) > 12 or (w_ymax - w_ymin + 1) > (12 if completed_1door else 8):
             return None
         doors_here = gmap.reachable_door_list(cur_seg)
         unentered_doors = [d for d in doors_here if d.get("leads_to") is None and d.get("cells")]
@@ -5092,24 +5073,14 @@ class PokemonPlayThroughSupervisor(Supervisor):
             d for d in doors_here
             if d.get("leads_to") is not None and gmap.resolve(d["leads_to"], (0, 0))[0] != s_seg and d.get("cells")
         ]
-        if len(doors_here) == 2 and len(unentered_doors) == 0 and not other_entered_doors and len(entered_doors) == 2:
+        if len(doors_here) == 2 and not unentered_doors and not other_entered_doors and len(entered_doors) == 2:
             d0_dist = min(abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]) for c in entered_doors[0]["cells"])
             d1_dist = min(abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]) for c in entered_doors[1]["cells"])
             if d0_dist != d1_dist:
                 other_entered_doors = [entered_doors[1] if d0_dist < d1_dist else entered_doors[0]]
-        is_traversed_two_door_connector = (
-            len(doors_here) == 2 and len(unentered_doors) == 0 and len(other_entered_doors) == 1
-        )
-        interacted_here: set = set()
-        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-            try:
-                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                if r_seg == cur_seg:
-                    interacted_here.add(r_pos)
-            except Exception:  # noqa: BLE001
-                pass
+        is_traversed_two_door_connector = len(doors_here) == 2 and not unentered_doors and len(other_entered_doors) == 1
         npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
-        if not is_traversed_two_door_connector:
+        if not is_traversed_two_door_connector and not completed_1door:
             if npc_reg is not None and hasattr(npc_reg, "map_people"):
                 try:
                     marks = list(npc_reg.map_people(gmap, cur_seg))
@@ -5118,74 +5089,44 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if len(marks) > 2:
                     return None
                 talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"} | interacted_here
-                for m in marks:
-                    if getattr(m, "talked", "no") != "no":
-                        continue
-                    if not any(abs(m.square[0] - ts[0]) + abs(m.square[1] - ts[1]) <= 1 for ts in talked_squares):
-                        return None
+                if any(
+                    getattr(m, "talked", "no") == "no"
+                    and not any(abs(m.square[0] - ts[0]) + abs(m.square[1] - ts[1]) <= 1 for ts in talked_squares)
+                    for m in marks
+                ):
+                    return None
             elif not interacted_here:
                 return None
-        if not interacted_here and not is_traversed_two_door_connector:
+        if not interacted_here and not is_traversed_two_door_connector and not completed_1door:
             return None
-        if len(doors_here) == 2 and len(unentered_doors) == 0 and len(other_entered_doors) == 1:
-            target_cell = min(
-                other_entered_doors[0]["cells"],
-                key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]),
-            )
+        if is_traversed_two_door_connector:
+            target_cell = min(other_entered_doors[0]["cells"], key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]))
             rel_c = (target_cell[0] - cur_pos[0], target_cell[1] - cur_pos[1])
             self._auto_appended_small_building_exit = True
-            return (
-                f"The player has walked across the room to the outgoing doorway at {rel_c} "
-                f"(area coordinate {target_cell}) and exited into the area beyond."
-            )
+            return f"The player has walked across the room to the outgoing doorway at {rel_c} (area coordinate {target_cell}) and exited into the area beyond."
         if len(doors_here) == 2 and len(unentered_doors) == 1:
-            target_cell = min(
-                unentered_doors[0]["cells"],
-                key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]),
-            )
+            target_cell = min(unentered_doors[0]["cells"], key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]))
             rel_c = (target_cell[0] - cur_pos[0], target_cell[1] - cur_pos[1])
             mc = seg_cells.get(target_cell)
             is_stairs = mc is not None and "staircase" in getattr(mc, "tags", ())
-            is_perim_mat = (
-                hasattr(gmap, "is_perimeter_exit_mat_door")
-                and gmap.is_perimeter_exit_mat_door(unentered_doors[0], segment=cur_seg)
-            )
-            if is_perim_mat and not is_stairs:
+            if gmap.is_perimeter_exit_mat_door(unentered_doors[0], segment=cur_seg) and not is_stairs:
                 self._auto_appended_small_building_exit = True
-                return (
-                    f"The player has walked to the exit mat at {rel_c} "
-                    f"(area coordinate {target_cell}) and exited the building back outside."
-                )
+                return f"The player has walked to the exit mat at {rel_c} (area coordinate {target_cell}) and exited the building back outside."
             portal_word = "staircase" if is_stairs else "outgoing doorway"
             self._auto_appended_small_building_exit = True
-            return (
-                f"The player has walked to the unentered {portal_word} at {rel_c} "
-                f"(area coordinate {target_cell}) and stepped onto it to enter the area beyond."
-            )
-        if (
-            len(doors_here) == 1
-            and (
-                (len(unentered_doors) == 0 and len(entered_doors) == 1)
-                or (
-                    len(unentered_doors) == 1
-                    and hasattr(gmap, "is_perimeter_exit_mat_door")
-                    and gmap.is_perimeter_exit_mat_door(unentered_doors[0], segment=cur_seg)
-                )
-            )
+            return f"The player has walked to the unentered {portal_word} at {rel_c} (area coordinate {target_cell}) and stepped onto it to enter the area beyond."
+        if len(doors_here) == 1 and (
+            (not unentered_doors and len(entered_doors) == 1)
+            or (len(unentered_doors) == 1 and gmap.is_perimeter_exit_mat_door(unentered_doors[0], segment=cur_seg))
         ):
-            if re.search(r"\b(?:buy|purchase|shop|mart|heal|nurse|pc|computer)\b", self._task or "", re.IGNORECASE):
+            if re.search(r"\b(?:buy|purchase|sell|heal|nurse|pc|computer|deposit|withdraw)\b", self._task or "", re.IGNORECASE):
                 return None
             sole_exit_door = entered_doors[0] if entered_doors else unentered_doors[0]
-            target_cell = min(
-                sole_exit_door["cells"],
-                key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]),
-            )
+            cand_cells = [c for c in sole_exit_door["cells"] if c != cur_pos] or sole_exit_door["cells"]
+            target_cell = min(cand_cells, key=lambda c: abs(c[0] - cur_pos[0]) + abs(c[1] - cur_pos[1]))
             rel_c = (target_cell[0] - cur_pos[0], target_cell[1] - cur_pos[1])
             self._auto_appended_small_building_exit = True
-            return (
-                f"The player has walked to the exit mat at {rel_c} "
-                f"(area coordinate {target_cell}) and exited the building back outside."
-            )
+            return f"The player has walked to the exit mat at {rel_c} (area coordinate {target_cell}) and exited the building back outside."
         return None
 
     def _should_stop_before_returning_exit_subgoal(self, subgoal: str, subgoal_index: int) -> Optional[str]:
@@ -6712,7 +6653,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         ):
             return None
         is_shop_context = bool(
-            re.search(r"\b(?:buy|purchase|sell|shop|mart)\b", raw_context, re.IGNORECASE)
+            re.search(r"\b(?:buy|purchase|sell|shop\s+menu)\b", raw_context, re.IGNORECASE)
         )
         gmap = self._global_map()
         if gmap is None or before_place is None or after_place is None or self._start_place is None:
@@ -6722,7 +6663,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
         s_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
         if a_seg == s_seg:
             return None
-        if not hasattr(gmap, "is_compact_enclosed_room") or not gmap.is_compact_enclosed_room(a_seg):
+        interacted_here = self._places_in_segment(gmap, getattr(self, "_interacted_places", ()), a_seg)
+        completed_1door = gmap.is_completed_single_door_room(a_seg, extra_interacted_count=len(interacted_here))
+        is_compact = gmap.is_compact_enclosed_room(a_seg)
+        if not is_compact and not (completed_1door and action == "Interact"):
             return None
         doors_here = list(gmap.reachable_door_list(a_seg) or [])
         if not doors_here:
@@ -6844,14 +6788,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if not self._is_compact_room_exploration_subgoal(subgoal):
                 return None
 
-        interacted_here: set = set()
-        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-            try:
-                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                if r_seg == a_seg:
-                    interacted_here.add(r_pos)
-            except Exception:  # noqa: BLE001
-                pass
+        if self._pending_invited_table_object_target(subgoal, [], after_frame) is not None:
+            return None
 
         item_candidates: List[Tuple[int, Tuple[int, int]]] = []
         for (lx, ly) in sorted(
@@ -6979,7 +6917,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             )
             return summary, ("Interact", f"item at {rel_item}"), next_reasoning, new_idx, False
 
-        if untalked_on_screen:
+        if untalked_on_screen and is_compact:
             _, rel_person = untalked_on_screen[0]
             summary = f"{action_summary}; the next untalked-to person in the room is visible at {rel_person}."
             next_reasoning = (
@@ -6988,7 +6926,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             )
             return summary, ("Interact", f"person at {rel_person}"), next_reasoning, new_idx, False
 
-        if item_candidates:
+        if item_candidates and is_compact:
             _, rel_item = item_candidates[0]
             summary = f"{action_summary}; an uncollected item ball is visible on screen at {rel_item}."
             next_reasoning = (
@@ -6997,22 +6935,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
             )
             return summary, ("Interact", f"item at {rel_item}"), next_reasoning, new_idx, False
 
-        untalked_n = (
-            gmap._unexplored_indoor_people_count(a_seg)
-            if hasattr(gmap, "_unexplored_indoor_people_count")
-            else 0
-        )
-        uncollected_items_n = (
-            gmap._uncollected_indoor_items_count(a_seg, exclude_squares=interacted_here)
-            if hasattr(gmap, "_uncollected_indoor_items_count")
-            else 0
-        )
-        has_uninteracted_mark = any(
-            getattr(m, "talked", "no") == "no"
-            and not _is_talked_or_vacated_neighbor(m.square)
+        untalked_n = gmap._unexplored_indoor_people_count(a_seg)
+        uncollected_items_n = gmap._uncollected_indoor_items_count(a_seg, exclude_squares=interacted_here)
+        has_uninteracted_mark = not completed_1door and any(
+            getattr(m, "talked", "no") == "no" and not _is_talked_or_vacated_neighbor(m.square)
             for m in marks
         )
-        frontiers = gmap.frontier(a_seg)
+        frontiers = [] if completed_1door else gmap.frontier(a_seg)
         if untalked_n > 0 or uncollected_items_n > 0 or has_uninteracted_mark or frontiers:
             return None
 
@@ -7024,6 +6953,11 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     break
                 if not self._is_compact_room_exploration_subgoal(self.plan[idx_cand]):
                     break
+            if exit_idx is None and new_idx == len(self.plan) - 1 and completed_1door:
+                auto_sg = self._auto_small_building_traversal_or_exit_subgoal()
+                if auto_sg is not None:
+                    self.plan.append(auto_sg)
+                    exit_idx = len(self.plan) - 1
         if exit_idx is not None:
             door_warp_cells = [
                 c for c in sole_door["cells"]

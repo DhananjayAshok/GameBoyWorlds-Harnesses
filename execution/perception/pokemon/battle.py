@@ -864,7 +864,8 @@ def classify_overworld_settle_tick(
         regime = OVERWORLD_SETTLE_REGIME_CAMERA_SCROLL
     elif frame_changing:
         is_continuous = bboxes_are_spatially_continuous(tracked_sprite_bbox, sprite_bbox, max_tile_gap=3)
-        if not scripted_walk_completed and static_ticks_since_event <= 3 and is_continuous:
+        max_gap_ticks = 3 if saw_emote_or_dialogue else (2 if tracked_sprite_bbox is not None else 0)
+        if not scripted_walk_completed and static_ticks_since_event <= max_gap_ticks and is_continuous:
             regime = OVERWORLD_SETTLE_REGIME_SCRIPTED_SPRITE_WALK
         else:
             regime = OVERWORLD_SETTLE_REGIME_STATIC_OR_AMBIENT
