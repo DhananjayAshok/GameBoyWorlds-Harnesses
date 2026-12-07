@@ -289,11 +289,6 @@ def _is_periodic_open_step(before: np.ndarray, after: np.ndarray, ux: int, uy: i
     behind = before[r_behind:r_behind + GRID_SKIP, c_behind:c_behind + GRID_SKIP]
     if ahead.shape != (GRID_SKIP, GRID_SKIP) or behind.shape != (GRID_SKIP, GRID_SKIP):
         return False
-    if uy != 0:
-        overhang = PLAYER_ROW * GRID_SKIP - PLAYER_BOX[0]
-        if 0 < overhang < GRID_SKIP:
-            ahead = ahead[:GRID_SKIP - overhang, :]
-            behind = behind[:GRID_SKIP - overhang, :]
     if int(ahead.max()) <= int(ahead.min()):
         return False
     return float((ahead != behind).mean()) <= 0.05
