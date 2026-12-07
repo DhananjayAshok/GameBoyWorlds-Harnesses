@@ -1369,9 +1369,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
     _NON_MOVEMENT_COORD_SUBGOAL_RE = re.compile(
         r"\b(?:door(?:way)?s?|entrances?|exits?|mats?|stair(?:s|cases?)?|ladders?|elevators?"
         r"|talk(?:s|ed|ing)?|speak(?:s|ing)?|spoke|spoken|chat(?:s|ted|ting)?"
-        r"|interact(?:s|ed|ing)?|heal(?:s|ed|ing)?|battl(?:e|es|ed|ing)|fight(?:s|ing)?|fought|challeng(?:e|es|ed|ing)"
+        r"|interact(?:s|ed|ing)?|inspect(?:s|ed|ing)?|check(?:s|ed|ing)?|search(?:es|ed|ing)?|examin(?:e|es|ed|ing)"
+        r"|heal(?:s|ed|ing)?|battl(?:e|es|ed|ing)|fight(?:s|ing)?|fought|challeng(?:e|es|ed|ing)"
         r"|person|people|npcs?|clerks?|nurses?|attendants?|receptionists?|customers?|patrons?|residents?|trainers?|leaders?"
-        r"|boys?|girls?|man|men|woman|women|gentleman|lady|dialogue|conversations?)\b",
+        r"|boys?|girls?|man|men|woman|women|gentleman|lady|dialogue|conversations?"
+        r"|trash\s+cans?|bins?|bookshelves?|bookshelf|shelves|pc|computers?|machines?|statues?|posters?|clipboards?|notebooks?|journals?|cabinets?|stoves?|sinks?"
+        r"|cuttable|bush(?:es)?|trees?|shrubs?|saplings?|use[ds]?\s+cut|clear(?:s|ed|ing)?|chop(?:s|ped|ping)?)\b",
         re.IGNORECASE,
     )
 
