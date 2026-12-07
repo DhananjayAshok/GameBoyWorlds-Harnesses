@@ -2646,6 +2646,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         executor_report = f"{result['reason']} (code {result['code']})"
         if result.get("notes") and result.get("notes") != text:
             executor_report += f": {result['notes']}"
+        if move_tag and not getattr(report, "steps", None) and result.get("reason") == "arrived":
+            executor_report += " (0 movement actions executed — already standing on the adjacent approach tile; did NOT step into the target)" 
         remaining = [f"{n + 1}. {sg}" for n, sg in enumerate(self.plan) if n > subgoal_index]
         if remaining:
             remaining_block = PLAYTHROUGH_REMAINING_SUBGOALS_BLOCK.replace(
@@ -4851,7 +4853,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
             arrived_as_asked = gmap is not None and getattr(gmap.info(a_seg), "kind", None) == "outdoors"
         else:
             named = set(re.findall(r"[a-zé]{4,}", to_label.lower())) - self.GENERIC_PLACE_WORDS
-            arrived_as_asked = any(word in subgoal.lower() for word in named)
+            arrived_as_asked = any(word in subgoal.lower() for word in named) or (
+                not named and bool(re.search(r"\b(?:outdoor|outside|beyond|next\s+(?:room|floor|area)|inside)\b", subgoal, re.IGNORECASE))
+            )
         if not arrived_as_asked:
             return None
         after_frame = self._current_frame()
