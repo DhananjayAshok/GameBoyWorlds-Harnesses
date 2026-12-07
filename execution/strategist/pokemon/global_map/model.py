@@ -5345,21 +5345,10 @@ class GlobalMap(StrategistArtifact):
                         target_bp = (bp[0] + ox, bp[1] + oy) if bp in shifted_cells else bp
                         new_bm.setdefault(target_bp, set()).update(dirs)
                     self.blocked_moves[si] = new_bm
-                last_shifted_old_pos = next(
-                    (
-                        (self.resolve(s_tr, p_tr)[1][0] - ox, self.resolve(s_tr, p_tr)[1][1] - oy)
-                        for t_tr, s_tr, p_tr in reversed(self.trail)
-                        if self.resolve(s_tr, (0, 0))[0] == si and _in_shifted(t_tr)
-                    ),
-                    (0, 0),
-                )
-                last_shifted_new_pos = (last_shifted_old_pos[0] + ox, last_shifted_old_pos[1] + oy)
                 if self.resolve(self.segment, (0, 0))[0] == si and self.pos is not None and _in_shifted(self.step):
                     _, cur_rp = self.resolve(self.segment, self.pos)
-                    last_shifted_old_pos = cur_rp
-                    last_shifted_new_pos = (cur_rp[0] + ox, cur_rp[1] + oy)
                     self.segment = si
-                    self.pos = last_shifted_new_pos
+                    self.pos = (cur_rp[0] + ox, cur_rp[1] + oy)
                     if getattr(self, "_anchor_place", None) is not None and self.resolve(self._anchor_place[0], (0, 0))[0] == si:
                         _, arp = self.resolve(*self._anchor_place)
                         self._anchor_place = (si, (arp[0] + ox, arp[1] + oy))
@@ -5369,8 +5358,6 @@ class GlobalMap(StrategistArtifact):
                     "to_step": t_max_shift,
                     "ox": ox,
                     "oy": oy,
-                    "old_pos": last_shifted_old_pos,
-                    "new_pos": last_shifted_new_pos,
                 })
                 healed += 1
                 break
