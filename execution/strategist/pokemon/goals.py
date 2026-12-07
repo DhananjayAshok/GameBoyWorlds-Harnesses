@@ -100,7 +100,10 @@ class GoalSubtree:
             return None
         if len(path) == 1:
             return self
-        return next((found for subtree in self.subtrees if (found := subtree.at(path[1:])) is not None), None)
+        matches = [found for subtree in self.subtrees if (found := subtree.at(path[1:])) is not None]
+        if not matches:
+            return None
+        return next((m for m in matches if m.root.status in OPEN_STATUSES), matches[-1])
 
 
 class GoalTree(StrategistArtifact):
@@ -124,7 +127,20 @@ class GoalTree(StrategistArtifact):
 
     @update
     def add_under(self, path: GoalPath, child) -> GoalSubtree:
-        return self._at(path).add(child)
+        parent = self._at(path)
+        child_node = child.root if isinstance(child, GoalSubtree) else child
+        existing = next(
+            (st for st in reversed(parent.subtrees) if st.root.description == child_node.description),
+            None,
+        )
+        if existing is not None:
+            for name in GOAL_FIELDS:
+                setattr(existing.root, name, getattr(child_node, name))
+            if isinstance(child, GoalSubtree) and child.subtrees:
+                for sub in child.subtrees:
+                    existing.add(sub)
+            return existing
+        return parent.add(child)
 
     @update
     def set_status(self, path: GoalPath, status: str, reason: Optional[str] = None) -> None:
