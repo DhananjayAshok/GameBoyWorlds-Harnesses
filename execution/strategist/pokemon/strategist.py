@@ -605,7 +605,13 @@ def _non_exhausted_segment_items(gmap: GlobalMap) -> List[Dict[str, Any]]:
         if not seg or si in gmap.merged_into:
             continue
         info = gmap.info(si)
-        if info.kind == "outdoors":
+        is_indoor_or_cave_si = (
+            (hasattr(gmap, "is_indoor_building_segment") and gmap.is_indoor_building_segment(si))
+            or info.kind in ("building", "cave")
+        )
+        if not is_indoor_or_cave_si:
+            continue
+        if hasattr(gmap, "is_completed_single_door_room") and gmap.is_completed_single_door_room(si):
             continue
         reach = gmap.reachable_cells(si)
         f_cnt = len(gmap.frontier(si, reachable=reach))
@@ -675,7 +681,11 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
     if not text or not gmap.current:
         return text
     cur_seg, (px, py) = gmap.resolve(gmap.segment, gmap.pos)
-    frontiers_here = gmap.frontier(cur_seg)
+    frontiers_here = (
+        []
+        if (hasattr(gmap, "is_completed_single_door_room") and gmap.is_completed_single_door_room(cur_seg))
+        else gmap.frontier(cur_seg)
+    )
     cur_label = gmap.area_label(cur_seg)
     is_indoor_or_cave_cur = gmap.info(cur_seg).kind != "outdoors"
     non_exhausted = _non_exhausted_segment_items(gmap)
@@ -884,7 +894,7 @@ def _reconcile_notepad_branches_with_global_map(text: str, gmap: GlobalMap) -> s
                     break
                 skip_line = True
                 break
-            if in_immediate_plan and (it["f_cnt"] > 0 or it["u_doors"] > 0 or it["u_people"] > 0):
+            if in_immediate_plan and it["si"] == cur_seg and (it["f_cnt"] > 0 or it["u_doors"] > 0 or it["u_people"] > 0):
                 if re.search(
                     r"\b(?:clear|break)\s+the\s+(?:cracked\s+)?boulder\s+in(?:side)?\b|"
                     r"\breach\s+the\s+blocked\s+staircase\s+in(?:side)?\b|"

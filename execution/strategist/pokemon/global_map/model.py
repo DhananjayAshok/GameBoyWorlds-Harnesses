@@ -8185,6 +8185,59 @@ class GlobalMap(StrategistArtifact):
                 count += 1
         return count
 
+    def is_completed_single_door_room(
+        self,
+        segment: Optional[int] = None,
+        *,
+        allow_unlinked_perimeter_exit: bool = True,
+        extra_interacted_count: int = 0,
+    ) -> bool:
+        si = self.segment if segment is None else segment
+        si = self.resolve(si, (0, 0))[0]
+        if not (0 <= si < len(self.segments)) or not self.segments[si]:
+            return False
+        if not self.is_indoor_building_segment(si):
+            return False
+        if "gym" in (self.info(si).name or "").lower() and not self.is_cleared_single_door_gym(si):
+            return False
+        seg = self.segments[si]
+        if len(seg) < 120:
+            return False
+        reach = self.reachable_cells(si)
+        s_doors = self.reachable_door_list(si, reach)
+        if len(s_doors) > 1:
+            return False
+        for d in s_doors:
+            if d.get("leads_to") is None:
+                if not (allow_unlinked_perimeter_exit and self.is_perimeter_exit_mat_door(d, segment=si)):
+                    return False
+        if len(self.frontier(si, reachable=reach)) > 8:
+            return False
+        if self._unexplored_indoor_people_count(si) != 0:
+            return False
+        if self._uncollected_indoor_items_count(si) != 0:
+            return False
+        if extra_interacted_count > 0:
+            return True
+        npcs = getattr(self, "_npcs", None)
+        if npcs is not None and hasattr(npcs, "map_people"):
+            try:
+                marks = list(npcs.map_people(self, si))
+            except Exception:  # noqa: BLE001
+                marks = []
+            if any(getattr(m, "talked", "no") != "no" for m in marks):
+                return True
+        if npcs is not None and hasattr(npcs, "conversations"):
+            for conv in (getattr(npcs, "conversations", None) or {}).values():
+                try:
+                    c_seg = getattr(conv, "segment", None)
+                    if c_seg is not None and self.resolve(c_seg, (0, 0))[0] == si:
+                        return True
+                except Exception:  # noqa: BLE001
+                    pass
+        visits_si = self.visits[si] if 0 <= si < len(self.visits) else {}
+        return len(visits_si) >= 6
+
     def branch_exploration(self, from_segment: int, target_segment: int) -> Dict[str, Any]:
         from collections import deque
 
@@ -8226,18 +8279,7 @@ class GlobalMap(StrategistArtifact):
             s_doors = self.reachable_door_list(si, reach)
             si_frontiers = len(self.frontier(si, reachable=reach))
             si_untalked = self._unexplored_indoor_people_count(si)
-            if (
-                len(s_doors) <= 1
-                and all(d.get("leads_to") is not None for d in s_doors)
-                and si_untalked == 0
-                and si_frontiers <= 8
-                and 0 <= si < len(self.segments)
-                and len(self.segments[si]) >= 120
-                and (
-                    "gym" not in (self.info(si).name or "").lower()
-                    or self.is_cleared_single_door_gym(si)
-                )
-            ):
+            if self.is_completed_single_door_room(si, allow_unlinked_perimeter_exit=False):
                 si_frontiers = 0
             total_frontiers += si_frontiers
             total_untalked += si_untalked
