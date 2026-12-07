@@ -1158,7 +1158,7 @@ def door_lines(
     if suppress_prior:
         filtered_doors = [
             d for d in doors
-            if gmap.area_label(gmap.segment, d[12]) == here_loc
+            if gmap.area_label(gmap.segment, d[12]) == here_loc or d[4] is None or d[0] < 5
         ]
         if filtered_doors:
             doors = filtered_doors
