@@ -1024,6 +1024,7 @@ class GlobalMap(StrategistArtifact):
         self._sanitize_unplaced_post_warp_state()
         self._heal_aliased_merged_doors()
         self._heal_subcell_merged_overwrites()
+        self._heal_within_segment_coordinate_shifts()
         for si in range(len(self.segments)):
             self._heal_visited_ground(si)
         self._heal_aliased_merged_doors()
@@ -3217,9 +3218,10 @@ class GlobalMap(StrategistArtifact):
                     pre_seg[g_cell] = c_cell
         use_pre_seg = n_recent_priors >= 8
         scores: Dict[Cell, Dict[str, Any]] = {}
-        for dx in range(-2, 3):
-            for dy in range(-2, 3):
-                if abs(dx) + abs(dy) > 2:
+        snap_radius = 6 if use_pre_seg else 2
+        for dx in range(-snap_radius, snap_radius + 1):
+            for dy in range(-snap_radius, snap_radius + 1):
+                if abs(dx) + abs(dy) > snap_radius:
                     continue
                 cand = (px + dx, py + dy)
                 if (dx, dy) != (0, 0) and self._blacks_out(frame, self.segment, cand, (0, 0)):
@@ -5135,11 +5137,242 @@ class GlobalMap(StrategistArtifact):
             healed += 1
         return healed
 
+    def _heal_within_segment_coordinate_shifts(self) -> int:
+        healed = 0
+        for si, seg in enumerate(self.segments):
+            if not seg or si in self.merged_into:
+                continue
+            mismatched = []
+            for g, c in seg.items():
+                pr = getattr(c, "prior", None)
+                if (
+                    pr is not None
+                    and len(pr) >= 6
+                    and c.last_seen > int(pr[4])
+                    and c.kind != OCCUPIED
+                    and pr[0] != OCCUPIED
+                ):
+                    u1 = len(set(c.hashes)) == 1
+                    u2 = len(set(pr[2])) == 1
+                    if not u1 and not u2 and not _cells_match(c.hashes, c.pixels, MapCell(*pr[:6])):
+                        mismatched.append((g, c, pr))
+            if len(mismatched) < 25:
+                continue
+            si_trail = [(t, p) for t, s, p in self.trail if self.resolve(s, (0, 0))[0] == si]
+            if len(si_trail) < 2:
+                continue
+            epoch_starts = [
+                si_trail[i][0]
+                for i in range(1, len(si_trail))
+                if si_trail[i][0] - si_trail[i - 1][0] > 200
+            ]
+            if not epoch_starts:
+                continue
+            for t_epoch in reversed(epoch_starts):
+                ep_mismatched = [
+                    (g, c, pr)
+                    for g, c, pr in mismatched
+                    if int(pr[4]) < t_epoch <= c.last_seen
+                ]
+                if len(ep_mismatched) < 25:
+                    continue
+                ref_seg = {}
+                for g, c in seg.items():
+                    pr = getattr(c, "prior", None)
+                    if pr is not None and len(pr) >= 6 and int(pr[4]) < t_epoch:
+                        ref_seg[g] = MapCell(*pr[:6])
+                    elif c.first_seen < t_epoch:
+                        ref_seg[g] = c
+                best_off = None
+                best_score = (0, 0.0)
+                rival_matches = 0
+                for ox in range(-6, 7):
+                    for oy in range(-6, 7):
+                        if (ox, oy) == (0, 0) or abs(ox) + abs(oy) > 6:
+                            continue
+                        m = tot = 0
+                        for g, c, _ in ep_mismatched:
+                            c2 = ref_seg.get((g[0] + ox, g[1] + oy))
+                            if c2 is None or c2.kind == OCCUPIED:
+                                continue
+                            if len(set(c2.hashes)) == 1:
+                                continue
+                            tot += 1
+                            if _cells_match(c.hashes, c.pixels, c2):
+                                m += 1
+                        if tot >= 20:
+                            frac = m / tot
+                            if (m, frac) > best_score:
+                                rival_matches = max(rival_matches, best_score[0])
+                                best_score = (m, frac)
+                                best_off = (ox, oy)
+                            else:
+                                rival_matches = max(rival_matches, m)
+                if (
+                    best_off is None
+                    or best_score[0] < 30
+                    or best_score[1] < 0.60
+                    or best_score[0] < 1.5 * max(rival_matches, 1)
+                ):
+                    continue
+                ox, oy = best_off
+                runs = []
+                cur_run = []
+                for idx_tr, (t_tr, s_tr, p_tr) in enumerate(self.trail):
+                    if t_tr < t_epoch:
+                        continue
+                    rs_tr, rp_tr = self.resolve(s_tr, p_tr)
+                    if rs_tr == si:
+                        cur_run.append((idx_tr, t_tr, rp_tr))
+                    else:
+                        if cur_run:
+                            runs.append(cur_run)
+                            cur_run = []
+                if cur_run:
+                    runs.append(cur_run)
+                shifted_intervals = []
+                for run in runs:
+                    t_r0, t_r1 = run[0][1], run[-1][1]
+                    shifted_steps_in_run = sorted(
+                        c.last_seen
+                        for g, c, _ in ep_mismatched
+                        if t_r0 <= c.last_seen <= t_r1
+                        and (g[0] + ox, g[1] + oy) in ref_seg
+                        and _cells_match(c.hashes, c.pixels, ref_seg[(g[0] + ox, g[1] + oy)])
+                    )
+                    if not shifted_steps_in_run:
+                        continue
+                    t_first_match = shifted_steps_in_run[0]
+                    t_start = t_r0
+                    if t_first_match > t_r0:
+                        m0_early = sum(
+                            1
+                            for g, c in seg.items()
+                            if t_r0 <= c.last_seen < t_first_match
+                            and g in ref_seg
+                            and len(set(c.hashes)) > 1
+                            and _cells_match(c.hashes, c.pixels, ref_seg[g])
+                        )
+                        if m0_early >= 10:
+                            stall_counts = Counter(p for _, t, p in run if t < t_first_match)
+                            stalled_pos = next((p for p, cnt in stall_counts.most_common(1) if cnt >= 5), None)
+                            if stalled_pos is not None:
+                                t_start = max(t for _, t, p in run if t < t_first_match and p == stalled_pos) + 1
+                            else:
+                                t_start = t_first_match
+                    shifted_intervals.append((t_start, t_r1))
+                if not shifted_intervals:
+                    continue
+
+                def _in_shifted(t_val: int) -> bool:
+                    return any(a <= t_val <= b for a, b in shifted_intervals)
+
+                t_min_shift = min(a for a, _ in shifted_intervals)
+                t_max_shift = max(b for _, b in shifted_intervals)
+                shifted_cells = {
+                    g: MapCell(c.kind, c.tags, c.hashes, c.first_seen, c.last_seen, c.pixels)
+                    for g, c in seg.items()
+                    if _in_shifted(c.last_seen)
+                }
+                for g, c in list(seg.items()):
+                    if not _in_shifted(c.last_seen):
+                        continue
+                    pr = getattr(c, "prior", None)
+                    if pr is not None and len(pr) >= 6 and int(pr[4]) < t_min_shift:
+                        seg[g] = MapCell(*pr[:6])
+                    elif c.first_seen >= t_min_shift:
+                        seg.pop(g, None)
+                    elif g in ref_seg and ref_seg[g] is not c:
+                        seg[g] = ref_seg[g]
+                for g, c_sh in shifted_cells.items():
+                    gd = (g[0] + ox, g[1] + oy)
+                    old_d = seg.get(gd)
+                    if old_d is None:
+                        seg[gd] = c_sh
+                    else:
+                        if is_door(old_d) and not is_door(c_sh):
+                            old_d.last_seen = max(old_d.last_seen, c_sh.last_seen)
+                        elif is_door(c_sh) and not is_door(old_d):
+                            old_d.last_seen = max(old_d.last_seen, c_sh.last_seen)
+                        elif c_sh.last_seen >= old_d.last_seen:
+                            c_sh.first_seen = min(old_d.first_seen, c_sh.first_seen)
+                            seg[gd] = c_sh
+                new_trail = []
+                for t_tr, s_tr, p_tr in self.trail:
+                    rs_tr, rp_tr = self.resolve(s_tr, p_tr)
+                    if rs_tr == si and _in_shifted(t_tr):
+                        new_trail.append((t_tr, si, (rp_tr[0] + ox, rp_tr[1] + oy)))
+                    else:
+                        new_trail.append((t_tr, s_tr, p_tr))
+                self.trail = new_trail
+                new_v: Counter = Counter()
+                pts = [self.resolve(ss, pp)[1] for _, ss, pp in self.trail if self.resolve(ss, (0, 0))[0] == si]
+                for i_p, p1 in enumerate(pts):
+                    new_v[p1] += 1
+                    if i_p > 0:
+                        p0 = pts[i_p - 1]
+                        ddx, ddy = p1[0] - p0[0], p1[1] - p0[1]
+                        dist = abs(ddx) + abs(ddy)
+                        if (ddx == 0) != (ddy == 0) and 1 < dist <= MAX_STEP_FILL:
+                            sx, sy = (ddx > 0) - (ddx < 0), (ddy > 0) - (ddy < 0)
+                            for k in range(1, dist):
+                                mid = (p0[0] + sx * k, p0[1] + sy * k)
+                                c_mid = seg.get(mid)
+                                if c_mid is None or c_mid.kind not in (BLOCKED, LEDGE, LEDGE_LEFT):
+                                    new_v[mid] += 1
+                self.visits[si] = new_v
+                new_warps = []
+                for wt, wa, wpa, wb, wpb in self.warps:
+                    ra, rpa = self.resolve(wa, wpa)
+                    rb, rpb = self.resolve(wb, wpb)
+                    if ra == si and any(a <= wt <= b + 5 for a, b in shifted_intervals):
+                        rpa = self._door_at(si, (rpa[0] + ox, rpa[1] + oy))
+                        wa, wpa = si, rpa
+                    if rb == si and any(a - 5 <= wt <= b + 5 for a, b in shifted_intervals):
+                        if any(abs(wt - a) <= 5 for a, _ in shifted_intervals if a > t_epoch):
+                            rpb = self._door_at(si, (rpb[0] + ox, rpb[1] + oy))
+                            wb, wpb = si, rpb
+                    new_warps.append((wt, wa, wpa, wb, wpb))
+                self.warps = new_warps
+                if si < len(self.blocked_cells) and self.blocked_cells[si]:
+                    self.blocked_cells[si] = {
+                        (bp[0] + ox, bp[1] + oy) if (bp in shifted_cells and bp not in ref_seg) else bp
+                        for bp in self.blocked_cells[si]
+                    }
+                if si < len(self.blocked_moves) and self.blocked_moves[si]:
+                    new_bm: Dict[Cell, set] = {}
+                    for bp, dirs in self.blocked_moves[si].items():
+                        target_bp = (bp[0] + ox, bp[1] + oy) if bp in shifted_cells else bp
+                        new_bm.setdefault(target_bp, set()).update(dirs)
+                    self.blocked_moves[si] = new_bm
+                if self.resolve(self.segment, (0, 0))[0] == si and self.pos is not None and _in_shifted(self.step):
+                    _, cur_rp = self.resolve(self.segment, self.pos)
+                    self.segment = si
+                    self.pos = (cur_rp[0] + ox, cur_rp[1] + oy)
+                    if getattr(self, "_anchor_place", None) is not None and self.resolve(self._anchor_place[0], (0, 0))[0] == si:
+                        _, arp = self.resolve(*self._anchor_place)
+                        self._anchor_place = (si, (arp[0] + ox, arp[1] + oy))
+                self.healed_shifts.append({
+                    "segment": si,
+                    "from_step": t_min_shift,
+                    "to_step": t_max_shift,
+                    "ox": ox,
+                    "oy": oy,
+                })
+                healed += 1
+                break
+        if healed:
+            self._heal_aliased_merged_doors()
+            self._clean_warps()
+            self._invalidate_query_caches()
+        return healed
+
     def consolidate(self, judge: Optional[Callable[[int, int, Dict[str, Any]], Optional[bool]]] = None
                     ) -> List[Dict[str, Any]]:
         self._sanitize_post_defeat_state()
         self._sanitize_unplaced_post_warp_state()
         self._heal_subcell_merged_overwrites()
+        self._heal_within_segment_coordinate_shifts()
         self._heal_unwarped_segment_splits()
         self.prune_transient_segments()
         self._heal_aliased_merged_doors()
