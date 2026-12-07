@@ -5126,6 +5126,7 @@ class GlobalMap(StrategistArtifact):
         self._heal_unwarped_segment_splits()
         self.prune_transient_segments()
         self._heal_aliased_merged_doors()
+        pair_cache = getattr(self, "_consolidate_pair_cache", None)
         if pair_cache is None:
             pair_cache = {}
             self._consolidate_pair_cache = pair_cache
