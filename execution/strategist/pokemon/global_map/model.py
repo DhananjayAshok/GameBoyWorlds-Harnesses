@@ -3015,11 +3015,17 @@ class GlobalMap(StrategistArtifact):
                         self.battle_place = None
                 if found is None:
                     if ov_b >= 12 and m_b < 0.45 * ov_b:
-                        self.segment, self.pos = b_seg, b_pos
-                        self.lost += 1
-                        self.stats["lost_frames"] += 1
-                        return "lost"
-                    found = (b_seg, b_pos)
+                        if self.lost < LOST_PATIENCE:
+                            self.segment, self.pos = b_seg, b_pos
+                            self.lost += 1
+                            self.stats["lost_frames"] += 1
+                            return "lost"
+                        self.in_battle = False
+                        self.battle_place = None
+                        was_in_battle = False
+                        self.stats["battle_place_dropped"] += 1
+                    else:
+                        found = (b_seg, b_pos)
         elif not self.faded and 0 <= self.segment < len(self.segments) and self.segments[self.segment]:
             expected_pos = None
             if direction in DIRECTIONS and self.pos is not None:
