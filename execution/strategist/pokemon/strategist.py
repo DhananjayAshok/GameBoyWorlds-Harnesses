@@ -2484,7 +2484,9 @@ class PokemonStrategist:
         here_loc = gmap.area_label(cur_seg, (px, py))
         multi_loc = bool(hasattr(gmap, "has_multiple_outdoor_localities") and gmap.has_multiple_outdoor_localities(cur_seg))
         if multi_loc:
-            targets = [t for t in targets if gmap.area_label(cur_seg, t["cell"]) == here_loc]
+            local_targets = [t for t in targets if gmap.area_label(cur_seg, t["cell"]) == here_loc]
+            if local_targets:
+                targets = local_targets
         targets.sort(
             key=lambda t: (
                 t["tier"],
