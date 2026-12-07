@@ -364,7 +364,7 @@ def _register(before: np.ndarray, after: np.ndarray, direction: Optional[str], m
     )
     runner_up_diff = min((d for k, (d, _) in best_by_k.items() if k != k_best and k >= 0), default=1.0)
     clear_pixel_winner = not structural and k_best > 0 and (runner_up_diff - diff >= 0.008)
-    if periodic_step and reported == 0 and not clear_pixel_winner:
+    if periodic_step and reported == 0 and not clear_pixel_winner and scrolled_along is True:
         k_best = 1
         diff, s = best_by_k[1]
     elif (
