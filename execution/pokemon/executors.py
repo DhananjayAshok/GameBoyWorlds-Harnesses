@@ -534,7 +534,7 @@ def settle_overworld_free_roam(
             break
         map_lost = int(getattr(getattr(env, "_map", None), "lost", 0) or 0) if pure_move_settle else 0
         min_settle_ticks = (
-            min(settle_wait, 2)
+            min(settle_wait, 3)
             if (record_dialogue_settled and not saw_activity and not saw_overlay_or_fade and not saw_emote_or_dialogue)
             else settle_wait
         )
@@ -701,7 +701,7 @@ def settle_overworld_free_roam(
                     post_motion_remaining = 0
 
     min_settle_ticks = (
-        min(settle_wait, 2)
+        min(settle_wait, 3)
         if (record_dialogue_settled and not saw_activity and not saw_overlay_or_fade and not saw_emote_or_dialogue)
         else settle_wait
     )
