@@ -3222,6 +3222,13 @@ class PokemonStrategist:
                             achievable_without_subgoals=n,
                             episode_number=n,
                         )
+                else:
+                    self.goals.edit(
+                        path,
+                        details=None,
+                        achievable_without_subgoals=n,
+                        episode_number=n,
+                    )
             return
 
         goal_door = self._active_goal_unexhausted_door_in_area()
