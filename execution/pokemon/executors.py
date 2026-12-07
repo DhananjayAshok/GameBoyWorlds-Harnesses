@@ -2033,6 +2033,7 @@ class GridMoveExecutor(PolicyExecutor):
         self._last_step_taken = 0
         self._saw_cutscene_activity = False
         self._blocked_at_place: Dict[Any, List[str]] = {}
+        self._initial_gmap_lost = int(getattr(getattr(env, "_map", None), "lost", 0) or 0)
         self._last_terminated = False
         self._last_truncated = False
         super().__init__(env, task, max_steps, screen_tiles=screen_tiles, cell_kinds=cell_kinds,
@@ -2071,7 +2072,7 @@ class GridMoveExecutor(PolicyExecutor):
         gmap = getattr(self._env, "_map", None)
         if gmap is not None and (
             bool(getattr(gmap, "faded", False))
-            or int(getattr(gmap, "lost", 0) or 0) > 0
+            or int(getattr(gmap, "lost", 0) or 0) > self._initial_gmap_lost
         ):
             return True
         return False
