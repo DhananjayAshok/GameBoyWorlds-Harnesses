@@ -1044,6 +1044,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         gmap = self._global_map()
         warps = warp_cells(identified=identified, global_map=gmap)
         grass = tall_grass_cells(identified=identified, global_map=gmap)
+        f_targets, _ = frontier_targets(gmap, kinds, blocked_moves=self._current_segment_blocked_moves()) if gmap is not None else ([], 0)
         lines = []
         for direction in DIRECTIONS:
             cells = edge_cells(kinds, direction)
@@ -1055,26 +1056,32 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 )
                 listed = ", ".join(f"({x}, {y})" for x, y in cells)
                 path = shortest_path(
-                    kinds,
-                    (0, 0),
-                    open_lane_cells or open_cells or cells,
-                    avoid_cells=warps,
-                    people=people,
-                    grass_cells=grass,
+                    kinds, (0, 0), open_lane_cells or open_cells or cells,
+                    avoid_cells=warps, people=people, grass_cells=grass,
                 )
                 if path:
                     target = path[-1][2]
                     lat_path = shortest_path(
-                        kinds,
-                        (0, 0),
-                        [target],
-                        prefer_lateral=True,
-                        avoid_cells=warps,
-                        people=people,
-                        grass_cells=grass,
+                        kinds, (0, 0), [target], prefer_lateral=True,
+                        avoid_cells=warps, people=people, grass_cells=grass,
                     )
                     runs_text = format_path_runs(compress_path(lat_path or path))
                     listed += f" (shortest path to {target}: {runs_text})"
+                    if f"jump {direction} over the ledge" in runs_text:
+                        alt_legs = [
+                            t["next_leg"] for t in f_targets
+                            if (
+                                (direction == "left" and t.get("dx", 0) < -10)
+                                or (direction == "down" and t.get("dy", 0) < -10)
+                            )
+                            and str(t.get("next_leg") or "").startswith("MoveOff(")
+                            and not str(t.get("next_leg") or "").startswith(f"MoveOff({direction} ")
+                        ]
+                        if alt_legs:
+                            listed += (
+                                f" [warning: jumping {direction} over this one-way ledge leads into a lower pocket "
+                                f"separated from the forward route; the mapped route to the forward area leaves via {alt_legs[0]}]"
+                            )
                 listed += edge_hazard_annotations(cells, kinds, people=people, direction=direction)
                 note = self._edge_pocket_note(direction, cells)
                 if note:
@@ -2092,45 +2099,29 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 "initial_resisted_moves_for_opponent": dict(getattr(ex, "_resisted_moves_for_opponent", None) or {}),
                 "initial_immune_moves_for_opponent": dict(getattr(ex, "_immune_moves_for_opponent", None) or {}),
                 "initial_inferred_opponent_types": set(getattr(ex, "_inferred_opponent_types", None) or ()),
-                "initial_species_resisted_moves": {
-                    k: set(v) for k, v in (getattr(ex, "_species_resisted_moves", None) or {}).items()
-                },
-                "initial_species_immune_moves": {
-                    k: set(v) for k, v in (getattr(ex, "_species_immune_moves", None) or {}).items()
-                },
-                "initial_species_inferred_types": {
-                    k: set(v) for k, v in (getattr(ex, "_species_inferred_types", None) or {}).items()
-                },
+                "initial_species_resisted_moves": {k: set(v) for k, v in (getattr(ex, "_species_resisted_moves", None) or {}).items()},
+                "initial_species_immune_moves": {k: set(v) for k, v in (getattr(ex, "_species_immune_moves", None) or {}).items()},
+                "initial_species_inferred_types": {k: set(v) for k, v in (getattr(ex, "_species_inferred_types", None) or {}).items()},
                 "initial_consecutive_fury_cutter_hits": int(getattr(ex, "_consecutive_fury_cutter_hits", 0) or 0),
                 "initial_lead_player_pokemon_name": getattr(ex, "_lead_player_pokemon_name", None),
                 "initial_active_player_pokemon_name": getattr(ex, "_active_player_pokemon_name", None),
                 "initial_opponent_escalating_move": getattr(ex, "_opponent_escalating_move", None),
                 "initial_opponent_accuracy_lowered": int(getattr(ex, "_opponent_accuracy_lowered", 0) or 0),
                 "initial_opponent_defense_boosted": int(getattr(ex, "_opponent_defense_boosted", 0) or 0),
-                "initial_opponent_non_damaging_defense_moves": int(
-                    getattr(ex, "_opponent_non_damaging_defense_moves", 0) or 0
-                ),
-                "initial_opponent_used_super_effective": bool(
-                    getattr(ex, "_opponent_used_super_effective", False)
-                ),
+                "initial_opponent_non_damaging_defense_moves": int(getattr(ex, "_opponent_non_damaging_defense_moves", 0) or 0),
+                "initial_opponent_used_super_effective": bool(getattr(ex, "_opponent_used_super_effective", False)),
                 "initial_used_bide_against_opponent": int(getattr(ex, "_used_bide_against_opponent", 0) or 0),
-                "initial_bide_failed_against_opponent": bool(
-                    getattr(ex, "_bide_failed_against_opponent", False)
-                ),
+                "initial_bide_failed_against_opponent": bool(getattr(ex, "_bide_failed_against_opponent", False)),
                 "initial_last_opponent_damage": getattr(ex, "_last_opponent_damage", None),
                 "initial_max_opponent_damage": int(getattr(ex, "_max_opponent_damage", 0) or 0),
                 "initial_max_player_attack_bar_damage": int(getattr(ex, "_max_player_attack_bar_damage", 0) or 0),
                 "initial_heal_turns_against_opponent": int(getattr(ex, "_heal_turns_against_opponent", 0) or 0),
                 "initial_consecutive_heal_turns": int(getattr(ex, "_consecutive_heal_turns", 0) or 0),
                 "initial_last_heal_amount": getattr(ex, "_last_heal_amount", None),
-                "initial_last_turn_was_net_negative_heal": bool(
-                    getattr(ex, "_last_turn_was_net_negative_heal", False)
-                ),
+                "initial_last_turn_was_net_negative_heal": bool(getattr(ex, "_last_turn_was_net_negative_heal", False)),
                 "initial_player_cursed": bool(getattr(ex, "_player_cursed", False)),
                 "initial_lead_player_fainted": bool(getattr(ex, "_lead_player_fainted", False)),
-                "initial_lead_player_revived_on_bench": bool(
-                    getattr(ex, "_lead_player_revived_on_bench", False)
-                ),
+                "initial_lead_player_revived_on_bench": bool(getattr(ex, "_lead_player_revived_on_bench", False)),
                 "initial_lead_player_hp": getattr(ex, "_lead_player_hp", None),
                 "initial_cannot_escape_battle": bool(getattr(ex, "_cannot_escape_battle", False)),
                 "initial_lead_move_names": dict(getattr(ex, "_lead_move_names", None) or {}),
@@ -4740,85 +4731,41 @@ class PokemonPlayThroughSupervisor(Supervisor):
             interacted_places.add(after_place)
 
     def _on_screen_item_cells(
-        self,
-        identified: Optional[Dict[Any, Any]],
-        *,
-        gmap: Optional[Any] = None,
-        seg: Optional[int] = None,
-        pos: Optional[Tuple[int, int]] = None,
-        people: Optional[Dict[Tuple[int, int], str]] = None,
-        interacted_here: Optional[set] = None,
+        self, identified: Optional[Dict[Any, Any]], *, gmap: Optional[Any] = None,
+        seg: Optional[int] = None, pos: Optional[Tuple[int, int]] = None,
+        people: Optional[Dict[Tuple[int, int], str]] = None, interacted_here: Optional[set] = None,
     ) -> set:
         from execution.perception.pokemon.navigation import OVERHANG_TOP_TAGS
-        from execution.perception.pokemon.tiles import (
-            _quarter_tag_map,
-            is_player_overhang_floor_cell,
-            is_walkable_seating_cell,
-        )
+        from execution.perception.pokemon.tiles import _quarter_tag_map, is_player_overhang_floor_cell, is_walkable_seating_cell
 
         out: set = set()
         if identified:
-            quarter_tags, quarter_descriptions, quarter_images = _quarter_tag_map(identified)
-            player_overhang_cells = {
-                cell
-                for cell in quarter_tags
-                if is_player_overhang_floor_cell(
-                    cell, quarter_tags, quarter_descriptions, quarter_images=quarter_images
-                )
-            }
-            seating_floor_cells = {
-                cell
-                for cell in quarter_tags
-                if is_walkable_seating_cell(cell, quarter_tags, quarter_descriptions)
-            }
-            for cell, cell_q in quarter_tags.items():
-                if cell == (0, 0) or not in_bounds(cell) or cell in seating_floor_cells:
-                    continue
-                valid_q_tags = [
-                    tag
-                    for q, tag in cell_q.items()
-                    if not (cell in player_overhang_cells and q in ("bottom_left", "bottom_right") and tag in OVERHANG_TOP_TAGS)
-                ]
-                if "item" in valid_q_tags and "npc" not in valid_q_tags:
-                    out.add(cell)
+            q_tags, q_descs, q_imgs = _quarter_tag_map(identified)
+            overhang = {c for c in q_tags if is_player_overhang_floor_cell(c, q_tags, q_descs, quarter_images=q_imgs)}
+            seating = {c for c in q_tags if is_walkable_seating_cell(c, q_tags, q_descs)}
+            for cell, cell_q in q_tags.items():
+                if cell != (0, 0) and in_bounds(cell) and cell not in seating:
+                    valid_q = [t for q, t in cell_q.items() if not (cell in overhang and q in ("bottom_left", "bottom_right") and t in OVERHANG_TOP_TAGS)]
+                    if "item" in valid_q and "npc" not in valid_q:
+                        out.add(cell)
         if gmap is not None and seg is not None and pos is not None and 0 <= seg < len(gmap.segments):
-            seg_cells = gmap.segments[seg]
             tile_lookup = getattr(gmap, "_tile_lookup", None) or {}
-            for (gx, gy), mc in seg_cells.items():
-                if "item" not in (getattr(mc, "tags", None) or ()):
-                    continue
-                if tile_lookup and getattr(mc, "hashes", None):
-                    q_tags = [
-                        gmap._normalized_tile_tag(h, tile_lookup.get(h))
-                        for h in mc.hashes
-                        if h is not None
-                    ]
-                    if "npc" in q_tags:
+            for (gx, gy), mc in gmap.segments[seg].items():
+                if "item" in (getattr(mc, "tags", None) or ()):
+                    if tile_lookup and getattr(mc, "hashes", None) and "npc" in [gmap._normalized_tile_tag(h, tile_lookup.get(h)) for h in mc.hashes if h is not None]:
                         continue
-                rel = (gx - pos[0], gy - pos[1])
-                if rel != (0, 0) and in_bounds(rel):
-                    out.add(rel)
+                    rel = (gx - pos[0], gy - pos[1])
+                    if rel != (0, 0) and in_bounds(rel):
+                        out.add(rel)
         if not out:
             return out
         npc_reg = (getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)) if (gmap is not None and seg is not None) else None
-        inspected_signs = (
-            self._places_in_segment(gmap, ((s.segment, s.square) for s in (getattr(npc_reg, "signs", None) or {}).values()), seg)
-            if npc_reg is not None
-            else set()
-        )
-        filtered: set = set()
-        for rel in out:
-            lbl = str((people or {}).get(rel) or "")
-            if lbl.startswith("sign:"):
-                continue
-            if pos is not None:
-                abs_c = (pos[0] + rel[0], pos[1] + rel[1])
-                if interacted_here and abs_c in interacted_here:
-                    continue
-                if abs_c in inspected_signs:
-                    continue
-            filtered.add(rel)
-        return filtered
+        inspected = self._places_in_segment(gmap, ((s.segment, s.square) for s in (getattr(npc_reg, "signs", None) or {}).values()), seg) if npc_reg is not None else set()
+        return {
+            rel for rel in out
+            if not str((people or {}).get(rel) or "").startswith("sign:")
+            and (pos is None or ((pos[0] + rel[0], pos[1] + rel[1]) not in (interacted_here or set()) and (pos[0] + rel[0], pos[1] + rel[1]) not in inspected))
+        }
 
     @staticmethod
     def _normalize_ascii_text(text: Optional[str]) -> str:
@@ -4870,14 +4817,80 @@ class PokemonPlayThroughSupervisor(Supervisor):
             )
         )
 
-    def _movement_subgoal_window(self, subgoal: str, subgoal_index: int) -> Tuple[str, int]:
-        parts = [subgoal or ""]
-        end_idx = subgoal_index
-        if self.plan and self._is_pure_movement_subgoal(subgoal):
-            while end_idx + 1 < len(self.plan) and self._is_pure_movement_subgoal(self.plan[end_idx + 1]):
-                end_idx += 1
-                parts.append(self.plan[end_idx])
-        return " ".join(p for p in parts if p), end_idx
+    def _try_deterministic_corridor_continuation(
+        self, *, subgoal: str, action: str, task: str, result: Dict[str, Any],
+        before_place: Optional[Tuple[int, Tuple[int, int]]], after_place: Optional[Tuple[int, Tuple[int, int]]],
+        made_progress: bool, chain_count: int = 0,
+    ) -> Optional[Tuple[str, Tuple[str, str], str]]:
+        if (not result.get("succeeded") or action != "MoveOff" or result.get("reason") != "left_screen"
+                or not made_progress or chain_count >= 1 or self._out_of_calls()
+                or max(0, self._max_steps - self._calls) < 1 or self._agent_state() != AgentState.FREE_ROAM
+                or self._is_in_dialogue() or not self._is_pure_movement_subgoal(subgoal)):
+            return None
+        if self._last_seen_battle_hp is not None and self._last_seen_battle_hp[1] > 0:
+            if self._last_seen_battle_hp[0] * 2 <= self._last_seen_battle_hp[1] and not self._healing_bag_empty:
+                return None
+        if re.search(r"(?:around\s+the|until[^.]*(?:visible|in\s+view|on\s+screen)|bend|corner|turn|junction|intersection)", subgoal or "", re.IGNORECASE):
+            return None
+        move_dir = parse_edge_direction(task)
+        gmap = self._global_map()
+        if move_dir not in DIRECTIONS or gmap is None or before_place is None or after_place is None:
+            return None
+        b_seg, b_pos = gmap.resolve(before_place[0], before_place[1])
+        a_seg, a_pos = gmap.resolve(after_place[0], after_place[1])
+        s_seg, s_pos = self._resolved_start(gmap)
+        dx_m, dy_m = DIRECTIONS[move_dir]
+        if b_seg != a_seg or (a_pos[0] - b_pos[0]) * dx_m + (a_pos[1] - b_pos[1]) * dy_m <= 0:
+            return None
+        if s_seg == a_seg and s_pos is not None and (a_pos[0] - s_pos[0]) * dx_m + (a_pos[1] - s_pos[1]) * dy_m <= 0:
+            return None
+        dir_map = {"north": "up", "up": "up", "south": "down", "down": "down", "west": "left", "left": "left", "east": "right", "right": "right"}
+        sg_dirs = [dir_map[m.group(1).lower()] for m in re.finditer(r"(north|south|east|west|up|down|left|right)", subgoal or "", re.IGNORECASE)]
+        if not sg_dirs or move_dir not in sg_dirs:
+            return None
+        after_frame = self._current_frame()
+        if self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
+            return None
+        self._perceive(after_frame)
+        after_identified, after_people, after_kinds = self._identified or {}, self._last_perceived_people or {}, self._last_perceived_kinds or {}
+        if any(abs(lx) + abs(ly) <= 6 for lx, ly in self._on_screen_item_cells(after_identified, gmap=gmap, seg=a_seg, pos=a_pos, people=after_people)):
+            return None
+        for d in gmap.reachable_door_list(a_seg) or ():
+            for gx, gy in d.get("cells", ()):
+                rel = (gx - a_pos[0], gy - a_pos[1])
+                if in_bounds(rel) and rel != (0, 0) and abs(gx - b_pos[0]) + abs(gy - b_pos[1]) > 2 and (d.get("leads_to") is None or not in_bounds((gx - b_pos[0], gy - b_pos[1]))):
+                    return None
+        for key, info in after_identified.items():
+            if isinstance(key, tuple) and len(key) >= 2 and (key[0], key[1]) != (0, 0) and getattr(info, "tag", None) in ("door", "staircase", "entrance", "exit"):
+                gx, gy = a_pos[0] + key[0], a_pos[1] + key[1]
+                if not in_bounds((gx - b_pos[0], gy - b_pos[1])) and shortest_path(after_kinds, (0, 0), [(key[0], key[1])], people=after_people) is not None:
+                    return None
+        if after_people and re.search(r"(?:talk|speak|interact|battle|trainer|person|people|npc)", f"{self._task or ''} {subgoal or ''}", re.IGNORECASE):
+            for p_cell, p_lbl in after_people.items():
+                if p_cell != (0, 0) and in_bounds(p_cell) and not str(p_lbl or "").startswith("sign:") and "not talked to here" in str(p_lbl or "").lower():
+                    p_goals = approach_cells(after_kinds, p_cell, identified=after_identified, people=after_people)
+                    if p_goals and shortest_path(after_kinds, (0, 0), p_goals, people=after_people) is not None:
+                        return None
+        opp_dir = {"up": "down", "down": "up", "left": "right", "right": "left"}[move_dir]
+        open_runs = {
+            d: [r for r in edge_runs(c, d) if self._run_pocket_bounds(d, r) is None]
+            for d in DIRECTIONS if (c := edge_cells(after_kinds, d))
+        }
+        open_runs = {d: rs for d, rs in open_runs.items() if rs}
+        if move_dir not in open_runs or len(open_runs[move_dir]) != 1 or not (set(open_runs) <= {move_dir, opp_dir}):
+            return None
+        best_target = self._best_open_edge_target(move_dir, after_kinds)
+        if best_target is None or (best_target[0] * DIRECTIONS[opp_dir][0] + best_target[1] * DIRECTIONS[opp_dir][1] > 0):
+            return None
+        path_to_edge = shortest_path(after_kinds, (0, 0), [best_target], people=after_people)
+        if path_to_edge is None or any(after_kinds.get(step_cell) in (LEDGE, LEDGE_LEFT) for _, _, step_cell in path_to_edge):
+            return None
+        next_arg = f"{move_dir} via {best_target}"
+        return (
+            f"{self._walked_clause(b_pos, a_pos, task, move_dir)}; the single {move_dir} corridor continues open via {next_arg}.",
+            ("MoveOff", next_arg),
+            f"The player advanced to {a_pos} in free roam and the single {move_dir} corridor continues open via {next_arg}.",
+        )
 
     @classmethod
     def _is_pure_warp_or_exit_subgoal(cls, subgoal: Optional[str]) -> bool:
@@ -4896,35 +4909,19 @@ class PokemonPlayThroughSupervisor(Supervisor):
                                      "north", "south", "east", "west", "from", "with", "near", "that", "this"))
 
     def _try_deterministic_warp_completion(
-        self,
-        *,
-        subgoal: str,
-        subgoal_index: int,
-        action: str,
-        request: str,
-        result: Dict[str, Any],
-        before_place: Optional[Tuple[int, Tuple[int, int]]],
-        after_place: Optional[Tuple[int, Tuple[int, int]]],
+        self, *, subgoal: str, subgoal_index: int, action: str, request: str, result: Dict[str, Any],
+        before_place: Optional[Tuple[int, Tuple[int, int]]], after_place: Optional[Tuple[int, Tuple[int, int]]],
     ) -> Optional[Tuple[str, int]]:
-        if not result.get("succeeded"):
-            return None
-        if action not in ("MoveTo", "MoveOff", "Free"):
-            return None
-        if not self._is_pure_warp_or_exit_subgoal(subgoal):
-            return None
-        if before_place is None or after_place is None:
+        if not result.get("succeeded") or action not in ("MoveTo", "MoveOff", "Free") or not self._is_pure_warp_or_exit_subgoal(subgoal) or before_place is None or after_place is None:
             return None
         gmap = self._global_map()
         if gmap is not None:
             b_seg, b_pos = gmap.resolve(before_place[0], before_place[1])
             a_seg, a_pos = gmap.resolve(after_place[0], after_place[1])
-            from_label = gmap.area_label(b_seg, b_pos)
-            to_label = gmap.area_label(a_seg, a_pos)
+            from_label, to_label = gmap.area_label(b_seg, b_pos), gmap.area_label(a_seg, a_pos)
         else:
-            b_seg, b_pos = before_place
-            a_seg, a_pos = after_place
-            from_label = f"area #{b_seg}"
-            to_label = f"area #{a_seg}"
+            (b_seg, b_pos), (a_seg, a_pos) = before_place, after_place
+            from_label, to_label = f"area #{b_seg}", f"area #{a_seg}"
         if b_seg == a_seg:
             return None
         if self._is_returning_exit_subgoal(subgoal):
@@ -4932,25 +4929,16 @@ class PokemonPlayThroughSupervisor(Supervisor):
         else:
             named = set(re.findall(r"[a-zé]{4,}", to_label.lower())) - self.GENERIC_PLACE_WORDS
             arrived_as_asked = any(word in subgoal.lower() for word in named) or (
-                not named and bool(re.search(r"\b(?:outdoor|outside|beyond|next\s+(?:room|floor|area)|inside)\b", subgoal, re.IGNORECASE))
+                not named and bool(re.search(r"(?:outdoor|outside|beyond|next\s+(?:room|floor|area)|inside)", subgoal, re.IGNORECASE))
             )
-        if not arrived_as_asked:
-            return None
         after_frame = self._current_frame()
-        if self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
+        if not arrived_as_asked or self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
             return None
         self._perceive(after_frame)
-        if self._is_returning_exit_subgoal(subgoal):
-            summary = (
-                f"The player exited {from_label} from {b_pos} and arrived in {to_label} at area coordinate {a_pos} "
-                f"({request}), completing the exit subgoal."
-            )
-        else:
-            summary = (
-                f"The player transitioned from {from_label} at {b_pos} into {to_label} at area coordinate {a_pos} "
-                f"({request}), completing the warp subgoal."
-            )
-        return summary, subgoal_index
+        verb = "exited" if self._is_returning_exit_subgoal(subgoal) else "transitioned from"
+        prep = "from" if self._is_returning_exit_subgoal(subgoal) else "at"
+        kind_lbl = "exit" if self._is_returning_exit_subgoal(subgoal) else "warp"
+        return f"The player {verb} {from_label} {prep} {b_pos} into {to_label} at area coordinate {a_pos} ({request}), completing the {kind_lbl} subgoal.", subgoal_index
 
     @staticmethod
     def _is_returning_exit_subgoal(subgoal: Optional[str]) -> bool:
@@ -5131,12 +5119,15 @@ class PokemonPlayThroughSupervisor(Supervisor):
         return None
 
     def _should_stop_before_returning_exit_subgoal(self, subgoal: str, subgoal_index: int) -> Optional[str]:
-        if self._total_calls <= 0 or subgoal_index <= 0 or not self._is_returning_exit_subgoal(subgoal):
+        if self._total_calls <= 0 or not self._is_returning_exit_subgoal(subgoal):
             return None
         gmap = self._global_map()
         if gmap is None or self._start_place is None:
             return None
         cur_seg, cur_pos = gmap.resolve(gmap.segment, gmap.pos)
+        s_seg, _ = gmap.resolve(self._start_place[0], self._start_place[1])
+        if subgoal_index <= 0 and cur_seg == s_seg:
+            return None
         is_indoor = (
             gmap.is_indoor_building_segment(cur_seg)
             if hasattr(gmap, "is_indoor_building_segment")
@@ -5757,51 +5748,25 @@ class PokemonPlayThroughSupervisor(Supervisor):
         return summary, None, "", new_idx, True
 
     def _try_deterministic_post_field_move_continuation(
-        self,
-        *,
-        subgoal: str,
-        subgoal_index: int,
-        action: str,
-        task: str,
-        request: str,
-        result: Dict[str, Any],
-        after_place: Optional[Tuple[int, Tuple[int, int]]],
-        chain_count: int = 0,
+        self, *, subgoal: str, subgoal_index: int, action: str, task: str, request: str,
+        result: Dict[str, Any], after_place: Optional[Tuple[int, Tuple[int, int]]], chain_count: int = 0,
     ) -> Optional[Tuple[str, Tuple[str, str], str, int]]:
-        if (
-            not result.get("succeeded")
-            or action not in ("Menu", "Interact", "Free")
-            or chain_count >= self.MAX_DETERMINISTIC_CORRIDOR_CHAIN
-            or self._out_of_calls()
-            or max(0, self._max_steps - self._calls) < 1
-        ):
-            return None
-        if self._agent_state() != AgentState.FREE_ROAM or self._is_in_dialogue():
+        if (not result.get("succeeded") or action not in ("Menu", "Interact", "Free")
+                or chain_count >= self.MAX_DETERMINISTIC_CORRIDOR_CHAIN or self._out_of_calls()
+                or max(0, self._max_steps - self._calls) < 1 or self._agent_state() != AgentState.FREE_ROAM or self._is_in_dialogue()):
             return None
         diag_blob = f"{result.get('dialogue') or ''}\n{result.get('notes') or ''}"
-        if not re.search(
-            r"\b(?:hacked\s+away\s+with\s+cut|cut\s+down\s+the|used\s+cut)\b",
-            diag_blob,
-            re.IGNORECASE,
-        ):
+        if not re.search(r"\b(?:hacked\s+away\s+with\s+cut|cut\s+down\s+the|used\s+cut)\b", diag_blob, re.IGNORECASE):
             return None
-        if "[Field move failed in menu:" in diag_blob or re.search(
-            r"there\s+isn't\s+anything\s+to\s+cut|nothing\s+to\s+cut|can't\s+use\s+that\s+here",
-            diag_blob,
-            re.IGNORECASE,
-        ):
+        if "[Field move failed in menu:" in diag_blob or re.search(r"there\s+isn't\s+anything\s+to\s+cut|nothing\s+to\s+cut|can't\s+use\s+that\s+here", diag_blob, re.IGNORECASE):
             return None
         gmap = self._global_map()
-        if gmap is None or after_place is None:
+        after_frame = self._current_frame()
+        if gmap is None or after_place is None or self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
             return None
         a_seg, a_pos = gmap.resolve(after_place[0], after_place[1])
-        after_frame = self._current_frame()
-        if self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
-            return None
         self._perceive(after_frame)
-        after_identified = self._identified
-        after_people = self._last_perceived_people
-        after_kinds = self._last_perceived_kinds or {}
+        after_identified, after_people, after_kinds = self._identified, self._last_perceived_people, self._last_perceived_kinds or {}
 
         next_idx = subgoal_index
         target_sg = subgoal or ""
@@ -6394,6 +6359,22 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 if self.plan and reached_idx >= len(self.plan) - 1:
                     self._last_judge_completed_final_subgoal = True
                 return "complete", attempts, reached_idx
+            corridor_cont = (
+                self._try_deterministic_corridor_continuation(
+                    subgoal=subgoal, action=action, task=task, result=result,
+                    before_place=before_place, after_place=after_place,
+                    made_progress=made_progress, chain_count=det_chain_count,
+                )
+                if action == "MoveOff"
+                else None
+            )
+            if corridor_cont is not None:
+                det_chain_count += 1
+                summary, next_decision, next_reasoning = corridor_cont
+                self._note_leg_summary(request, summary, move_tag, attempts)
+                self._track_place(subgoal_places, after_place)
+                queued_decision = (next_decision, next_reasoning)
+                continue
             det_chain_count = 0
             complete, summary, reached, replan_needed = self._judge(
                 subgoal, request, result, subgoal_index, move_tag=move_tag,
