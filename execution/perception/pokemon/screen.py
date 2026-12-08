@@ -124,8 +124,11 @@ class ScreenState:
 
     def remapped(self, raw_state: Optional[AgentState] = None) -> AgentState:
         raw = self.raw_state if raw_state is None else raw_state
-        if raw == AgentState.IN_MENU and self.false_menu:
-            return AgentState.FREE_ROAM
+        if raw == AgentState.IN_MENU:
+            if self.false_menu:
+                return AgentState.FREE_ROAM
+            if self.kind == DIALOGUE:
+                return AgentState.IN_DIALOGUE
         if raw == AgentState.IN_DIALOGUE and (self.menu_ui or self.tm_hm_prompt) and not self.in_battle:
             return AgentState.IN_MENU
         return raw
@@ -136,7 +139,7 @@ class ScreenState:
             if not self.menu_cursor:
                 if self.in_battle:
                     return AgentState.IN_BATTLE
-                if self.top_box or self.evolution or self.card:
+                if self.top_box or self.evolution or self.card or self.kind == DIALOGUE:
                     return AgentState.IN_DIALOGUE
                 if self.false_menu:
                     return AgentState.FREE_ROAM

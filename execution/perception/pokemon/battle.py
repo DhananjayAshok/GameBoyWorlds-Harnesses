@@ -792,37 +792,27 @@ def is_stationary_screen_wipe(earlier: np.ndarray, later: np.ndarray) -> bool:
     """Return True if an overworld transition progressively blacks/darkens out tiles on a stationary camera."""
     if earlier is None or later is None or earlier.shape != later.shape:
         return False
-    a = _grey_frame(earlier).astype(int)
-    b = _grey_frame(later).astype(int)
+    a, b = _grey_frame(earlier).astype(int), _grey_frame(later).astype(int)
     ty, tx = a.shape[0] // TILE_SIZE, a.shape[1] // TILE_SIZE
     if ty == 0 or tx == 0:
         return False
-    a_tiles = a[:ty * TILE_SIZE, :tx * TILE_SIZE].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
-    b_tiles = b[:ty * TILE_SIZE, :tx * TILE_SIZE].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
-    a_span = a_tiles.max(axis=(2, 3)) - a_tiles.min(axis=(2, 3))
-    b_span = b_tiles.max(axis=(2, 3)) - b_tiles.min(axis=(2, 3))
-    a_max = a_tiles.max(axis=(2, 3))
-    b_max = b_tiles.max(axis=(2, 3))
-    a_dark = (a_span <= 4) & (a_max <= 64)
-    b_dark = (b_span <= 4) & (b_max <= 64)
-    a_textured = (a_span >= 24) | (a_max >= 128)
-    b_textured = (b_span >= 24) | (b_max >= 128)
-    a_dark[12:, 13:] = False
-    b_dark[12:, 13:] = False
-    a_textured[12:, 13:] = False
-    b_textured[12:, 13:] = False
-    newly_wiped = int((a_textured & b_dark).sum())
-    newly_unwiped = int((a_dark & b_textured).sum())
-    if newly_wiped < 1 or newly_unwiped > 0:
+    a_t = a[:ty * TILE_SIZE, :tx * TILE_SIZE].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
+    b_t = b[:ty * TILE_SIZE, :tx * TILE_SIZE].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
+    a_max, b_max = a_t.max(axis=(2, 3)), b_t.max(axis=(2, 3))
+    a_span, b_span = a_max - a_t.min(axis=(2, 3)), b_max - b_t.min(axis=(2, 3))
+    a_dark, b_dark = (a_span <= 4) & (a_max <= 64), (b_span <= 4) & (b_max <= 64)
+    a_tex, b_tex = (a_span >= 24) | (a_max >= 128), (b_span >= 24) | (b_max >= 128)
+    for m in (a_dark, b_dark, a_tex, b_tex):
+        m[12:, 13:] = False
+    newly_wiped = int((a_tex & b_dark).sum())
+    if newly_wiped < 1 or int((a_dark & b_tex).sum()) > 0:
         return False
-    surviving_mask = (~a_dark) & (~b_dark)
-    surviving_mask[12:, 13:] = False
-    n_surviving = int(surviving_mask.sum())
-    tile_diffs = (np.abs(a_tiles - b_tiles) > CUTSCENE_DIFF_THRESHOLD).sum(axis=(2, 3))
-    surviving_changed = int((surviving_mask & (tile_diffs >= CUTSCENE_TILE_MIN_PIXELS)).sum())
-    if surviving_changed > 2:
+    surviving = (~a_dark) & (~b_dark)
+    surviving[12:, 13:] = False
+    tile_diffs = (np.abs(a_t - b_t) > CUTSCENE_DIFF_THRESHOLD).sum(axis=(2, 3))
+    if int((surviving & (tile_diffs >= CUTSCENE_TILE_MIN_PIXELS)).sum()) > 2:
         return False
-    return newly_wiped >= 2 or (int(b_dark.sum()) >= 160 and n_surviving >= 4)
+    return newly_wiped >= 2 or (int(b_dark.sum()) >= 160 and int(surviving.sum()) >= 4)
 
 
 @dataclass
@@ -1249,21 +1239,21 @@ def is_pack_screen(frame: np.ndarray) -> bool:
     if frame is None:
         return False
     img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    if not has_bottom_dialogue_box(img):
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE or not has_bottom_dialogue_box(img):
         return False
     top_bar = img[:TILE_SIZE, :]
     if float((top_bar < DARK_INK).mean()) < 0.65 or int((top_bar >= LIGHT_BACKGROUND).sum()) < 40:
         return False
-    sidebar = img[TILE_SIZE:BATTLE_UPPER_BOTTOM, :5 * TILE_SIZE]
-    label_band = img[58:76, 2:38]
-    if float((sidebar < LIGHT_BACKGROUND).mean()) < 0.65 or float((label_band < DARK_INK).mean()) < 0.60:
+    if float((img[TILE_SIZE:BATTLE_UPPER_BOTTOM, :5 * TILE_SIZE] < LIGHT_BACKGROUND).mean()) < 0.65 or float((img[58:76, 2:38] < DARK_INK).mean()) < 0.60:
         return False
-    item_area = img[TILE_SIZE:BATTLE_UPPER_BOTTOM, 5 * TILE_SIZE:GRID_COLS * TILE_SIZE]
-    if float((item_area >= LIGHT_BACKGROUND).mean()) < 0.70:
+    if float((img[TILE_SIZE:BATTLE_UPPER_BOTTOM, 5 * TILE_SIZE:GRID_COLS * TILE_SIZE] >= DIALOGUE_BOX_WHITE).mean()) < 0.70:
         return False
-    return True
+    return (
+        any(bool(read_tile_text(img, ty, 8, 20)) for ty in (2, 4, 6, 8, 10))
+        or pack_action_box_height(img) >= 4
+        or has_quantity_selector_box(img)
+        or is_tm_hm_startup_dialogue_frame(img)
+    )
 
 
 def pack_action_box_height(frame: np.ndarray) -> int:
@@ -2488,6 +2478,8 @@ def _match_pack_row_from_description(rows: List[str], line1: str, line2: str) ->
             score += 3
         if "ICE BERRY" in clean_r and ("SELF-HEAL" in desc_up or "BURN" in desc_up):
             score += 3
+        if clean_r in ("BERRY", "GOLD BERRY") and ("SELF-RESTORE" in desc_up or "HOLD" in desc_up):
+            score += 3
         if ("BURNT BERRY" in clean_r or "ICE HEAL" in clean_r) and "FROZEN" in desc_up:
             score += 3
         if "BURN HEAL" in clean_r and "BURN" in desc_up:
@@ -2527,39 +2519,30 @@ def read_bag_cursor_row(frame: np.ndarray, tracked_index: Optional[int] = None) 
             return rows[tracked_index]
         return None
     if is_pack_item_list_screen(img):
-        if read_bag_item_list(img) is None:
+        info = read_bag_item_list(img)
+        if info is None:
             return None
-        tm_pocket = is_tm_hm_pack_pocket(img)
-        rows: List[str] = []
-        for ty in (2, 4, 6, 8, 10):
-            name = read_tile_text(img, ty, 8, 20)
-            if not name:
-                continue
-            if name == "CANCEL" or name.startswith("CANCEL "):
-                row_name = "CANCEL"
-            elif tm_pocket:
-                code = read_tile_text(img, ty, 5, 7)
-                row_name = f"{code} {name}".strip() if code else name
-            else:
-                row_name = name
-            rows.append(row_name)
+        non_cancel, has_more = info
+        rows = list(non_cancel) + ([] if has_more else ["CANCEL"])
+        for idx, row_name in enumerate(rows):
+            ty = 2 + idx * 2
             if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 7 * TILE_SIZE:8 * TILE_SIZE]):
                 return row_name
         if not rows:
             return None
         desc_box = img[13 * TILE_SIZE:17 * TILE_SIZE, TILE_SIZE:14 * TILE_SIZE]
         if int((desc_box < DARK_INK).sum()) <= 10:
-            if "CANCEL" in rows:
-                return "CANCEL"
-            return None
-        non_cancel = [r for r in rows if r != "CANCEL"]
+            return "CANCEL" if "CANCEL" in rows else None
         if len(non_cancel) == 1:
             return non_cancel[0]
         line16_hp = read_tile_text(img, 16, 1, 3)
         line16_num = read_tile_quantity(img, 16, 5, 11)
         if line16_hp == "HP" and line16_num is not None:
             candidates = HP_RESTORE_AMOUNT_ITEMS.get(line16_num, ())
-            matches = [r for r in non_cancel if any(c == r or r.startswith(c) or c.startswith(r) for c in candidates)]
+            matches = [
+                r for r in non_cancel
+                if r in candidates or (len(r) >= 6 and any(c.startswith(r) or r.startswith(c) for c in candidates))
+            ]
             if len(matches) == 1:
                 return matches[0]
         line1, line2 = read_dialogue_box_lines(img, tx_start=1, tx_end=15)
@@ -2568,7 +2551,7 @@ def read_bag_cursor_row(frame: np.ndarray, tracked_index: Optional[int] = None) 
             return desc_match
         if tracked_index is not None and 0 <= tracked_index < len(rows) and rows[tracked_index] != "CANCEL":
             return rows[tracked_index]
-        if line16_hp != "HP" and not tm_pocket:
+        if line16_hp != "HP" and not is_tm_hm_pack_pocket(img):
             status_matches = [r for r in non_cancel if not is_healing_item_name(r) or is_status_heal_item_name(r)]
             if len(status_matches) == 1:
                 return status_matches[0]
@@ -2578,44 +2561,13 @@ def read_bag_cursor_row(frame: np.ndarray, tracked_index: Optional[int] = None) 
 
 def read_bag_cursor_row_index(frame: np.ndarray, tracked_index: Optional[int] = None) -> Optional[int]:
     """Return the 0-based visible window row index currently highlighted on a Gen 1 or Gen 2 bag item list, or None."""
-    if frame is None:
+    info = read_bag_item_list(frame)
+    if info is None:
         return None
-    img = _grey_frame(frame)
-    if is_gen1_item_list_screen(img):
-        rows: List[str] = []
-        for idx, ty in enumerate((4, 6, 8, 10)):
-            name = read_tile_text(img, ty, 6, 18)
-            if name:
-                rows.append(name)
-            if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE]):
-                return idx
-        if tracked_index is not None and 0 <= tracked_index < len(rows):
-            return tracked_index
-        return None
-    if is_pack_item_list_screen(img):
-        if read_bag_item_list(img) is None:
-            return None
-        tm_pocket = is_tm_hm_pack_pocket(img)
-        rows = []
-        for idx, ty in enumerate((2, 4, 6, 8, 10)):
-            name = read_tile_text(img, ty, 8, 20)
-            if not name:
-                continue
-            if name == "CANCEL" or name.startswith("CANCEL "):
-                row_name = "CANCEL"
-            elif tm_pocket:
-                code = read_tile_text(img, ty, 5, 7)
-                row_name = f"{code} {name}".strip() if code else name
-            else:
-                row_name = name
-            rows.append(row_name)
-            if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 7 * TILE_SIZE:8 * TILE_SIZE]):
-                return idx
-        cur = read_bag_cursor_row(img, tracked_index=tracked_index)
-        if cur in rows:
-            return rows.index(cur)
-        return None
-    return None
+    items, has_more = info
+    rows = list(items) + ([] if has_more else ["CANCEL"])
+    cur = read_bag_cursor_row(frame, tracked_index=tracked_index)
+    return rows.index(cur) if cur in rows else None
 
 
 def read_quantity_selector_value(frame: np.ndarray) -> Optional[int]:
