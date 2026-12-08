@@ -4830,7 +4830,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if self._last_seen_battle_hp is not None and self._last_seen_battle_hp[1] > 0:
             if self._last_seen_battle_hp[0] * 2 <= self._last_seen_battle_hp[1] and not self._healing_bag_empty:
                 return None
-        if re.search(r"\b(?:until\b[^.]*\b(?:visible|in\s+view|on\s+screen)|bend|corner|turn|junction|intersection)\b", subgoal or "", re.IGNORECASE):
+        if re.search(r"(?:around\s+the|until[^.]*(?:visible|in\s+view|on\s+screen)|bend|corner|turn|junction|intersection)", subgoal or "", re.IGNORECASE):
             return None
         move_dir = parse_edge_direction(task)
         gmap = self._global_map()
@@ -4845,7 +4845,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if s_seg == a_seg and s_pos is not None and (a_pos[0] - s_pos[0]) * dx_m + (a_pos[1] - s_pos[1]) * dy_m <= 0:
             return None
         dir_map = {"north": "up", "up": "up", "south": "down", "down": "down", "west": "left", "left": "left", "east": "right", "right": "right"}
-        sg_dirs = [dir_map[m.group(1).lower()] for m in re.finditer(r"\b(north|south|east|west|up|down|left|right)\b", subgoal or "", re.IGNORECASE)]
+        sg_dirs = [dir_map[m.group(1).lower()] for m in re.finditer(r"(north|south|east|west|up|down|left|right)", subgoal or "", re.IGNORECASE)]
         if not sg_dirs or move_dir not in sg_dirs:
             return None
         after_frame = self._current_frame()
@@ -4865,7 +4865,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 gx, gy = a_pos[0] + key[0], a_pos[1] + key[1]
                 if not in_bounds((gx - b_pos[0], gy - b_pos[1])) and shortest_path(after_kinds, (0, 0), [(key[0], key[1])], people=after_people) is not None:
                     return None
-        if after_people and re.search(r"\b(?:talk|speak|interact|battle|trainer|person|people|npc)\b", f"{self._task or ''} {subgoal or ''}", re.IGNORECASE):
+        if after_people and re.search(r"(?:talk|speak|interact|battle|trainer|person|people|npc)", f"{self._task or ''} {subgoal or ''}", re.IGNORECASE):
             for p_cell, p_lbl in after_people.items():
                 if p_cell != (0, 0) and in_bounds(p_cell) and not str(p_lbl or "").startswith("sign:") and "not talked to here" in str(p_lbl or "").lower():
                     p_goals = approach_cells(after_kinds, p_cell, identified=after_identified, people=after_people)
@@ -4877,11 +4877,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             for d in DIRECTIONS if (c := edge_cells(after_kinds, d))
         }
         open_runs = {d: rs for d, rs in open_runs.items() if rs}
-        if move_dir not in open_runs or len(open_runs[move_dir]) != 1:
-            return None
-        f_targets, _ = frontier_targets(gmap, after_kinds, blocked_moves=self._current_segment_blocked_moves())
-        fwd_f = [t for t in f_targets if t.get("dx", 0) * dx_m + t.get("dy", 0) * dy_m >= 6 and str(t.get("next_leg") or "").startswith("MoveOff(")]
-        if not (set(open_runs) <= {move_dir, opp_dir}) and (not fwd_f or any(not str(t.get("next_leg") or "").startswith(f"MoveOff({move_dir} ") for t in fwd_f)):
+        if move_dir not in open_runs or len(open_runs[move_dir]) != 1 or not (set(open_runs) <= {move_dir, opp_dir}):
             return None
         best_target = self._best_open_edge_target(move_dir, after_kinds)
         if best_target is None or (best_target[0] * DIRECTIONS[opp_dir][0] + best_target[1] * DIRECTIONS[opp_dir][1] > 0):
@@ -4933,7 +4929,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         else:
             named = set(re.findall(r"[a-zé]{4,}", to_label.lower())) - self.GENERIC_PLACE_WORDS
             arrived_as_asked = any(word in subgoal.lower() for word in named) or (
-                not named and bool(re.search(r"\b(?:outdoor|outside|beyond|next\s+(?:room|floor|area)|inside)\b", subgoal, re.IGNORECASE))
+                not named and bool(re.search(r"(?:outdoor|outside|beyond|next\s+(?:room|floor|area)|inside)", subgoal, re.IGNORECASE))
             )
         after_frame = self._current_frame()
         if not arrived_as_asked or self._effective_state(after_frame) != AgentState.FREE_ROAM or self._is_in_dialogue(after_frame):
