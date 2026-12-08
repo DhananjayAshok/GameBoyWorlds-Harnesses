@@ -1800,12 +1800,20 @@ class PokemonStrategist:
         self._screen_tiles = verbalize_tiles(self._identified)
         return self._screen_tiles
 
+    def _party_has_cut_capability(self) -> bool:
+        return "CUT" in (getattr(self.party, "learned_moves", None) or ()) or any(
+            "HM01" in str(it).upper() or "CUT" in str(it).upper() for it in (self._known_bag_items or ())
+        )
+
     def _sanitize_episode_summary(self, summary: Optional[str]) -> Optional[str]:
         if not summary or not self.global_map.current:
             return summary
         low = summary.lower()
-        if "cuttable tree" not in low and "small tree" not in low:
+        if not any(k in low for k in ("cuttable tree", "small tree", "berry tree", "fruit tree")):
             return summary
+        from execution.perception.pokemon.tiles import is_fruit_tree_quarter
+        from execution.strategist.pokemon.global_map.text import cuttable_obstacle_info
+
         has_live_cuttable = any(
             "interactable object" in getattr(c, "tags", ())
             for c in self.global_map.current.values()
@@ -1813,9 +1821,14 @@ class PokemonStrategist:
         )
         if not has_live_cuttable and "cuttable tree" in low:
             return re.sub(r"\bcuttable\s+tree\b", "fruit-bearing tree", summary, flags=re.IGNORECASE)
-        if has_live_cuttable and re.search(r"\b(?:arriving|reached|at|to)\b.*\b(?:small\s+(?:cuttable\s+)?tree|cuttable\s+tree)\b", summary, re.IGNORECASE):
-            from execution.strategist.pokemon.global_map.text import cuttable_obstacle_info
-
+        lookup = getattr(self.global_map, "_tile_lookup", None) or {}
+        has_live_fruit_tree = any(
+            any(is_fruit_tree_quarter(getattr(lookup.get(h), "image", None)) for h in (getattr(c, "hashes", None) or ()))
+            for c in self.global_map.current.values()
+        )
+        if not has_live_fruit_tree and ("berry tree" in low or "fruit tree" in low):
+            summary = re.sub(r"\b(?:and\s+a\s+)?(?:berry|fruit)\s+tree(?:\s+at\s*\(\s*-?\d+\s*,\s*-?\d+\s*\))?", "tree border", summary, flags=re.IGNORECASE)
+        if has_live_cuttable and re.search(r"\b(?:arriving|reached|at|to)\b.*\b(?:small\s+(?:cuttable\s+)?tree|cuttable\s+tree)\b", summary, re.IGNORECASE) and "where" not in low:
             cut_items = cuttable_obstacle_info(self.global_map, blocked_moves=self._current_segment_blocked_moves())
             if cut_items:
                 primary = cut_items[0]
@@ -1825,15 +1838,13 @@ class PokemonStrategist:
                         valid_coords.add(ap["cell"])
                         valid_coords.add((ap["dx"], ap["dy"]))
                 m_to = re.search(r"\b(?:to|at)\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", summary, re.IGNORECASE)
-                if m_to:
-                    c_mentioned = (int(m_to.group(1)), int(m_to.group(2)))
-                    if c_mentioned not in valid_coords:
-                        return re.sub(
-                            r"\b(?:small\s+(?:cuttable\s+)?tree\s+and\s+sign|sign\s+and\s+small\s+(?:cuttable\s+)?tree|small\s+(?:cuttable\s+)?tree|cuttable\s+tree)\b",
-                            "sign and bollards (no cuttable tree at this coordinate)",
-                            summary,
-                            flags=re.IGNORECASE,
-                        )
+                if m_to and (int(m_to.group(1)), int(m_to.group(2))) not in valid_coords:
+                    return re.sub(
+                        r"\b(?:small\s+(?:cuttable\s+)?tree\s+and\s+sign|sign\s+and\s+small\s+(?:cuttable\s+)?tree|small\s+(?:cuttable\s+)?tree|cuttable\s+tree)\b",
+                        "sign and bollards (no cuttable tree at this coordinate)",
+                        summary,
+                        flags=re.IGNORECASE,
+                    )
         return summary
 
     def _recent_block(self) -> str:
@@ -3471,7 +3482,7 @@ class PokemonStrategist:
                     f"to the remaining people inside."
                 )
                 notepad_text = f"{notepad_text}\n{g_note}".strip() if notepad_text else g_note
-        if self.global_map.current and subtree is not None:
+        if self.global_map.current and subtree is not None and self._party_has_cut_capability():
             g_desc_full = f"{subtree.root.description or ''} {subtree.root.details or ''} {notepad_text}".lower()
             if any(k in g_desc_full for k in ("cuttable", "small tree", "small bush", "use cut", "hm01")):
                 from execution.strategist.pokemon.global_map.text import cuttable_obstacle_info
@@ -3484,9 +3495,7 @@ class PokemonStrategist:
                     r_note = (
                         f" (mapped route, {ba['path_steps']} moves: {ba['path_moves']}{leg_note})"
                         if ba.get("path_moves")
-                        else " (you are currently standing on this approach tile)"
-                        if ba.get("steps") == 0
-                        else ""
+                        else (" (you are currently standing on this approach tile)" if ba.get("steps") == 0 else "")
                     )
                     d_note = ""
                     if cit.get("unlocked_doors"):

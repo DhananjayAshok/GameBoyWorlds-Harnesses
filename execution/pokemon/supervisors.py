@@ -2630,6 +2630,26 @@ class PokemonPlayThroughSupervisor(Supervisor):
                     )
         elif decision[0] == "MoveTo":
             coerced = self._coerce_moveto_navigation_decision(decision[1], subgoal, frame)
+            if coerced is None and self._is_returning_exit_subgoal(subgoal):
+                coords_m = parse_all_cells(decision[1])
+                gmap_m, place_m, lk_m = self._global_map(), self._current_map_place(), self._current_local_kinds() or {}
+                if len(coords_m) == 1 and gmap_m is not None and place_m is not None and getattr(gmap_m.info(place_m[0]), "kind", None) == "building":
+                    t_m = coords_m[0]
+                    seg_m = gmap_m.segments[place_m[0]] if 0 <= place_m[0] < len(gmap_m.segments) else {}
+                    mc_m = seg_m.get((place_m[1][0] + t_m[0], place_m[1][1] + t_m[1]))
+                    has_warp_q = bool(mc_m is not None and (set(mc_m.tags or ()) & {"entrance", "staircase", "elevator"})) or any(
+                        getattr((self._identified or {}).get((t_m[0], t_m[1], q)), "tag", None) in ("entrance", "staircase", "elevator")
+                        for q in ("top_left", "top_right", "bottom_left", "bottom_right")
+                    )
+                    if (
+                        not has_warp_q
+                        and boundary_exit_direction(lk_m, self._identified, t_m, global_map=gmap_m) is None
+                        and any(
+                            getattr(tile_q, "tag", None) == "entrance" and in_bounds((qx, qy)) and (qx, qy) != t_m
+                            for (qx, qy, _), tile_q in (self._identified or {}).items()
+                        )
+                    ):
+                        coerced = ("MoveTo", "exit mat")
             if coerced is not None:
                 decision = coerced
                 if records:
@@ -2910,6 +2930,18 @@ class PokemonPlayThroughSupervisor(Supervisor):
             unreached_coord_note = self._unreached_explicit_coordinate_subgoal_note(
                 subgoal, after_kinds, subgoal_index=subgoal_index, reached_index=reached_index
             )
+            if (
+                not unreached_coord_note
+                and request.startswith("Interact(")
+                and re.search(r"\bthis\s+tree\s+can\s+be\s+cut\b", combined_report_text, re.IGNORECASE)
+                and re.search(r"\b(?:fruit|berry)\s+tree\b", subgoal or "", re.IGNORECASE)
+                and not re.search(r"\bcuttable\b", subgoal or "", re.IGNORECASE)
+            ):
+                m_ft = re.search(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", subgoal or "")
+                unreached_coord_note = (
+                    f"{request} inspected a cuttable tree ('This tree can be CUT!') instead of the fruit/berry tree"
+                    + (f" at ({m_ft.group(1)}, {m_ft.group(2)})" if m_ft else "")
+                )
             unfinished_obj_note = (
                 None
                 if unreached_coord_note

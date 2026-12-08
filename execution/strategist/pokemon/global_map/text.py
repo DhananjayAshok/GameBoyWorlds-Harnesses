@@ -1621,32 +1621,30 @@ def cuttable_obstacle_lines(
     gmap: GlobalMap,
     local_kinds: Optional[Dict[Cell, str]] = None,
     blocked_moves: Optional[Dict[Cell, Iterable[str]]] = None,
+    *,
+    has_cut: bool = False,
 ) -> List[str]:
     items = cuttable_obstacle_info(gmap, local_kinds=local_kinds, blocked_moves=blocked_moves)
+    if not has_cut:
+        items = [it for it in items if it.get("unlocked_doors")]
     if not items:
         return []
-    lines = [
-        "Cuttable trees/bushes in this area (x = steps to the right, y = steps up, measured from you):"
-    ]
+    lines = ["Cuttable trees/bushes in this area (x = steps to the right, y = steps up, measured from you):"]
     for it in items[:4]:
         cx, cy = it["pos"]
         ba = it["best_approach"]
         ax, ay = ba["cell"]
         leg_note = f" [next on-screen leg: {ba['next_leg']}]" if ba.get("next_leg") else ""
-        if ba.get("path_moves"):
-            route_note = f" (mapped route to approach tile ({ba['dx']}, {ba['dy']}), {ba['path_steps']} moves: {ba['path_moves']}{leg_note})"
-        elif ba.get("steps") == 0:
-            route_note = " (you are currently standing on this approach tile)"
-        else:
-            route_note = ""
+        route_note = (
+            f" (mapped route to approach tile ({ba['dx']}, {ba['dy']}), {ba['path_steps']} moves: {ba['path_moves']}{leg_note})"
+            if ba.get("path_moves")
+            else (" (you are currently standing on this approach tile)" if ba.get("steps") == 0 else "")
+        )
         unlock_note = ""
         if it.get("unlocked_doors"):
             ud = it["unlocked_doors"][0]
             ugx, ugy = ud["goal_cell"]
-            unlock_note = (
-                f", blocking unentered door/stairs at ({ud['dx']}, {ud['dy']}) "
-                f"[area ({ugx}, {ugy})]{ud.get('cues') or ''}"
-            )
+            unlock_note = f", blocking unentered door/stairs at ({ud['dx']}, {ud['dy']}) [area ({ugx}, {ugy})]{ud.get('cues') or ''}"
         lines.append(
             f"- ({it['dx']}, {it['dy']}) [area ({cx}, {cy})], {it['steps']} steps {it['sector']}: "
             f"cuttable tree/bush{unlock_note} — walkable approach tile at ({ba['dx']}, {ba['dy']}) "
