@@ -1022,11 +1022,10 @@ class GlobalMap(StrategistArtifact):
         self.__dict__.setdefault("healed_shifts", [])
         self._sanitize_post_defeat_state()
         self._sanitize_unplaced_post_warp_state()
-        self._heal_aliased_merged_doors()
         self._heal_subcell_merged_overwrites()
+        self._heal_within_segment_coordinate_shifts()
         for si in range(len(self.segments)):
             self._heal_visited_ground(si)
-        self._heal_aliased_merged_doors()
         self._clean_warps()
         for k in ("_refresh_seg_sigs", "_refresh_known_hashes", "_refresh_global_sig", "_consolidate_sig"):
             self.__dict__.pop(k, None)
@@ -1104,6 +1103,8 @@ class GlobalMap(StrategistArtifact):
                     return False
                 if mc.kind == WALKABLE or _is_blocked_ground_cell(pos):
                     return True
+                if mc.kind == BLOCKED and "obstacle" in (mc.tags or ()) and self.visits[si].get(pos, 0) == 0:
+                    return False
                 pr = getattr(mc, "prior", None)
                 return (
                     pr is not None
@@ -3217,9 +3218,10 @@ class GlobalMap(StrategistArtifact):
                     pre_seg[g_cell] = c_cell
         use_pre_seg = n_recent_priors >= 8
         scores: Dict[Cell, Dict[str, Any]] = {}
-        for dx in range(-2, 3):
-            for dy in range(-2, 3):
-                if abs(dx) + abs(dy) > 2:
+        snap_radius = 6 if use_pre_seg else 2
+        for dx in range(-snap_radius, snap_radius + 1):
+            for dy in range(-snap_radius, snap_radius + 1):
+                if abs(dx) + abs(dy) > snap_radius:
                     continue
                 cand = (px + dx, py + dy)
                 if (dx, dy) != (0, 0) and self._blacks_out(frame, self.segment, cand, (0, 0)):
@@ -3363,9 +3365,8 @@ class GlobalMap(StrategistArtifact):
                             is_shifted = True
                 if is_recent or is_shifted:
                     seg[g_cell] = MapCell(pk, pt, ph, pfs, pls, ppix)
-            self._heal_aliased_merged_doors()
+            self._heal_within_segment_coordinate_shifts()
             self._heal_visited_ground(self.segment)
-            self._heal_aliased_merged_doors()
         self.stats["within_segment_snaps"] += 1
         return best_pos
 
@@ -4683,265 +4684,228 @@ class GlobalMap(StrategistArtifact):
                     }
         return None
 
-    def _heal_aliased_merged_doors(self) -> int:
+    def _heal_within_segment_coordinate_shifts(self) -> int:
         healed = 0
-        for src in list(self.merged_into):
-            target, (dx, dy) = self.resolve(src, (0, 0))
-            seg = self.segments[target] if 0 <= target < len(self.segments) else None
-            if not seg:
+        for si, seg in enumerate(self.segments):
+            if not seg or si in self.merged_into:
                 continue
-            by_depart: Dict[Tuple[int, Cell], List[Cell]] = defaultdict(list)
-            for _, a, pa, b, pb in self.warps:
-                ra, rpa = self.resolve(a, pa)
-                rb, rpb = self.resolve(b, pb)
-                if ra == rb:
-                    continue
-                if rb == target:
-                    by_depart[(ra, self._door_at(ra, rpa))].append(rpb)
-                elif ra == target:
-                    by_depart[(rb, self._door_at(rb, rpb))].append(rpa)
-            for pts in by_depart.values():
-                door_cells = [
-                    (p[0] + ox, p[1] + oy)
-                    for p in pts
-                    for ox in range(-DOOR_SNAP_REACH, DOOR_SNAP_REACH + 1)
-                    for oy in range(-DOOR_SNAP_REACH, DOOR_SNAP_REACH + 1)
-                    if (p[0] + ox, p[1] + oy) in seg and is_door(seg[(p[0] + ox, p[1] + oy)])
-                ]
-                unique_doors = sorted(set(door_cells), key=lambda g: (seg[g].first_seen, seg[g].last_seen))
-                if len(unique_doors) > 1 and (dx, dy) in unique_doors:
-                    aliased = (dx, dy)
-                    canonical = next(
-                        (d for d in unique_doors if d != aliased and seg[d].hashes == seg[aliased].hashes),
-                        None,
-                    )
-                    if (
-                        canonical is not None
-                        and max(abs(canonical[0] - aliased[0]), abs(canonical[1] - aliased[1])) <= DOOR_SNAP_REACH
-                    ):
-                        nb_grounds = [
-                            seg[nb]
-                            for ox, oy in DIRECTIONS.values()
-                            for nb in [(aliased[0] + ox, aliased[1] + oy)]
-                            if nb in seg and seg[nb].kind == WALKABLE and not is_door(seg[nb])
-                        ]
-                        if nb_grounds:
-                            ref = nb_grounds[0]
-                            seg[aliased] = MapCell(
-                                WALKABLE, ("ground",), ref.hashes, ref.first_seen, ref.last_seen, ref.pixels
-                            )
-                            self.warps = [
-                                (
-                                    t,
-                                    a,
-                                    (canonical if self.resolve(a, pa) == (target, aliased) else pa),
-                                    b,
-                                    (canonical if self.resolve(b, pb) == (target, aliased) else pb),
-                                )
-                                for t, a, pa, b, pb in self.warps
-                            ]
-                            healed += 1
-        for target, seg in enumerate(self.segments):
-            if not seg or target in self.merged_into:
+            mismatched = [
+                (g, c, pr)
+                for g, c in seg.items()
+                if (pr := getattr(c, "prior", None)) is not None
+                and len(pr) >= 6
+                and c.last_seen > int(pr[4])
+                and c.kind != OCCUPIED
+                and pr[0] != OCCUPIED
+                and len(set(c.hashes)) > 1
+                and len(set(pr[2])) > 1
+                and not _cells_match(c.hashes, c.pixels, MapCell(*pr[:6]))
+            ]
+            if len(mismatched) < 25:
                 continue
-            warp_doors = set()
-            for _, a, pa, b, pb in self.warps:
-                ra, rpa = self.resolve(a, pa)
-                rb, rpb = self.resolve(b, pb)
-                if ra == rb:
+            si_trail = [(t, p) for t, s, p in self.trail if self.resolve(s, (0, 0))[0] == si]
+            epoch_starts = [
+                si_trail[i][0]
+                for i in range(1, len(si_trail))
+                if si_trail[i][0] - si_trail[i - 1][0] > 200
+            ]
+            for t_epoch in reversed(epoch_starts):
+                ep_mismatched = [(g, c, pr) for g, c, pr in mismatched if int(pr[4]) < t_epoch <= c.last_seen]
+                if len(ep_mismatched) < 25:
                     continue
-                if ra == target:
-                    warp_doors.add(self._door_at(ra, rpa))
-                if rb == target:
-                    warp_doors.add(self._door_at(rb, rpb))
-            door_cells = sorted(
-                [d for d in warp_doors if d in seg and is_door(seg[d])],
-                key=lambda g: (seg[g].first_seen, seg[g].last_seen),
-            )
-            if not door_cells:
-                continue
-            for i, d1 in enumerate(door_cells):
-                if d1 not in seg or not is_door(seg[d1]):
-                    continue
-                for d2 in door_cells[i + 1:]:
-                    if d2 not in seg or not is_door(seg[d2]):
-                        continue
-                    if not self._door_cells_compatible(seg[d1], seg[d2]):
-                        continue
-                    if max(abs(d1[0] - d2[0]), abs(d1[1] - d2[1])) > DOOR_SNAP_REACH:
-                        continue
-                    dests_1 = {
-                        self.resolve(b, pb)[0]
-                        for _, a, pa, b, pb in self.warps
-                        if self.resolve(a, pa)[0] == target and self._door_at(target, self.resolve(a, pa)[1]) == d1
-                    } | {
-                        self.resolve(a, pa)[0]
-                        for _, a, pa, b, pb in self.warps
-                        if self.resolve(b, pb)[0] == target and self._door_at(target, self.resolve(b, pb)[1]) == d1
-                    }
-                    dests_2 = {
-                        self.resolve(b, pb)[0]
-                        for _, a, pa, b, pb in self.warps
-                        if self.resolve(a, pa)[0] == target and self._door_at(target, self.resolve(a, pa)[1]) == d2
-                    } | {
-                        self.resolve(a, pa)[0]
-                        for _, a, pa, b, pb in self.warps
-                        if self.resolve(b, pb)[0] == target and self._door_at(target, self.resolve(b, pb)[1]) == d2
-                    }
-                    same_dest = False
-                    for s1 in dests_1:
-                        for s2 in dests_2:
-                            if s1 == s2:
-                                same_dest = True
+                ref_seg = {
+                    g: (MapCell(*pr[:6]) if ((pr := getattr(c, "prior", None)) is not None and len(pr) >= 6 and int(pr[4]) < t_epoch) else c)
+                    for g, c in seg.items()
+                    if ((pr := getattr(c, "prior", None)) is not None and len(pr) >= 6 and int(pr[4]) < t_epoch) or c.first_seen < t_epoch
+                }
+                best_off = None
+                best_score = (0, 0.0)
+                rival_matches = 0
+                for ox in range(-6, 7):
+                    for oy in range(-6, 7):
+                        if (ox, oy) == (0, 0) or abs(ox) + abs(oy) > 6:
+                            continue
+                        m = tot = 0
+                        for g, c, _ in ep_mismatched:
+                            c2 = ref_seg.get((g[0] + ox, g[1] + oy))
+                            if c2 is not None and c2.kind != OCCUPIED and len(set(c2.hashes)) > 1:
+                                tot += 1
+                                if _cells_match(c.hashes, c.pixels, c2):
+                                    m += 1
+                        if tot >= 20:
+                            frac = m / tot
+                            if (m, frac) > best_score:
+                                rival_matches = max(rival_matches, best_score[0])
+                                best_score, best_off = (m, frac), (ox, oy)
                             else:
-                                ov = self.overlap(max(s1, s2), min(s1, s2))
-                                if ov and ov.get("matches", 0) >= CONSOLIDATE_MIN_CELLS and ov.get("agreement", 0.0) >= 0.9:
-                                    same_dest = True
-                    if not same_dest:
-                        continue
-                    m12, tot12, pr12 = self._drifted_door_prior_agreement(target, d1, d2)
-                    m21, tot21, pr21 = self._drifted_door_prior_agreement(target, d2, d1)
-                    f12 = m12 / tot12 if (pr12 >= 3 and tot12 >= 12) else 0.0
-                    f21 = m21 / tot21 if (pr21 >= 3 and tot21 >= 12) else 0.0
-                    if max(f12, f21) >= 0.65 and abs(f12 - f21) >= 0.15:
-                        canonical, aliased = (d1, d2) if f12 > f21 else (d2, d1)
-                    else:
-                        canonical, aliased = (d2, d1) if seg[d2].last_seen >= seg[d1].last_seen else (d1, d2)
-                    nb_grounds = [
-                        seg[nb]
-                        for ox, oy in DIRECTIONS.values()
-                        for nb in [(aliased[0] + ox, aliased[1] + oy)]
-                        if nb in seg and seg[nb].kind == WALKABLE and not is_door(seg[nb])
-                    ]
-                    nb_obs = [
-                        seg[nb]
-                        for ox, oy in DIRECTIONS.values()
-                        for nb in [(aliased[0] + ox, aliased[1] + oy)]
-                        if nb in seg and seg[nb].kind == BLOCKED and not is_door(seg[nb])
-                    ]
-                    if nb_grounds:
-                        ref = nb_grounds[0]
-                    elif nb_obs:
-                        ref = nb_obs[0]
-                    else:
-                        continue
-                    new_warps = []
-                    for t, a, pa, b, pb in self.warps:
-                        ra, rpa = self.resolve(a, pa)
-                        rb, rpb = self.resolve(b, pb)
-                        hit_a = ra == target and (rpa == aliased or self._door_at(target, rpa) == aliased)
-                        hit_b = rb == target and (rpb == aliased or self._door_at(target, rpb) == aliased)
-                        new_warps.append((
-                            t,
-                            target if hit_a else a,
-                            canonical if hit_a else pa,
-                            target if hit_b else b,
-                            canonical if hit_b else pb,
-                        ))
-                    self.warps = new_warps
-                    if nb_grounds:
-                        seg[aliased] = MapCell(
-                            WALKABLE, ("ground",), ref.hashes, ref.first_seen, ref.last_seen, ref.pixels
-                        )
-                    else:
-                        seg[aliased] = MapCell(
-                            BLOCKED, ("obstacle",), ref.hashes, ref.first_seen, ref.last_seen, ref.pixels
-                        )
-                        self.visits[target].pop(aliased, None)
-                    warp_doors.discard(aliased)
-                    warp_doors.add(canonical)
-                    healed += 1
-            all_doors = sorted(
-                [pos for pos, mc in seg.items() if is_door(mc)],
-                key=lambda g: (seg[g].first_seen, seg[g].last_seen),
-            )
-            for d in all_doors:
-                if d in warp_doors or d not in seg or not is_door(seg[d]):
+                                rival_matches = max(rival_matches, m)
+                if best_off is None or best_score[0] < 30 or best_score[1] < 0.60 or best_score[0] < 1.5 * max(rival_matches, 1):
                     continue
-                c = seg[d]
-                pr = getattr(c, "prior", None)
-                has_non_door_pr = (
-                    pr is not None
-                    and len(pr) >= 6
-                    and not is_door(MapCell(*pr[:6]))
-                    and (
-                        (pr[0] == WALKABLE and "ground" in (pr[1] or ()))
-                        or (pr[0] == BLOCKED and "obstacle" in (pr[1] or ()) and int(pr[4]) >= c.first_seen)
+                ox, oy = best_off
+                runs, cur_run = [], []
+                for idx_tr, (t_tr, s_tr, p_tr) in enumerate(self.trail):
+                    if t_tr < t_epoch:
+                        continue
+                    rs_tr, rp_tr = self.resolve(s_tr, p_tr)
+                    if rs_tr == si:
+                        cur_run.append((idx_tr, t_tr, rp_tr))
+                    elif cur_run:
+                        runs.append(cur_run)
+                        cur_run = []
+                if cur_run:
+                    runs.append(cur_run)
+                shifted_intervals = []
+                for run in runs:
+                    t_r0, t_r1 = run[0][1], run[-1][1]
+                    shifted_steps = sorted(
+                        c.last_seen
+                        for g, c, _ in ep_mismatched
+                        if t_r0 <= c.last_seen <= t_r1
+                        and (g[0] + ox, g[1] + oy) in ref_seg
+                        and _cells_match(c.hashes, c.pixels, ref_seg[(g[0] + ox, g[1] + oy)])
                     )
-                )
-                near_warped = [
-                    wd
-                    for wd in list(warp_doors)
-                    if wd != d
-                    and wd in seg
-                    and 1 < max(abs(wd[0] - d[0]), abs(wd[1] - d[1])) <= DOOR_SNAP_REACH
-                    and self._door_cells_compatible(seg[wd], c)
-                ]
-                if has_non_door_pr and any(
-                    max(abs(wd[0] - d[0]), abs(wd[1] - d[1])) <= (DOOR_REACH if pr[0] == BLOCKED else DOOR_SNAP_REACH)
-                    for wd in near_warped
-                ):
-                    pk, pt, ph, pfs, pls, ppix = pr[:6]
-                    seg[d] = MapCell(pk, pt, ph, pfs, pls, ppix)
-                    healed += 1
+                    if not shifted_steps:
+                        continue
+                    t_first_match = shifted_steps[0]
+                    t_start = t_r0
+                    if t_first_match > t_r0:
+                        m0_early = sum(
+                            1
+                            for g, c in seg.items()
+                            if t_r0 <= c.last_seen < t_first_match
+                            and g in ref_seg
+                            and len(set(c.hashes)) > 1
+                            and _cells_match(c.hashes, c.pixels, ref_seg[g])
+                        )
+                        if m0_early >= 10:
+                            stall_counts = Counter(p for _, t, p in run if t < t_first_match)
+                            stalled_pos = next((p for p, cnt in stall_counts.most_common(1) if cnt >= 5), None)
+                            t_start = (
+                                max(t for _, t, p in run if t < t_first_match and p == stalled_pos) + 1
+                                if stalled_pos is not None
+                                else t_first_match
+                            )
+                    shifted_intervals.append((t_start, t_r1))
+                if not shifted_intervals:
                     continue
-                for wd in near_warped:
-                    if (wd[0] == d[0] or wd[1] == d[1]) and max(abs(wd[0] - d[0]), abs(wd[1] - d[1])) >= 4:
-                        step_x, step_y = wd[0] - d[0], wd[1] - d[1]
-                        other_periodic = (wd[0] + step_x, wd[1] + step_y)
-                        if other_periodic in seg and is_door(seg[other_periodic]):
-                            continue
-                    m_dw, tot_dw, pr_dw = self._drifted_door_prior_agreement(target, d, wd)
-                    m_wd, tot_wd, pr_wd = self._drifted_door_prior_agreement(target, wd, d)
-                    f_dw = m_dw / tot_dw if (pr_dw >= 3 and tot_dw >= 12) else 0.0
-                    f_wd = m_wd / tot_wd if (pr_wd >= 3 and tot_wd >= 12) else 0.0
-                    if f_dw >= 0.65 and f_dw - f_wd >= 0.15:
-                        nb_grounds = [
-                            seg[nb]
-                            for ox, oy in DIRECTIONS.values()
-                            for nb in [(wd[0] + ox, wd[1] + oy)]
-                            if nb in seg and seg[nb].kind == WALKABLE and not is_door(seg[nb])
-                        ]
-                        nb_obs = [
-                            seg[nb]
-                            for ox, oy in DIRECTIONS.values()
-                            for nb in [(wd[0] + ox, wd[1] + oy)]
-                            if nb in seg and seg[nb].kind == BLOCKED and not is_door(seg[nb])
-                        ]
-                        if nb_grounds:
-                            ref = nb_grounds[0]
-                        elif nb_obs:
-                            ref = nb_obs[0]
-                        else:
-                            continue
-                        new_warps = []
-                        for t, a, pa, b, pb in self.warps:
-                            ra, rpa = self.resolve(a, pa)
-                            rb, rpb = self.resolve(b, pb)
-                            hit_a = ra == target and (rpa == wd or self._door_at(target, rpa) == wd)
-                            hit_b = rb == target and (rpb == wd or self._door_at(target, rpb) == wd)
-                            new_warps.append((
-                                t,
-                                target if hit_a else a,
-                                d if hit_a else pa,
-                                target if hit_b else b,
-                                d if hit_b else pb,
-                            ))
-                        self.warps = new_warps
-                        if nb_grounds:
-                            seg[wd] = MapCell(
-                                WALKABLE, ("ground",), ref.hashes, ref.first_seen, ref.last_seen, ref.pixels
-                            )
-                        else:
-                            seg[wd] = MapCell(
-                                BLOCKED, ("obstacle",), ref.hashes, ref.first_seen, ref.last_seen, ref.pixels
-                            )
-                            self.visits[target].pop(wd, None)
-                        warp_doors.discard(wd)
-                        warp_doors.add(d)
-                        healed += 1
-                        break
-        if healed > 0:
+
+                def _in_shifted(t_val: int) -> bool:
+                    return any(a <= t_val <= b for a, b in shifted_intervals)
+
+                t_min_shift = min(a for a, _ in shifted_intervals)
+                t_max_shift = max(b for _, b in shifted_intervals)
+                pre_warp_doors = {
+                    self._door_at(si, self.resolve(s, p)[1])
+                    for wt, wa, pa, wb, pb in self.warps
+                    if wt < t_min_shift
+                    for s, p in ((wa, pa), (wb, pb))
+                    if self.resolve(s, (0, 0))[0] == si and self.resolve(wa, (0, 0))[0] != self.resolve(wb, (0, 0))[0]
+                }
+                shifted_cells = {
+                    g: MapCell(c.kind, c.tags, c.hashes, c.first_seen, c.last_seen, c.pixels)
+                    for g, c in seg.items()
+                    if _in_shifted(c.last_seen)
+                }
+                for g, c in list(seg.items()):
+                    if not _in_shifted(c.last_seen):
+                        continue
+                    pr = getattr(c, "prior", None)
+                    if pr is not None and len(pr) >= 6 and int(pr[4]) < t_min_shift:
+                        pr_cell = MapCell(*pr[:6])
+                        if not (is_door(pr_cell) and not is_door(c) and g not in pre_warp_doors):
+                            seg[g] = pr_cell
+                    elif c.first_seen >= t_min_shift:
+                        seg.pop(g, None)
+                    elif g in ref_seg and ref_seg[g] is not c:
+                        seg[g] = ref_seg[g]
+                for g, c_sh in shifted_cells.items():
+                    gd = (g[0] + ox, g[1] + oy)
+                    old_d = seg.get(gd)
+                    if old_d is None:
+                        seg[gd] = c_sh
+                    elif is_door(old_d) != is_door(c_sh):
+                        old_d.last_seen = max(old_d.last_seen, c_sh.last_seen)
+                        if is_door(c_sh) and not is_door(old_d):
+                            c_sh.first_seen = min(old_d.first_seen, c_sh.first_seen)
+                            seg[gd] = c_sh
+                    elif c_sh.last_seen >= old_d.last_seen:
+                        c_sh.first_seen = min(old_d.first_seen, c_sh.first_seen)
+                        seg[gd] = c_sh
+                self.trail = [
+                    (t_tr, si, (self.resolve(s_tr, p_tr)[1][0] + ox, self.resolve(s_tr, p_tr)[1][1] + oy))
+                    if (self.resolve(s_tr, (0, 0))[0] == si and _in_shifted(t_tr))
+                    else (t_tr, s_tr, p_tr)
+                    for t_tr, s_tr, p_tr in self.trail
+                ]
+                new_v: Counter = Counter()
+                pts = [self.resolve(ss, pp)[1] for _, ss, pp in self.trail if self.resolve(ss, (0, 0))[0] == si]
+                for i_p, p1 in enumerate(pts):
+                    new_v[p1] += 1
+                    if i_p > 0:
+                        p0 = pts[i_p - 1]
+                        ddx, ddy = p1[0] - p0[0], p1[1] - p0[1]
+                        dist = abs(ddx) + abs(ddy)
+                        if (ddx == 0) != (ddy == 0) and 1 < dist <= MAX_STEP_FILL:
+                            sx, sy = (ddx > 0) - (ddx < 0), (ddy > 0) - (ddy < 0)
+                            for k in range(1, dist):
+                                mid = (p0[0] + sx * k, p0[1] + sy * k)
+                                c_mid = seg.get(mid)
+                                if c_mid is None or c_mid.kind not in (BLOCKED, LEDGE, LEDGE_LEFT):
+                                    new_v[mid] += 1
+                self.visits[si] = new_v
+                new_warps = []
+                for wt, wa, wpa, wb, wpb in self.warps:
+                    ra, rpa = self.resolve(wa, wpa)
+                    rb, rpb = self.resolve(wb, wpb)
+                    if ra == si and any(a <= wt <= b + 5 for a, b in shifted_intervals):
+                        wa, wpa = si, self._door_at(si, (rpa[0] + ox, rpa[1] + oy))
+                    if rb == si and any(a - 5 <= wt <= b + 5 for a, b in shifted_intervals):
+                        if any(abs(wt - a) <= 5 for a, _ in shifted_intervals if a > t_epoch):
+                            wb, wpb = si, self._door_at(si, (rpb[0] + ox, rpb[1] + oy))
+                    new_warps.append((wt, wa, wpa, wb, wpb))
+                self.warps = new_warps
+                if si < len(self.blocked_cells) and self.blocked_cells[si]:
+                    self.blocked_cells[si] = {
+                        (bp[0] + ox, bp[1] + oy) if (bp in shifted_cells and bp not in ref_seg) else bp
+                        for bp in self.blocked_cells[si]
+                    }
+                if si < len(self.blocked_moves) and self.blocked_moves[si]:
+                    new_bm: Dict[Cell, set] = {}
+                    for bp, dirs in self.blocked_moves[si].items():
+                        target_bp = (bp[0] + ox, bp[1] + oy) if bp in shifted_cells else bp
+                        new_bm.setdefault(target_bp, set()).update(dirs)
+                    self.blocked_moves[si] = new_bm
+                last_shifted_old_pos = next(
+                    (
+                        (self.resolve(s_tr, p_tr)[1][0] - ox, self.resolve(s_tr, p_tr)[1][1] - oy)
+                        for t_tr, s_tr, p_tr in reversed(self.trail)
+                        if self.resolve(s_tr, (0, 0))[0] == si and _in_shifted(t_tr)
+                    ),
+                    (0, 0),
+                )
+                last_shifted_new_pos = (last_shifted_old_pos[0] + ox, last_shifted_old_pos[1] + oy)
+                if self.resolve(self.segment, (0, 0))[0] == si and self.pos is not None and _in_shifted(self.step):
+                    _, cur_rp = self.resolve(self.segment, self.pos)
+                    last_shifted_old_pos = cur_rp
+                    last_shifted_new_pos = (cur_rp[0] + ox, cur_rp[1] + oy)
+                    self.segment = si
+                    self.pos = last_shifted_new_pos
+                    if getattr(self, "_anchor_place", None) is not None and self.resolve(self._anchor_place[0], (0, 0))[0] == si:
+                        _, arp = self.resolve(*self._anchor_place)
+                        self._anchor_place = (si, (arp[0] + ox, arp[1] + oy))
+                self.healed_shifts.append({
+                    "segment": si,
+                    "from_step": t_min_shift,
+                    "to_step": t_max_shift,
+                    "ox": ox,
+                    "oy": oy,
+                    "old_pos": last_shifted_old_pos,
+                    "new_pos": last_shifted_new_pos,
+                })
+                healed += 1
+                break
+        if healed:
+            self._clean_warps()
             self._invalidate_query_caches()
         return healed
 
@@ -5140,9 +5104,9 @@ class GlobalMap(StrategistArtifact):
         self._sanitize_post_defeat_state()
         self._sanitize_unplaced_post_warp_state()
         self._heal_subcell_merged_overwrites()
+        self._heal_within_segment_coordinate_shifts()
         self._heal_unwarped_segment_splits()
         self.prune_transient_segments()
-        self._heal_aliased_merged_doors()
         pair_cache = getattr(self, "_consolidate_pair_cache", None)
         if pair_cache is None:
             pair_cache = {}
@@ -5215,7 +5179,6 @@ class GlobalMap(StrategistArtifact):
                         continue
                     best = dict(o, source=source, target=target)
             if best is None:
-                self._heal_aliased_merged_doors()
                 return merged
             self._merge(best["source"], best["target"], best["offset"])
             pair_cache.clear()
@@ -5445,79 +5408,6 @@ class GlobalMap(StrategistArtifact):
         )
         return single + blocks
 
-    @staticmethod
-    def _door_cells_compatible(cp: Optional[MapCell], cq: Optional[MapCell]) -> bool:
-        if cp is None or cq is None:
-            return False
-        if _cells_match(cp.hashes, cp.pixels, cq):
-            return True
-        return (
-            bool(cp.hashes)
-            and bool(cq.hashes)
-            and len(cp.hashes) >= 2
-            and len(cq.hashes) >= 2
-            and None not in cp.hashes[:2]
-            and cp.hashes[:2] == cq.hashes[:2]
-        )
-
-    def _drifted_door_prior_agreement(self, segment: int, p_new: Cell, p_old: Cell) -> Tuple[int, int, int]:
-        seg = self.segments[segment] if 0 <= segment < len(self.segments) else {}
-        if not seg:
-            return 0, 0, 0
-        m = tot = used_prior = 0
-        for ox in range(-4, 5):
-            for oy in range(-3, 4):
-                c1 = seg.get((p_new[0] + ox, p_new[1] + oy))
-                c2 = seg.get((p_old[0] + ox, p_old[1] + oy))
-                if c1 is None or c2 is None:
-                    continue
-                c2_eff = c2
-                if (ox, oy) != (0, 0) and getattr(c2, "prior", None) is not None and len(c2.prior) >= 6:
-                    pk, pt, ph, pfs, pls, ppix = c2.prior[:6]
-                    c2_eff = MapCell(pk, pt, ph, pfs, pls, ppix)
-                    used_prior += 1
-                u1 = len(set(c1.hashes)) == 1
-                u2 = len(set(c2_eff.hashes)) == 1
-                if u1 and u2:
-                    continue
-                tot += 1
-                if not u1 and not u2 and (
-                    _cells_match(c1.hashes, c1.pixels, c2_eff)
-                    or (is_door(c1) and is_door(c2_eff) and self._door_cells_compatible(c1, c2_eff))
-                ):
-                    m += 1
-        return m, tot, used_prior
-
-    def _is_drifted_same_segment_door(self, segment: int, dp: Cell, dq: Cell) -> bool:
-        if dp == dq or max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) > DOOR_SNAP_REACH:
-            return False
-        seg = self.segments[segment] if 0 <= segment < len(self.segments) else {}
-        if not seg:
-            return False
-
-        def _door_cell(c: Optional[MapCell]) -> Optional[MapCell]:
-            if c is None:
-                return None
-            if is_door(c):
-                return c
-            pr = getattr(c, "prior", None)
-            if pr is not None and len(pr) >= 6:
-                pk, pt, ph, pfs, pls, ppix = pr[:6]
-                mc = MapCell(pk, pt, ph, pfs, pls, ppix)
-                if is_door(mc):
-                    return mc
-            return None
-
-        cp = _door_cell(seg.get(dp))
-        cq = _door_cell(seg.get(dq))
-        if not self._door_cells_compatible(cp, cq):
-            return False
-        for p_new, p_old in ((dp, dq), (dq, dp)):
-            m, tot, used_prior = self._drifted_door_prior_agreement(segment, p_new, p_old)
-            if used_prior >= 3 and tot >= 12 and m >= 0.65 * tot:
-                return True
-        return False
-
     def _same_door(self, segment: int, p: Cell, q: Cell) -> bool:
         if max(abs(p[0] - q[0]), abs(p[1] - q[1])) <= DOOR_REACH:
             return True
@@ -5530,33 +5420,18 @@ class GlobalMap(StrategistArtifact):
             p_far_non_door = (
                 cp is not None
                 and not is_door(cp)
-                and (
-                    dp not in seg
-                    or not is_door(seg[dp])
-                    or max(abs(dp[0] - p[0]), abs(dp[1] - p[1])) > DOOR_REACH
-                )
+                and (dp not in seg or not is_door(seg[dp]) or max(abs(dp[0] - p[0]), abs(dp[1] - p[1])) > DOOR_REACH)
             )
             q_far_non_door = (
                 cq is not None
                 and not is_door(cq)
-                and (
-                    dq not in seg
-                    or not is_door(seg[dq])
-                    or max(abs(dq[0] - q[0]), abs(dq[1] - q[1])) > DOOR_REACH
-                )
+                and (dq not in seg or not is_door(seg[dq]) or max(abs(dq[0] - q[0]), abs(dq[1] - q[1])) > DOOR_REACH)
             )
             if p_far_non_door or q_far_non_door:
-                if self.info(segment).kind == OUTDOORS and max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_REACH:
-                    return True
-                if max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_SNAP_REACH:
-                    return self._is_drifted_same_segment_door(segment, dp, dq)
-                return False
+                return self.info(segment).kind == OUTDOORS and max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_REACH
             if max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_REACH:
                 return True
-            if max(abs(dp[0] - dq[0]), abs(dp[1] - dq[1])) <= DOOR_SNAP_REACH:
-                return self._is_drifted_same_segment_door(segment, dp, dq)
         return False
-
     @staticmethod
     def door_conflicts(warps: List[Tuple[int, int, Cell, int, Cell]], moves: List[Optional[str]],
                        same_door: Optional[Callable[[int, Cell, Cell], bool]] = None) -> int:
@@ -6443,8 +6318,6 @@ class GlobalMap(StrategistArtifact):
                     c.kind, c.tags = new_kind, new_tags
                     changed += 1
             changed += self._heal_visited_ground(si)
-        if had_outdoor_dirty:
-            changed += self._heal_aliased_merged_doors()
         if dirty_segments or prev_seg_sigs is None:
             warps_before = list(self.warps)
             self._clean_warps()

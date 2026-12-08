@@ -2471,6 +2471,42 @@ class GridMoveExecutor(PolicyExecutor):
                         and not retried_after_cutscene
                         and self._n_moves < self._max_steps):
                     retried_after_cutscene = True
+                    arrow = self.ARROW_ACTIONS.get(direction) if known_walkable_blocked else None
+                    if arrow is not None:
+                        self._n_moves += 1
+                        low_before = self._current_map_place()
+                        low_rec = self._take_action(LowLevelAction, low_level_action=arrow)
+                        drop_prefix_crops(captured_dialogue_crops([low_rec]), self.dialogue_crops)
+                        if self._last_terminated:
+                            return self._fail(MOVE_TERMINATED, "terminated")
+                        if self._last_truncated:
+                            return self._fail(MOVE_TRUNCATED, "truncated")
+                        low_after = self._current_map_place()
+                        low_warped = self._has_warped_since(low_before)
+                        low_taken = 1 if low_warped else 0
+                        if not low_taken and low_before is not None and low_after is not None:
+                            if low_before[0] != low_after[0]:
+                                low_taken = 1
+                            else:
+                                low_along = (low_after[1][0] - low_before[1][0]) * dx + (low_after[1][1] - low_before[1][1]) * dy
+                                if low_along > 0:
+                                    low_taken = low_along
+                        self._steps_taken += low_taken
+                        self._last_step_taken += low_taken
+                        low_mult = 2 if (move_kind == "jump" and low_taken > 0) else 1
+                        if low_before is not None and low_after is not None and low_before[0] == low_after[0] and low_after[1] != low_before[1]:
+                            low_dx, low_dy = low_after[1][0] - low_before[1][0], low_after[1][1] - low_before[1][1]
+                        else:
+                            low_dx, low_dy = dx * low_taken * low_mult, dy * low_taken * low_mult
+                        self._displacement = (self._displacement[0] + low_dx, self._displacement[1] + low_dy)
+                        low_state = self._get_state()["pokemon_core"]["agent_state"]
+                        if low_state != AgentState.FREE_ROAM or has_bottom_dialogue_box(self._get_state()["core"]["current_frame"]):
+                            return self._fail(MOVE_INTERRUPTED, "move_interrupted", f"Left free roam after {low_taken} steps {direction}: {low_state.name}")
+                        if low_warped:
+                            return None
+                        if low_taken > 0:
+                            remaining = max(0, remaining - low_taken)
+                            retried_after_cutscene = False
                     continue
                 if (
                     taken > 0
@@ -11543,6 +11579,29 @@ Press: <one of a, b, start, up, down, left, right>
         except Exception:  # noqa: BLE001
             return None
 
+    def _is_known_walkable_step_target(self, direction: str) -> bool:
+        gmap = getattr(self._env, "_map", None)
+        place = self._current_map_place()
+        if direction not in DIRECTIONS or gmap is None or place is None:
+            return False
+        si, (px, py) = place
+        dx, dy = DIRECTIONS[direction]
+        target = (px + dx, py + dy)
+        seg_blocked = gmap.blocked_cells[si] if 0 <= si < len(getattr(gmap, "blocked_cells", ())) else set()
+        seg = gmap.segments[si] if 0 <= si < len(gmap.segments) else {}
+        c = seg.get(target)
+        if target in seg_blocked or c is None:
+            return False
+        if hasattr(gmap, "_is_uniform_walk_pattern_cell") and gmap._is_uniform_walk_pattern_cell(c):
+            return True
+        visits = gmap.visits[si] if 0 <= si < len(getattr(gmap, "visits", ())) else {}
+        return bool(
+            visits.get(target, 0) > 0
+            and "obstacle" not in (c.tags or ())
+            and hasattr(gmap, "_can_learn_walkable")
+            and gmap._can_learn_walkable(c.tags, c.hashes, c.pixels)
+        )
+
     def _record_blocked_direction(self, place: Tuple[int, Tuple[int, int]], direction: str) -> None:
         if not self._last_accepted:
             return
@@ -12047,6 +12106,29 @@ Press: <one of a, b, start, up, down, left, right>
                                 taken = self._steps_taken(record)
                                 step_status, passed = self._step_status_and_passed_frames(record)
                                 after_frame = self._get_state()["core"]["current_frame"]
+                after_place = self._current_map_place()
+                if (
+                    self._agent_state() == AgentState.FREE_ROAM
+                    and taken == 0
+                    and (before_place is None or after_place == before_place)
+                    and not has_bottom_dialogue_box(after_frame)
+                    and not self._is_top_box_dialogue(after_frame)
+                    and not has_emote_bubble(after_frame)
+                    and not is_battle_screen(after_frame)
+                    and self._is_known_walkable_step_target(d_leg)
+                ):
+                    low_retry_rec = self._take_action_string(f"button({d_leg})")
+                    if low_retry_rec is not None:
+                        record = low_retry_rec
+                        drop_prefix_crops(captured_dialogue_crops([record]), self.dialogue_crops)
+                        ended = self._finish_leg_if_ended(d_leg)
+                        if ended is not None:
+                            return ended
+                        step_status, passed = self._step_status_and_passed_frames(record)
+                        after_frame = self._get_state()["core"]["current_frame"]
+                        after_place = self._current_map_place()
+                        if before_place is not None and after_place is not None and after_place != before_place:
+                            taken = 1
                 if self._agent_state() == AgentState.FREE_ROAM:
                     box_or_emote = (
                         has_bottom_dialogue_box(after_frame)
