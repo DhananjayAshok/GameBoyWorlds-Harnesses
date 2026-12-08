@@ -81,10 +81,12 @@ def parse_yes_no(text: str, key: str) -> Optional[bool]:
 
 MIN_QUERIES_PER_MINUTE = 1
 
-# A timeout is a provider stall, not rate limiting, so it gets a much longer backoff; local vLLM is excluded.
+# A timeout is a provider stall, not rate limiting, so it gets a bounded per-request timeout and prompt retry; local vLLM is excluded.
+REQUEST_TIMEOUT_SECONDS = 90.0
+CONNECT_TIMEOUT_SECONDS = 20.0
 TIMEOUT_MAX_TRIES = 20
-TIMEOUT_BACKOFF_FLOOR = 60.0
-TIMEOUT_BACKOFF_CAP = 600.0
+TIMEOUT_BACKOFF_FLOOR = 5.0
+TIMEOUT_BACKOFF_CAP = 30.0
 
 
 def _is_timeout(error: Exception) -> bool:
@@ -254,7 +256,8 @@ class OpenAICompatibleAPIBase(RateLimitedAPIBase):
         return AsyncOpenAI(
             base_url=self._async_client_base_url,
             api_key=self._async_client_api_key,
-            timeout=httpx.Timeout(600.0, connect=30.0),
+            timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
+            max_retries=0,
         )
 
 
@@ -304,7 +307,7 @@ class InferenceModel(ABC):
         passed_in_str = isinstance(texts, str)
         if passed_in_str:
             if texts.strip() == "":
-                log_error(f"texts cannot be empty")
+                log_error("texts cannot be empty")
             texts = [texts]
         else:
             if not isinstance(texts, list):
@@ -312,7 +315,7 @@ class InferenceModel(ABC):
                     f"texts must be a string or list of strings. Got {type(texts)}"
                 )
             if len(texts) == 0:
-                log_error(f"texts cannot be empty.")
+                log_error("texts cannot be empty.")
             for item in texts:
                 if not isinstance(item, str):
                     log_error(f"Got {type(item)}:{item} instead of str as text")
@@ -324,13 +327,13 @@ class InferenceModel(ABC):
                 )
             else:
                 if len(images) == 0:
-                    log_error(f"images cannot be empty")
+                    log_error("images cannot be empty")
                 if passed_in_str:
                     for item in images:
                         if not isinstance(item, Image.Image):
                             if isinstance(item, list):
                                 log_error(
-                                    f"Passed in a single string for texts but  list of lists for images. This is confusing."
+                                    "Passed in a single string for texts but  list of lists for images. This is confusing."
                                 )
                             log_error(
                                 f"image list contains non images: {type(item)}: {item}"
@@ -411,112 +414,6 @@ class InferenceModel(ABC):
         num_return_sequences: int = 1,
     ) -> dict[str, Any]:
         pass
-
-    def partial_temperature(
-        self,
-        texts: Union[str, list[str]],
-        max_new_tokens: int,
-        switch_phrase: str,
-        images: Union[list[Image.Image], list[list[Image.Image]]] = None,
-        temperature: Optional[float] = None,
-        stop_strings: list[str] = None,
-        num_return_sequences: int = 1,
-    ) -> dict[str, Any]:
-        # meta here is a scalar total over both passes, not per-record.
-        texts, images, passed_in_str = self._standardize_format(texts, images)
-        asked_for_single_sequence = num_return_sequences == 1
-        first_result = self.infer(
-            texts,
-            max_new_tokens,
-            images=images,
-            temperature=temperature,
-            stop_strings=stop_strings,
-            num_return_sequences=num_return_sequences,
-        )
-        first_outputs = first_result["output"]
-
-        first_outputs_list = (
-            [first_outputs] if asked_for_single_sequence else first_outputs
-        )
-        next_batch_text = []
-        next_batch_images = []
-        next_batch_output_so_fars = []
-        next_batch_mapping = {}
-        largest_max_tokens = 5
-        for og_batch_i, batch_outputs in enumerate(first_outputs_list):
-            for return_seq_i, output in enumerate(batch_outputs):
-                if switch_phrase not in output:
-                    continue
-                output_so_far = output.split(switch_phrase)[0]
-                n_tokens_estimated = len(output_so_far.split())
-                largest_max_tokens = max(
-                    largest_max_tokens, max_new_tokens - n_tokens_estimated
-                )
-                second_prompt = (
-                    texts[og_batch_i]
-                    + "\nHere is what you said: "
-                    + output_so_far
-                    + "\n"
-                    + switch_phrase
-                    + " "
-                )
-                next_batch_idx = len(next_batch_text)
-                next_batch_mapping[(og_batch_i, return_seq_i)] = next_batch_idx
-                next_batch_text.append(second_prompt)
-                next_batch_images.append(images[og_batch_i])
-                next_batch_output_so_fars.append(output_so_far)
-
-        if len(next_batch_text) == 0:
-            meta = sum_meta(first_result["meta"])
-            if asked_for_single_sequence:
-                if passed_in_str:
-                    output = None
-                else:
-                    output = [None for _ in texts]
-            else:
-                if passed_in_str:
-                    output = [None for _ in range(num_return_sequences)]
-                else:
-                    output = [
-                        [None for _ in range(num_return_sequences)] for _ in texts
-                    ]
-            return {"output": output, "meta": meta}
-        second_result = self.infer(
-            next_batch_text,
-            largest_max_tokens,
-            images=next_batch_images,
-            temperature=None,
-            stop_strings=stop_strings,
-            num_return_sequences=1,
-        )
-        second_output = second_result["output"]
-        for i, output in enumerate(second_output):
-            second_output[i] = (
-                next_batch_output_so_fars[i]
-                + "\n"
-                + switch_phrase
-                + " "
-                + output.lstrip(switch_phrase).lstrip()
-            )
-
-        results = []
-        for og_batch_i in range(len(first_outputs_list)):
-            n_return_seqs = len(first_outputs_list[og_batch_i])
-            batch_results = []
-            for return_seq_i in range(n_return_seqs):
-                if (og_batch_i, return_seq_i) in next_batch_mapping:
-                    target_i = next_batch_mapping[(og_batch_i, return_seq_i)]
-                    batch_results.append(second_output[target_i])
-                else:
-                    batch_results.append(None)
-            results.append(batch_results)
-        for i, result in enumerate(results):
-            if passed_in_str:
-                results[i] = result[0]
-        meta = sum_meta(first_result["meta"], second_result["meta"])
-        if asked_for_single_sequence:
-            return {"output": results[0], "meta": meta}
-        return {"output": results, "meta": meta}
 
 
 class APIModel(RateLimitedAPIBase, InferenceModel, ABC):
@@ -841,7 +738,10 @@ class OpenAIAPIModel(OpenAICompatibleAPIBase, APIModel):
         attempt = 0
         while True:
             try:
-                response = await client.chat.completions.create(**kwargs)
+                response = await asyncio.wait_for(
+                    client.chat.completions.create(**kwargs),
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                )
                 if response is None or not getattr(response, "choices", None):
                     raise ValueError(
                         f"API returned an invalid response (None/missing/empty choices): {response}"
@@ -944,7 +844,11 @@ class AnthropicModel(APIModel):
         self._async_client_api_key = api_key
 
     def _make_async_client(self) -> AsyncAnthropic:
-        return AsyncAnthropic(api_key=self._async_client_api_key)
+        return AsyncAnthropic(
+            api_key=self._async_client_api_key,
+            timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
+            max_retries=0,
+        )
 
     def get_image_input_dict(self, image: str) -> dict:
         return {
@@ -976,7 +880,10 @@ class AnthropicModel(APIModel):
         attempt = 0
         while True:
             try:
-                response = await client.messages.create(**kwargs)
+                response = await asyncio.wait_for(
+                    client.messages.create(**kwargs),
+                    timeout=REQUEST_TIMEOUT_SECONDS,
+                )
                 if response is None or not getattr(response, "content", None):
                     raise ValueError(
                         f"API returned an invalid response (None/missing/empty content): {response}"
