@@ -2488,8 +2488,6 @@ def _match_pack_row_from_description(rows: List[str], line1: str, line2: str) ->
             score += 3
         if "ICE BERRY" in clean_r and ("SELF-HEAL" in desc_up or "BURN" in desc_up):
             score += 3
-        if clean_r in ("BERRY", "GOLD BERRY") and ("SELF-RESTORE" in desc_up or "HOLD" in desc_up):
-            score += 3
         if ("BURNT BERRY" in clean_r or "ICE HEAL" in clean_r) and "FROZEN" in desc_up:
             score += 3
         if "BURN HEAL" in clean_r and "BURN" in desc_up:
@@ -2529,30 +2527,39 @@ def read_bag_cursor_row(frame: np.ndarray, tracked_index: Optional[int] = None) 
             return rows[tracked_index]
         return None
     if is_pack_item_list_screen(img):
-        info = read_bag_item_list(img)
-        if info is None:
+        if read_bag_item_list(img) is None:
             return None
-        non_cancel, has_more = info
-        rows = list(non_cancel) + ([] if has_more else ["CANCEL"])
-        for idx, row_name in enumerate(rows):
-            ty = 2 + idx * 2
+        tm_pocket = is_tm_hm_pack_pocket(img)
+        rows: List[str] = []
+        for ty in (2, 4, 6, 8, 10):
+            name = read_tile_text(img, ty, 8, 20)
+            if not name:
+                continue
+            if name == "CANCEL" or name.startswith("CANCEL "):
+                row_name = "CANCEL"
+            elif tm_pocket:
+                code = read_tile_text(img, ty, 5, 7)
+                row_name = f"{code} {name}".strip() if code else name
+            else:
+                row_name = name
+            rows.append(row_name)
             if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 7 * TILE_SIZE:8 * TILE_SIZE]):
                 return row_name
         if not rows:
             return None
         desc_box = img[13 * TILE_SIZE:17 * TILE_SIZE, TILE_SIZE:14 * TILE_SIZE]
         if int((desc_box < DARK_INK).sum()) <= 10:
-            return "CANCEL" if "CANCEL" in rows else None
+            if "CANCEL" in rows:
+                return "CANCEL"
+            return None
+        non_cancel = [r for r in rows if r != "CANCEL"]
         if len(non_cancel) == 1:
             return non_cancel[0]
         line16_hp = read_tile_text(img, 16, 1, 3)
         line16_num = read_tile_quantity(img, 16, 5, 11)
         if line16_hp == "HP" and line16_num is not None:
             candidates = HP_RESTORE_AMOUNT_ITEMS.get(line16_num, ())
-            matches = [
-                r for r in non_cancel
-                if r in candidates or (len(r) >= 6 and any(c.startswith(r) or r.startswith(c) for c in candidates))
-            ]
+            matches = [r for r in non_cancel if any(c == r or r.startswith(c) or c.startswith(r) for c in candidates)]
             if len(matches) == 1:
                 return matches[0]
         line1, line2 = read_dialogue_box_lines(img, tx_start=1, tx_end=15)
@@ -2561,7 +2568,7 @@ def read_bag_cursor_row(frame: np.ndarray, tracked_index: Optional[int] = None) 
             return desc_match
         if tracked_index is not None and 0 <= tracked_index < len(rows) and rows[tracked_index] != "CANCEL":
             return rows[tracked_index]
-        if line16_hp != "HP" and not is_tm_hm_pack_pocket(img):
+        if line16_hp != "HP" and not tm_pocket:
             status_matches = [r for r in non_cancel if not is_healing_item_name(r) or is_status_heal_item_name(r)]
             if len(status_matches) == 1:
                 return status_matches[0]
@@ -2571,13 +2578,44 @@ def read_bag_cursor_row(frame: np.ndarray, tracked_index: Optional[int] = None) 
 
 def read_bag_cursor_row_index(frame: np.ndarray, tracked_index: Optional[int] = None) -> Optional[int]:
     """Return the 0-based visible window row index currently highlighted on a Gen 1 or Gen 2 bag item list, or None."""
-    info = read_bag_item_list(frame)
-    if info is None:
+    if frame is None:
         return None
-    items, has_more = info
-    rows = list(items) + ([] if has_more else ["CANCEL"])
-    cur = read_bag_cursor_row(frame, tracked_index=tracked_index)
-    return rows.index(cur) if cur in rows else None
+    img = _grey_frame(frame)
+    if is_gen1_item_list_screen(img):
+        rows: List[str] = []
+        for idx, ty in enumerate((4, 6, 8, 10)):
+            name = read_tile_text(img, ty, 6, 18)
+            if name:
+                rows.append(name)
+            if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 5 * TILE_SIZE:6 * TILE_SIZE]):
+                return idx
+        if tracked_index is not None and 0 <= tracked_index < len(rows):
+            return tracked_index
+        return None
+    if is_pack_item_list_screen(img):
+        if read_bag_item_list(img) is None:
+            return None
+        tm_pocket = is_tm_hm_pack_pocket(img)
+        rows = []
+        for idx, ty in enumerate((2, 4, 6, 8, 10)):
+            name = read_tile_text(img, ty, 8, 20)
+            if not name:
+                continue
+            if name == "CANCEL" or name.startswith("CANCEL "):
+                row_name = "CANCEL"
+            elif tm_pocket:
+                code = read_tile_text(img, ty, 5, 7)
+                row_name = f"{code} {name}".strip() if code else name
+            else:
+                row_name = name
+            rows.append(row_name)
+            if is_cursor_tile(img[ty * TILE_SIZE:(ty + 1) * TILE_SIZE, 7 * TILE_SIZE:8 * TILE_SIZE]):
+                return idx
+        cur = read_bag_cursor_row(img, tracked_index=tracked_index)
+        if cur in rows:
+            return rows.index(cur)
+        return None
+    return None
 
 
 def read_quantity_selector_value(frame: np.ndarray) -> Optional[int]:

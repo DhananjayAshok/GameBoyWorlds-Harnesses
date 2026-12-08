@@ -245,9 +245,6 @@ class PartyInventoryState(StrategistArtifact):
         self.quantities = cleaned_qtys
         for it in self.items:
             self._register_tm_move_from_label(it)
-        if getattr(self, "last_battle_hp", None) and self.last_battle_hp[0] == 0 < self.last_battle_hp[1]:
-            self.last_battle_hp = (self.last_battle_hp[1], self.last_battle_hp[1])
-            self.fought_since_heal = 0
         self._reconcile_active_move_slots()
 
     @staticmethod
@@ -1124,9 +1121,6 @@ class PartyInventoryState(StrategistArtifact):
             return
         cur_hp, max_hp = int(hp[0]), int(hp[1])
         if 0 <= cur_hp <= max_hp and max_hp > 0:
-            if cur_hp == 0:
-                cur_hp = max_hp
-                self.record_full_heal(episode_number=episode_number, preserve_max_hp=True)
             self.last_battle_hp = (cur_hp, max_hp)
             if episode_number is not None:
                 self.last_battle_hp_episode = episode_number
@@ -1594,7 +1588,7 @@ class PartyInventoryState(StrategistArtifact):
             for m_tm in re.finditer(r"\b(TM\s*\d{1,2})\b", task_str + " " + notes, re.IGNORECASE):
                 self.record_tried_or_incompatible_tm(m_tm.group(1), episode_number=episode_number)
         had_bag_tag = self.update_from_bag_notes(notes, task_str)
-        if "No healing item was used in menu" in notes and not (had_bag_tag and self.has_healing_item):
+        if "No healing item was used in menu" in notes:
             self.mark_healing_bag_empty()
         if "No status-healing item was used in menu" in notes:
             self.mark_status_heal_bag_empty()
