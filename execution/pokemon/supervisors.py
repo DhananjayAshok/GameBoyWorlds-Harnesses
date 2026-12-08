@@ -3454,7 +3454,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         is_ongoing_route_task = bool(
             re.search(
                 r"\b(?:continue\s+(?:walking\s+|heading\s+)?(?:north|south|east|west|up|down|left|right|along|through|into)"
-                r"|follow\s+the\s+.*\b(?:route|path|corridor|bridge)"
+                r"|follow\s+the\s+.*\b(?:route|path|corridor|bridge|road|street)"
                 r"|battl(?:e|ing)\s+(?:any\s+|the\s+)?trainers)\b",
                 self._task or "",
                 re.IGNORECASE,
