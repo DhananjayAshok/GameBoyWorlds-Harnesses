@@ -2274,11 +2274,10 @@ class PokemonStrategist:
             leads_to = d.get("leads_to")
             if leads_to is not None:
                 lname = (gmap.info(gmap.resolve(leads_to, (0, 0))[0]).name or "").lower()
-                d_cells = [c for c in (d.get("cells") or []) if abs(c[0] - px) + abs(c[1] - py) <= 45]
                 if "center" in lname and "mart" not in lname:
-                    pc_cells.extend(d_cells)
+                    pc_cells.extend(d.get("cells") or [])
                 elif "gym" in lname:
-                    gym_cells.extend(d_cells)
+                    gym_cells.extend(d.get("cells") or [])
         walked = walked_squares(gmap, cur_seg)
         seg_blocked = self._current_segment_blocked_moves()
         local = self._local_cell_kinds()
@@ -2296,9 +2295,8 @@ class PokemonStrategist:
                 is_shop_dest = bool(
                     re.search(r"\b(?:mart|shop|department\s+store|bazaar|pharmacy)\b", dest_label, re.IGNORECASE)
                 )
-                is_gym_or_pc = (
-                    bool(re.search(r"\b(?:gym|pok[eé]mon\s+center)\b", dest_label, re.IGNORECASE))
-                    or any(gmap.resolve(df["segment"], (0, 0))[0] == dest_seg for df in getattr(gmap, "defeats", ()))
+                is_gym_or_pc = bool(
+                    re.search(r"\b(?:gym|pok[eé]mon\s+center)\b", dest_label, re.IGNORECASE)
                 )
                 if is_shop_dest:
                     if needs_shop_restock:
@@ -2312,7 +2310,7 @@ class PokemonStrategist:
                         u_f = int(br.get("frontiers", 0) or 0)
                         u_p = int(br.get("untalked_people", 0) or 0)
                         u_i = int(br.get("uncollected_items", 0) or 0)
-                        if u_d > 0 or u_i > 0 or ((u_f >= 4 or u_p > 0) and not gmap.is_compact_enclosed_room(dest_seg)):
+                        if u_d > 0 or u_f >= 4 or u_p > 0 or u_i > 0:
                             landmark_name = dest_label or f"area #{dest_seg}"
                             rem_parts: List[str] = []
                             if u_d > 0:
@@ -2368,7 +2366,7 @@ class PokemonStrategist:
                     min_gym_y = min(c[1] for c in gym_cells)
                     if min_gym_y >= min_pc_y and goal_cell[1] < min_pc_y - 8:
                         in_town_hub = False
-            if not in_town_hub or (dx if dx >= 0 else -dx) + (dy if dy >= 0 else -dy) > 45:
+            if leads_to is None and not in_town_hub and not is_mart:
                 continue
             path_moves, path_steps, next_leg = self._route_to_cell(
                 cur_seg, (px, py), goal_cell, walked, seg_blocked, local
