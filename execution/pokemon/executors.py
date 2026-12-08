@@ -6971,6 +6971,13 @@ Press: <one of up, down, left, right, confirm, back>
         else:
             last_hp = self._last_seen_player_hp()
             if last_hp is not None:
+                if reason != "left_battle_to_menu" and (
+                    last_hp[0] == 0
+                    or (self._lead_player_fainted and self._active_player_pokemon_name == self._lead_player_pokemon_name)
+                ):
+                    last_hp = (last_hp[1], last_hp[1])
+                    if self._party_state is not None:
+                        self._party_state.record_full_heal(preserve_max_hp=True)
                 if self._party_state is not None:
                     self._party_state.record_battle_hp(last_hp)
                 evolved = bool(
@@ -8215,12 +8222,11 @@ Press: <one of up, down, left, right, confirm, back>
         elif self._task_wants_status_heal() and not self._saw_status_cure_effect() and is_status_heal_item_name(up):
             return True
         if is_healing_item_name(up):
-            last_hp = self._last_seen_party_hp() or (
-                self._party_state.last_battle_hp if self._party_state is not None else None
-            )
+            party_hp = self._last_seen_party_hp()
+            last_hp = party_hp or (self._party_state.last_battle_hp if self._party_state is not None else None)
             if last_hp is not None and last_hp[1] > 0:
                 deficit = last_hp[1] - last_hp[0]
-                if deficit <= 0:
+                if deficit <= 0 and (party_hp is not None or self._confirmed_bag_items):
                     return False
                 if any(is_healing_item_name(c) for c in self._confirmed_bag_items):
                     restore_amt = healing_item_restore_amount(up, last_hp[1]) or 20
@@ -9638,10 +9644,11 @@ Press: <one of up, down, left, right, confirm, back>
                         return
                     if auto_steps:
                         after_frame = self._get_state()["core"]["current_frame"]
-                        self._scan_bag_frame(after_frame)
                         if "settled effect dialogue" in auto_steps or is_party_menu_screen(after_frame):
                             self._consume_confirmed_bag_item(matched_target)
                             self._pending_bag_item = None
+                        self._scan_bag_frame(after_frame)
+                        if "settled effect dialogue" in auto_steps or is_party_menu_screen(after_frame):
                             if not is_party_menu_screen(after_frame):
                                 if any(self._bag_target_matches(it) for it in self._seen_bag_items):
                                     self.press_outcomes[-1] = (
@@ -9715,29 +9722,8 @@ Press: <one of up, down, left, right, confirm, back>
                 self._scan_move_learning_frame(step.frame_after)
                 self._scan_field_move_rejection_frame(step.frame_before)
                 self._scan_field_move_rejection_frame(step.frame_after)
-        if self.dialogue_text:
-            if self._party_state is not None:
-                self._party_state.update_learned_moves_from_text(self.dialogue_text)
-            if self._last_move_teaching_outcome is None or self._last_move_teaching_outcome[0] == "did_not_learn":
-                raw_lines = [ln.strip() for ln in self.dialogue_text.splitlines() if ln.strip()]
-                candidate_lines = list(raw_lines)
-                for i in range(len(raw_lines) - 1):
-                    if re.match(
-                        r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+(?:learn(?:ed)?|(?:already(?:\s+knows)?|knows))$",
-                        raw_lines[i],
-                    ):
-                        candidate_lines.append(f"{raw_lines[i]} {raw_lines[i + 1]}")
-                for line in candidate_lines:
-                    m_learn = re.match(
-                        r"^([A-Z][A-Z0-9♀♂.'-]{1,10})\s+(learned|(?:already\s+)?knows)\s+([A-Z][A-Z0-9 -]{2,14})[!.]?$",
-                        line,
-                    )
-                    if m_learn:
-                        kind = "learned" if m_learn.group(2).lower() == "learned" else "knows"
-                        taught_move = m_learn.group(3).strip()
-                        self._last_move_teaching_outcome = (kind, m_learn.group(1), taught_move)
-                        if self._party_state is not None:
-                            self._party_state.record_learned_move(taught_move, m_learn.group(1))
+        if self.dialogue_text and self._party_state is not None:
+            self._party_state.update_learned_moves_from_text(self.dialogue_text)
         notes_lines = [f"Presses: {', '.join(self.presses) or 'none'}"]
         if self.dialogue_text:
             notes_lines.append(self.dialogue_text)
@@ -9748,6 +9734,8 @@ Press: <one of up, down, left, right, confirm, back>
             saw_heal
             or re.search(r"\b(?:item|bag|potion|restore\s+hp|heal|pokemon|party)\b", self._task or "", re.IGNORECASE)
         ):
+            if self._party_state is not None:
+                self._party_state.record_battle_hp(party_hp, reset_fought_since_hp=False)
             notes_lines.append(f"[Party HP seen in menu: {party_hp[0]}/{party_hp[1]} HP]")
         party_status = self._last_seen_party_status()
         if party_status is not None:
@@ -9783,6 +9771,8 @@ Press: <one of up, down, left, right, confirm, back>
             and re.search(r"\b(?:heal|potion|restore\s+hp)\b", self._task or "", re.IGNORECASE)
             and not saw_heal
             and not saw_status_cure
+            and not (party_hp is not None and party_hp[0] >= party_hp[1])
+            and not any(is_healing_item_name(it) for it in self._seen_bag_items)
         ):
             if self._party_state is not None:
                 self._party_state.mark_healing_bag_empty()
@@ -10673,9 +10663,10 @@ Press: <one of up, down, left, right, confirm, back>
                     return self._finish(MENU_TRUNCATED, "truncated")
                 if auto_party_steps:
                     after_frame = self._get_state()["core"]["current_frame"]
-                    bag_after = self._scan_bag_frame(after_frame)
                     if "settled effect dialogue" in auto_party_steps or is_party_menu_screen(after_frame):
                         self._consume_confirmed_bag_item(self._pending_bag_item)
+                    bag_after = self._scan_bag_frame(after_frame)
+                    if "settled effect dialogue" in auto_party_steps or is_party_menu_screen(after_frame):
                         if not is_party_menu_screen(after_frame):
                             if any(self._bag_target_matches(it) for it in self._seen_bag_items):
                                 self.press_outcomes[-1] = (
