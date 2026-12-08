@@ -2635,15 +2635,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
                 gmap_m, place_m, lk_m = self._global_map(), self._current_map_place(), self._current_local_kinds() or {}
                 if len(coords_m) == 1 and gmap_m is not None and place_m is not None and getattr(gmap_m.info(place_m[0]), "kind", None) == "building":
                     t_m = coords_m[0]
-                    seg_m = gmap_m.segments[place_m[0]] if 0 <= place_m[0] < len(gmap_m.segments) else {}
-                    mc_m = seg_m.get((place_m[1][0] + t_m[0], place_m[1][1] + t_m[1]))
-                    has_warp_q = bool(mc_m is not None and (set(mc_m.tags or ()) & {"entrance", "staircase", "elevator"})) or any(
+                    has_live_warp_q = any(
                         getattr((self._identified or {}).get((t_m[0], t_m[1], q)), "tag", None) in ("entrance", "staircase", "elevator")
                         for q in ("top_left", "top_right", "bottom_left", "bottom_right")
                     )
                     if (
-                        not has_warp_q
-                        and boundary_exit_direction(lk_m, self._identified, t_m, global_map=gmap_m) is None
+                        not has_live_warp_q
+                        and boundary_exit_direction(lk_m, self._identified, t_m, global_map=None) is None
                         and any(
                             getattr(tile_q, "tag", None) == "entrance" and in_bounds((qx, qy)) and (qx, qy) != t_m
                             for (qx, qy, _), tile_q in (self._identified or {}).items()

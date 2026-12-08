@@ -286,14 +286,9 @@ def is_overworld_item_ball_quarter(
         if not all(int(a[r, c]) == 0 for r, c in border):
             return False
         interior = [int(a[r, c]) for r in range(8) for c in range(4 if r in (0, 1, 6, 7) else 3, 8)]
-        if not all(v >= 150 for v in interior):
+        if not all(v >= 150 for v in interior) or not all(int(a[r, c]) >= 240 for r in (5, 6, 7) for c in range(4, 8)):
             return False
-        if not all(int(a[r, c]) >= 240 for r in (5, 6, 7) for c in range(4, 8)):
-            return False
-        bg = a[2:8, 0:2]
-        if bool(np.all(bg == bg[0:1, :])):
-            return False
-        return True
+        return not bool(np.all(a[2:8, 0:2] == a[2:3, 0:2]))
 
     def _bottom_left_rim(a: np.ndarray) -> bool:
         if not (int(a[0, 4]) == 0 and int(a[0, 5]) == 0 and int(a[0, 6]) >= 240 and int(a[0, 7]) >= 240):

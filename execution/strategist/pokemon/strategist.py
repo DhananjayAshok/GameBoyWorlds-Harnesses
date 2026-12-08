@@ -1823,12 +1823,15 @@ class PokemonStrategist:
         if not has_live_cuttable and "cuttable tree" in low:
             return re.sub(r"\bcuttable\s+tree\b", "fruit-bearing tree", summary, flags=re.IGNORECASE)
         lookup = getattr(self.global_map, "_tile_lookup", None) or {}
-        has_live_fruit_tree = any(
-            any(is_fruit_tree_quarter(getattr(lookup.get(h), "image", None)) for h in (getattr(c, "hashes", None) or ()))
-            for c in self.global_map.current.values()
+        px, py = self.global_map.pos or (0, 0)
+        has_nearby_fruit_tree = any(
+            abs(cx - px) + abs(cy - py) <= 8
+            and any(is_fruit_tree_quarter(getattr(lookup.get(h), "image", None)) for h in (getattr(c, "hashes", None) or ()))
+            for (cx, cy), c in self.global_map.current.items()
         )
-        if not has_live_fruit_tree and ("berry tree" in low or "fruit tree" in low):
-            summary = re.sub(r"\b(?:and\s+a\s+)?(?:berry|fruit)\s+tree(?:\s+at\s*\(\s*-?\d+\s*,\s*-?\d+\s*\))?", "tree border", summary, flags=re.IGNORECASE)
+        if not has_nearby_fruit_tree and ("berry tree" in low or "fruit tree" in low):
+            summary = re.sub(r"\s+and\s+a\s+(?:berry|fruit)\s+tree(?:\s+at\s*\(\s*-?\d+\s*,\s*-?\d+\s*\))?", "", summary, flags=re.IGNORECASE)
+            summary = re.sub(r"\b(?:berry|fruit)\s+tree(?:\s+at\s*\(\s*-?\d+\s*,\s*-?\d+\s*\))?", "tree border", summary, flags=re.IGNORECASE)
         if has_live_cuttable and re.search(r"\b(?:arriving|reached|at|to)\b.*\b(?:small\s+(?:cuttable\s+)?tree|cuttable\s+tree)\b", summary, re.IGNORECASE) and "where" not in low:
             cut_items = cuttable_obstacle_info(self.global_map, blocked_moves=self._current_segment_blocked_moves())
             if cut_items:
@@ -3331,7 +3334,7 @@ class PokemonStrategist:
         )
 
     def _fill(self, prompt: str) -> str:
-        notepad_text = self.notepad.text.strip()
+        notepad_text = self._sanitize_episode_summary(self.notepad.text.strip()) or ""
         if notepad_text and self.global_map.current:
             notepad_text = sanitize_stale_notepad_routes(
                 notepad_text,
