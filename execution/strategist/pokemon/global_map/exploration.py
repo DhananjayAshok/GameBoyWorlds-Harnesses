@@ -262,10 +262,11 @@ def stuck_signs(gmap: GlobalMap, recent_episodes: Iterable[int], failure_streak:
 def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
                  local_kinds: Optional[Dict[Cell, str]] = None,
                  explore: bool = False, episode: Optional[int] = None,
-                 failed_tasks: Iterable[str] = (),
+                 failed_tasks: Iterable[str] = (), busy: bool = False,
                  blocked_moves: Optional[Dict[Cell, Iterable[str]]] = None) -> Tuple[str, Optional[Dict[str, Any]]]:
     """The map section of the dispatch prompt and, when exploring, the target that overrides the task.
-    Does not change the map: the caller applies override["until"] with `keep_exploring`."""
+    Does not change the map: the caller applies override["until"] with `keep_exploring`.
+    `busy`: the building survey already sets this episode's task, so exploring does not override it."""
     recent = list(recent_episodes)
     if episode is not None:
         gmap.offer_episode = episode
@@ -497,9 +498,9 @@ def prompt_block(gmap: GlobalMap, recent_episodes: Iterable[int],
         if last_new_places > 0 or any(d["path_moves"] is not None for d in unentered_door_routes):
             gmap.exploring_until = None
     override = None
-    triggered = explore and episode is not None
+    triggered = explore and episode is not None and not busy
     # Exploration stays in charge for a few episodes: one is not enough to rule a direction out.
-    active = exploring(gmap, episode)
+    active = exploring(gmap, episode) and not busy
     elsewhere = explore_elsewhere(gmap) if (triggered or active) and not targets and not unentered_door_routes else []
     if (triggered or active) and (targets or unentered_door_routes or elsewhere):
         until = gmap.exploring_until if active else episode + EXPLORE_EPISODES - 1

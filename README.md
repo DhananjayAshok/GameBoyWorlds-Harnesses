@@ -227,6 +227,22 @@ One episode runs like this:
 5. **Execute.** The supervisor runs the task. Every step it takes also updates the map.
 6. **Review.** New areas are named, goals are checked off or revised, facts go into the knowledge tree, the notepad is updated, and guide rules are added or rewritten. A lost battle triggers a reflection that can add a "prepare first" subgoal.
 
+### Buildings and people
+
+The strategist keeps a record of the buildings it has been in and who it has talked to, read off the global map and the people registry (`execution/strategist/pokemon/buildings.py`); it does not set the task.
+
+- **In the area the player is in**, the dispatch prompt lists each person the registry has seen there, where they stand, and whether they have been talked to (and how many times, and whether they said the same thing each time).
+- **For the buildings near the player** (doors within 24 steps of them, or of the door they came in by), the dispatch prompt, the goal check and the subgoal planner are told which buildings have been entered and how many people in each are not talked to yet, how many doors have not been entered, and how many people outside are not talked to yet. So a goal such as "go into every building in this town and talk to everyone" can be planned and closed.
+
+Areas are named by the kind of building and where its door is unless the game said whose it is.
+
+To have the player survey a town from a saved state, start there with a goal that says so:
+
+```bash
+python run_playthrough.py --game pokemon_red --name town_survey --model google/gemini-3.6-flash --vlm_kind openrouter \
+    --init_state <a state in the town> --override_goal "Go into every building in this town and talk to everyone"
+```
+
 ### Where the artifacts go
 
 The playthrough's memory lives at `<storage_dir>/playthrough_artifacts/<game>/strategist/<name>/episode_<n>/`. Seven artifacts, each saved in the episodes where it changed:

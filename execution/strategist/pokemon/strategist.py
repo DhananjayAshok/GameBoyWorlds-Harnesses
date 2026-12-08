@@ -20,6 +20,7 @@ from execution.pokemon.supervisors import PokemonPlayThroughSupervisor
 from execution.report import (EnvironmentStepRecord, ExecutorVLMCallRecord, SupervisorReport, SupervisorVLMCallRecord,
                               action_name, per_prompt_token_counts)
 from execution.run_record import RunRecord
+from execution.strategist.pokemon import buildings
 from execution.strategist.pokemon import prompts as P
 from execution.strategist.pokemon.asking import ask, single_value
 from execution.strategist.pokemon.goals import (GoalNode, GoalSubtree, PokemonGoalTree, check_goals,
@@ -3569,6 +3570,24 @@ class PokemonStrategist:
             log_warn(f"NPC registry: the people on the map were skipped: {type(e).__name__}: {e}", self._parameters)
             return []
 
+    def _people_in(self):
+        """The people marks of any area, for the building survey; None when the registry is off."""
+        return self._people_on_map if self.npcs is not None else None
+
+    def _people_here(self) -> Optional[list]:
+        if self.npcs is None:
+            return None
+        gmap = self.global_map
+        here = gmap.resolve(gmap.segment, gmap.pos)[0]
+        return [m for m in self._people_on_map(here) if self.npcs._episode - m.last_seen[0] <= STALE_EPISODES]
+
+    def _building_summary(self) -> str:
+        try:
+            return buildings.summary(self.global_map, self._people_in()) or ""
+        except Exception as e:  # noqa: BLE001
+            log_warn(f"Building survey: the summary was skipped: {type(e).__name__}: {e}", self._parameters)
+            return ""
+
     def _maybe_on_map(self, segment: int) -> list:
         if self.npcs is None:
             return []
@@ -3762,7 +3781,7 @@ class PokemonStrategist:
         marks, maybe = None, []
         if self.npcs is not None:
             here = gmap.resolve(gmap.segment, gmap.pos)[0]
-            marks = [m for m in self._people_on_map(here) if self.npcs._episode - m.last_seen[0] <= STALE_EPISODES]
+            marks = self._people_here()
             maybe = self._maybe_on_map(here)
         block, override = prompt_block(self.global_map, list(self.global_map.new_cells_by_episode), local,
                                        explore=self._explore_now,
@@ -3773,6 +3792,9 @@ class PokemonStrategist:
             keep_exploring(self.global_map, override["until"])
         if marks is not None:
             block = with_people(block, gmap, marks, self._people_where, maybe)
+        buildings_now = self._building_summary()
+        if buildings_now:
+            block += "\n" + buildings_now
         if override is not None and override["kind"] == "edge":
             log_info(f"Global map: exploration overrides the task: head to ({override['dx']}, {override['dy']}) "
                      f"{override['sector']} in {self.global_map.area_label(override['area'])}.", self._parameters)
@@ -4233,9 +4255,11 @@ class PokemonStrategist:
                 return
         self.global_map.clear_routes()
         local = self._local_cell_kinds()
-        create_subgoals(self.goals, self.knowledge, self._current_place(),
-                        explore_text(self.global_map, local, blocked_moves=self._current_segment_blocked_moves()),
-                        self.notepad.text,
+        explore = explore_text(self.global_map, local, blocked_moves=self._current_segment_blocked_moves())
+        buildings_now = self._building_summary()
+        if buildings_now:
+            explore = buildings_now if explore == "(none)" else f"{explore}\n{buildings_now}"
+        create_subgoals(self.goals, self.knowledge, self._current_place(), explore, self.notepad.text,
                         lambda request: navigate_map(self.global_map, request, self._vlm_caller, self._game,
                                                      self._parameters),
                         self._vlm_caller, self._game, n, unsuccessful_for, self._parameters,
@@ -4327,6 +4351,8 @@ class PokemonStrategist:
         self._perceive(frame, n)
         self.global_map.refresh(self.tiles._by_hash)
 
+        # The goal check sees only the report and the notepad; the map knows which buildings are done.
+        buildings_now = self._building_summary()
         self._record_party_episode(record)
         conversation_digest = self._conversation_digest(n)
         if record.status == "lost_battle":
@@ -4338,7 +4364,7 @@ class PokemonStrategist:
             else:
                 closed = check_goals(
                     self.goals,
-                    report.digest,
+                    report.digest + (f"\n\n{buildings_now}" if buildings_now else ""),
                     self.notepad.text,
                     self._vlm_caller,
                     self._game,
