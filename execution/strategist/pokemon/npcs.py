@@ -2685,21 +2685,20 @@ class NPCRegistry(StrategistArtifact):
     def signs_here(self, gmap: GlobalMap) -> List[Tuple[Sign, Cell]]:
         found = []
         here = gmap.resolve(gmap.segment, gmap.pos)[0]
+        reset_step = max((c.map_step_start for c in self.conversations.values() if c.text and "reset" in c.text.lower() and gmap.resolve(c.segment, c.square)[0] == here), default=-1)
         for sign in self.signs.values():
             if self._is_item_pickup_sign(sign):
                 continue
             seg, square = gmap.resolve(sign.segment, sign.square)
-            if seg == here and sign.conversations:
+            if seg == here and any((c := self.conversations.get(cid)) and c.map_step_start > reset_step for cid in sign.conversations):
                 found.append((sign, square))
         return found
 
     def _sign_heard(self, sign: Sign) -> Tuple[int, str]:
         convs = [self.conversations[c] for c in sign.conversations if c in self.conversations]
         ep = max((c.episode for c in convs), default=sign.episode)
-        text = (sign.text or "").strip()
-        if not text and convs:
-            last = convs[-1]
-            text = (last.summary or last.text or "").strip()
+        last = max(convs, key=lambda c: c.map_step_start, default=None)
+        text = ((last.summary or last.text) if last else (sign.text or "")).strip()
         return ep, text.replace("\n", " ")
 
     def when_seen(self, gmap: GlobalMap, npc: NPC, square: Cell) -> str:
