@@ -697,7 +697,7 @@ def settle_overworld_free_roam(
                 post_motion_remaining -= 1
             if active_scripted_walk_ticks > 0 and static_ticks_since_event >= 3:
                 scripted_walk_completed = True
-                if active_camera_scroll_ticks < 12 or saw_post_cutscene_fade:
+                if active_camera_scroll_ticks == 0 or saw_post_cutscene_fade:
                     post_motion_remaining = 0
 
     min_settle_ticks = (

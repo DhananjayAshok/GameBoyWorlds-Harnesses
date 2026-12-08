@@ -788,6 +788,43 @@ def is_sprite_bbox_at_screen_edge(bbox: Optional[Tuple[int, int, int, int]]) -> 
     return r0 <= 1 or r1 >= 15 or c0 <= 1 or c1 >= 18
 
 
+def is_stationary_screen_wipe(earlier: np.ndarray, later: np.ndarray) -> bool:
+    """Return True if an overworld transition progressively blacks/darkens out tiles on a stationary camera."""
+    if earlier is None or later is None or earlier.shape != later.shape:
+        return False
+    a = _grey_frame(earlier).astype(int)
+    b = _grey_frame(later).astype(int)
+    ty, tx = a.shape[0] // TILE_SIZE, a.shape[1] // TILE_SIZE
+    if ty == 0 or tx == 0:
+        return False
+    a_tiles = a[:ty * TILE_SIZE, :tx * TILE_SIZE].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
+    b_tiles = b[:ty * TILE_SIZE, :tx * TILE_SIZE].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
+    a_span = a_tiles.max(axis=(2, 3)) - a_tiles.min(axis=(2, 3))
+    b_span = b_tiles.max(axis=(2, 3)) - b_tiles.min(axis=(2, 3))
+    a_max = a_tiles.max(axis=(2, 3))
+    b_max = b_tiles.max(axis=(2, 3))
+    a_dark = (a_span <= 4) & (a_max <= 64)
+    b_dark = (b_span <= 4) & (b_max <= 64)
+    a_textured = (a_span >= 24) | (a_max >= 128)
+    b_textured = (b_span >= 24) | (b_max >= 128)
+    a_dark[12:, 13:] = False
+    b_dark[12:, 13:] = False
+    a_textured[12:, 13:] = False
+    b_textured[12:, 13:] = False
+    newly_wiped = int((a_textured & b_dark).sum())
+    newly_unwiped = int((a_dark & b_textured).sum())
+    if newly_wiped < 1 or newly_unwiped > 0:
+        return False
+    surviving_mask = (~a_dark) & (~b_dark)
+    surviving_mask[12:, 13:] = False
+    n_surviving = int(surviving_mask.sum())
+    tile_diffs = (np.abs(a_tiles - b_tiles) > CUTSCENE_DIFF_THRESHOLD).sum(axis=(2, 3))
+    surviving_changed = int((surviving_mask & (tile_diffs >= CUTSCENE_TILE_MIN_PIXELS)).sum())
+    if surviving_changed > 2:
+        return False
+    return newly_wiped >= 2 or (int(b_dark.sum()) >= 160 and n_surviving >= 4)
+
+
 @dataclass
 class OverworldSettleTickClassification:
     regime: str
@@ -836,16 +873,18 @@ def classify_overworld_settle_tick(
     overlay_or_emote_now = emote_or_dialogue_now or fade_now
 
     vert_shake = is_vertical_screen_shake(before_frame, after_frame)
+    screen_wipe = (not fade_now) and is_stationary_screen_wipe(before_frame, after_frame)
     _, _, raw_mask = _evaluate_single_cutscene_frame_change(
         before_frame, after_frame, seen_frames=seen_frames
     )
     cum_chg, cum_sw = _evaluate_cutscene_frame_change(
         before_frame, after_frame, seen_frames=seen_frames
     )
-    frame_changing = vert_shake or cum_chg
-    camera_scroll = (not fade_now) and is_camera_scroll_change(before_frame, after_frame)
+    frame_changing = vert_shake or screen_wipe or cum_chg
+    camera_scroll = (not fade_now) and (not screen_wipe) and is_camera_scroll_change(before_frame, after_frame)
     screen_wide = (
         vert_shake
+        or screen_wipe
         or (
             frame_changing
             and cum_sw
