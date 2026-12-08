@@ -1249,21 +1249,14 @@ def is_pack_screen(frame: np.ndarray) -> bool:
     if frame is None:
         return False
     img = _grey_frame(frame)
-    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE:
-        return False
-    if not has_bottom_dialogue_box(img):
+    if img.shape[0] < DIALOGUE_BOX_BOTTOM or img.shape[1] < GRID_COLS * TILE_SIZE or not has_bottom_dialogue_box(img):
         return False
     top_bar = img[:TILE_SIZE, :]
     if float((top_bar < DARK_INK).mean()) < 0.65 or int((top_bar >= LIGHT_BACKGROUND).sum()) < 40:
         return False
-    sidebar = img[TILE_SIZE:BATTLE_UPPER_BOTTOM, :5 * TILE_SIZE]
-    label_band = img[58:76, 2:38]
-    if float((sidebar < LIGHT_BACKGROUND).mean()) < 0.65 or float((label_band < DARK_INK).mean()) < 0.60:
+    if float((img[TILE_SIZE:BATTLE_UPPER_BOTTOM, :5 * TILE_SIZE] < LIGHT_BACKGROUND).mean()) < 0.65 or float((img[58:76, 2:38] < DARK_INK).mean()) < 0.60:
         return False
-    item_area = img[TILE_SIZE:BATTLE_UPPER_BOTTOM, 5 * TILE_SIZE:GRID_COLS * TILE_SIZE]
-    if float((item_area >= LIGHT_BACKGROUND).mean()) < 0.70:
-        return False
-    return True
+    return float((img[TILE_SIZE:BATTLE_UPPER_BOTTOM, 5 * TILE_SIZE:GRID_COLS * TILE_SIZE] >= DIALOGUE_BOX_WHITE).mean()) >= 0.70
 
 
 def pack_action_box_height(frame: np.ndarray) -> int:
