@@ -533,7 +533,12 @@ def settle_overworld_free_roam(
         ):
             break
         map_lost = int(getattr(getattr(env, "_map", None), "lost", 0) or 0) if pure_move_settle else 0
-        if waited >= settle_wait and not box_open and post_motion_remaining <= 0 and (map_lost <= 0 or waited >= 3):
+        min_settle_ticks = (
+            min(settle_wait, 3)
+            if (record_dialogue_settled and not saw_activity and not saw_overlay_or_fade and not saw_emote_or_dialogue)
+            else settle_wait
+        )
+        if waited >= min_settle_ticks and not box_open and post_motion_remaining <= 0 and (map_lost <= 0 or waited >= 3):
             break
         before_frame, after_frame = step_wait_fn()
         waited += 1
@@ -695,6 +700,11 @@ def settle_overworld_free_roam(
                 if active_camera_scroll_ticks == 0 or saw_post_cutscene_fade:
                     post_motion_remaining = 0
 
+    min_settle_ticks = (
+        min(settle_wait, 3)
+        if (record_dialogue_settled and not saw_activity and not saw_overlay_or_fade and not saw_emote_or_dialogue)
+        else settle_wait
+    )
     end_step = getattr(getattr(env, "_emulator", None), "step_count", None)
     if end_step is not None and waited > 0 and (
         state != AgentState.FREE_ROAM
@@ -703,9 +713,9 @@ def settle_overworld_free_roam(
     ):
         try:
             if record_dialogue_settled:
-                if waited >= max(5, settle_wait):
+                if waited >= max(5, min_settle_ticks):
                     env._last_settled_step = end_step
-                elif waited >= settle_wait:
+                elif waited >= min_settle_ticks:
                     env._last_dialogue_settled_step = end_step
             else:
                 env._last_settled_step = end_step
@@ -4246,18 +4256,23 @@ Press: <one of up, down, left, right, confirm, back>
                 if self._non_battle_menu_outcome(frame) is not None or self._has_battle_menu_cursor(frame):
                     self._party_effect_pending = False
                     break
-                if self._party_effect_pending and is_party_menu_screen(frame):
-                    has_box = has_bottom_dialogue_box(frame)
+                if self._party_effect_pending and is_party_menu_screen(frame) and not has_bottom_dialogue_box(frame):
+                    wait_rec = self._take_action(WaitAction)
+                    records.append(wait_rec)
+                    turn_steps += 1
+                    if is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after):
+                        idle_steps += 1
+                        if idle_steps >= 2:
+                            self._party_effect_pending = False
+                    else:
+                        idle_steps = 0
+                    continue
+                if self._party_effect_pending and is_party_menu_screen(frame) and has_bottom_dialogue_box(frame):
                     wait_rec = self._take_action(WaitAction)
                     records.append(wait_rec)
                     turn_steps += 1
                     if not is_same_battle_frame(wait_rec.frame_before, wait_rec.frame_after):
                         idle_steps = 0
-                        continue
-                    if not has_box:
-                        idle_steps += 1
-                        if idle_steps >= 2:
-                            self._party_effect_pending = False
                         continue
                 in_battle_intro = (
                     is_battle_screen(frame)
@@ -4299,16 +4314,6 @@ Press: <one of up, down, left, right, confirm, back>
                     break
             else:
                 idle_steps = 0
-        if not self._cannot_escape_battle:
-            for rec in records:
-                for fr in (rec.frame_before, rec.frame_after):
-                    if fr is not None and re.search(
-                        r"\b(?:wants\s+to\s+(?:fight|batt\w*)|sent\s+out|no\s+running\s+from|trainer\s+batt\w*)\b",
-                        " ".join(read_dialogue_box_lines(fr)),
-                        re.IGNORECASE,
-                    ):
-                        self._cannot_escape_battle = True
-                        break
         return progress_presses, stat_dismisses
 
     @staticmethod
@@ -5053,11 +5058,12 @@ Press: <one of up, down, left, right, confirm, back>
             ):
                 self._opponent_defense_boosted += 1
             if re.search(
-                r"\b(?:wants\s+to\s+(?:fight|batt\w*)|sent\s+out|no\s+running\s+from|trainer\s+batt\w*)\b",
+                r"\b(?:no\s+running\s+from\s+a\s+trainer|can['’]t\s+escape|couldn['’]t\s+get\s+away)\b",
                 joined,
                 re.IGNORECASE,
             ):
-                self._cannot_escape_battle = True
+                if re.search(r"\btrainer\b", joined, re.IGNORECASE):
+                    self._cannot_escape_battle = True
             if re.search(r"\bsuper[-\s]+effective\b", joined, re.IGNORECASE):
                 self._opponent_used_super_effective = True
             if re.search(

@@ -792,27 +792,37 @@ def is_stationary_screen_wipe(earlier: np.ndarray, later: np.ndarray) -> bool:
     """Return True if an overworld transition progressively blacks/darkens out tiles on a stationary camera."""
     if earlier is None or later is None or earlier.shape != later.shape:
         return False
-    a, b = _grey_frame(earlier).astype(int), _grey_frame(later).astype(int)
+    a = _grey_frame(earlier).astype(int)
+    b = _grey_frame(later).astype(int)
     ty, tx = a.shape[0] // TILE_SIZE, a.shape[1] // TILE_SIZE
     if ty == 0 or tx == 0:
         return False
-    a_t = a[:ty * TILE_SIZE, :tx * TILE_SIZE].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
-    b_t = b[:ty * TILE_SIZE, :tx * TILE_SIZE].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
-    a_max, b_max = a_t.max(axis=(2, 3)), b_t.max(axis=(2, 3))
-    a_span, b_span = a_max - a_t.min(axis=(2, 3)), b_max - b_t.min(axis=(2, 3))
-    a_dark, b_dark = (a_span <= 4) & (a_max <= 64), (b_span <= 4) & (b_max <= 64)
-    a_tex, b_tex = (a_span >= 24) | (a_max >= 128), (b_span >= 24) | (b_max >= 128)
-    for m in (a_dark, b_dark, a_tex, b_tex):
-        m[12:, 13:] = False
-    newly_wiped = int((a_tex & b_dark).sum())
-    if newly_wiped < 1 or int((a_dark & b_tex).sum()) > 0:
+    a_tiles = a[:ty * TILE_SIZE, :tx * TILE_SIZE].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
+    b_tiles = b[:ty * TILE_SIZE, :tx * TILE_SIZE].reshape(ty, TILE_SIZE, tx, TILE_SIZE).swapaxes(1, 2)
+    a_span = a_tiles.max(axis=(2, 3)) - a_tiles.min(axis=(2, 3))
+    b_span = b_tiles.max(axis=(2, 3)) - b_tiles.min(axis=(2, 3))
+    a_max = a_tiles.max(axis=(2, 3))
+    b_max = b_tiles.max(axis=(2, 3))
+    a_dark = (a_span <= 4) & (a_max <= 64)
+    b_dark = (b_span <= 4) & (b_max <= 64)
+    a_textured = (a_span >= 24) | (a_max >= 128)
+    b_textured = (b_span >= 24) | (b_max >= 128)
+    a_dark[12:, 13:] = False
+    b_dark[12:, 13:] = False
+    a_textured[12:, 13:] = False
+    b_textured[12:, 13:] = False
+    newly_wiped = int((a_textured & b_dark).sum())
+    newly_unwiped = int((a_dark & b_textured).sum())
+    if newly_wiped < 1 or newly_unwiped > 0:
         return False
-    surviving = (~a_dark) & (~b_dark)
-    surviving[12:, 13:] = False
-    tile_diffs = (np.abs(a_t - b_t) > CUTSCENE_DIFF_THRESHOLD).sum(axis=(2, 3))
-    if int((surviving & (tile_diffs >= CUTSCENE_TILE_MIN_PIXELS)).sum()) > 2:
+    surviving_mask = (~a_dark) & (~b_dark)
+    surviving_mask[12:, 13:] = False
+    n_surviving = int(surviving_mask.sum())
+    tile_diffs = (np.abs(a_tiles - b_tiles) > CUTSCENE_DIFF_THRESHOLD).sum(axis=(2, 3))
+    surviving_changed = int((surviving_mask & (tile_diffs >= CUTSCENE_TILE_MIN_PIXELS)).sum())
+    if surviving_changed > 2:
         return False
-    return newly_wiped >= 2 or (int(b_dark.sum()) >= 160 and int(surviving.sum()) >= 4)
+    return newly_wiped >= 2 or (int(b_dark.sum()) >= 160 and n_surviving >= 4)
 
 
 @dataclass
