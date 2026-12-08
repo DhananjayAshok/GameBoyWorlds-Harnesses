@@ -1131,8 +1131,14 @@ class TileRecognizer(StrategistArtifact):
                       "Call set_vlm_call first.", self.parameters)
 
         cells = split_grid(frame)
+        ready_tiles: List[Tile] = []
         hashes, texts, images = [], [], []
         for tile_hash, members in new_groups.items():
+            sample_piece = pieces[members[0]]
+            det_tile = self._deterministic_quarter_tile(sample_piece, tile_hash)
+            if det_tile is not None:
+                ready_tiles.append(det_tile)
+                continue
             x, y, quarter = next((m for m in members if m[:2] not in PLAYER_SIDES), members[0])
             x0, y0, _, _ = cell_box(x, y)
             dx, dy = QUARTER_OFFSETS[quarter]
@@ -1146,59 +1152,72 @@ class TileRecognizer(StrategistArtifact):
                 cells[(x, y)],
             ])
 
-        outputs = self.vlm_call(texts=texts, images=images, max_new_tokens=self.max_new_tokens)
-        self._add_tiles([
-            Tile(image=np.array(pieces[new_groups[tile_hash][0]]), hash=tile_hash,
-                 tag=normalize_tabletop_tag(
-                     parse_tag(output), parse_description(output), pieces[new_groups[tile_hash][0]]
-                 ),
-                 description=parse_description(output))
-            for tile_hash, output in zip(hashes, outputs)
-        ], episode_number=episode_number)
-        return len(hashes)
+        if hashes:
+            outputs = self.vlm_call(texts=texts, images=images, max_new_tokens=self.max_new_tokens)
+            for tile_hash, output in zip(hashes, outputs):
+                ready_tiles.append(
+                    Tile(
+                        image=np.array(pieces[new_groups[tile_hash][0]]),
+                        hash=tile_hash,
+                        tag=normalize_tabletop_tag(
+                            parse_tag(output), parse_description(output), pieces[new_groups[tile_hash][0]]
+                        ),
+                        description=parse_description(output),
+                    )
+                )
+        if ready_tiles:
+            self._add_tiles(ready_tiles, episode_number=episode_number)
+        return len(ready_tiles)
+
+    @staticmethod
+    def _deterministic_quarter_tile(piece: Optional[np.ndarray], tile_hash: str) -> Optional[Tile]:
+        if is_solid_shade_piece(piece):
+            if int(piece.max()) <= 60:
+                return Tile(image=np.array(piece), hash=tile_hash, tag="obstacle", description="black void outside the room")
+            if int(piece.min()) >= 200:
+                return Tile(image=np.array(piece), hash=tile_hash, tag="ground", description="plain ground")
+        if is_wall_breach_quarter(piece):
+            return Tile(image=np.array(piece), hash=tile_hash, tag="entrance", description="hole in the wall")
+        if is_fruit_tree_quarter(piece):
+            return Tile(image=np.array(piece), hash=tile_hash, tag="obstacle", description="fruit-bearing tree")
+        if is_cave_boulder_quarter(piece):
+            return Tile(image=np.array(piece), hash=tile_hash, tag="obstacle", description="boulder")
+        if is_round_stool_quarter(piece):
+            return Tile(image=np.array(piece), hash=tile_hash, tag="ground decoration", description="round stool on the floor")
+        if is_overworld_item_ball_quarter("item", None, piece):
+            return Tile(image=np.array(piece), hash=tile_hash, tag="item", description="Poke Ball on the ground")
+        return None
+
+    @staticmethod
+    def _normalize_tile_in_place(tile: Tile) -> None:
+        img = getattr(tile, "image", None)
+        new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
+        if is_solid_shade_piece(img) and int(img.max()) <= 60:
+            tile.description = "black void outside the room"
+        elif is_wall_breach_quarter(img):
+            tile.description = "hole in the wall"
+        elif is_fruit_tree_quarter(img):
+            tile.description = "fruit-bearing tree"
+        elif is_round_stool_quarter(img):
+            tile.description = "round stool on the floor"
+        elif tile.tag == "sign" and new_tag == "staircase":
+            tile.description = "indoor floor ladder"
+        elif tile.tag == "interactable object" and new_tag == "obstacle" and is_plain_tabletop_quarter(tile.tag, tile.description, img):
+            tile.description = "display shelf"
+        elif new_tag == "item" and (not tile.description or not ITEM_BALL_DESC_PATTERN.search(tile.description)):
+            tile.description = "Poke Ball on the ground"
+        tile.tag = new_tag
 
     def __setstate__(self, state: dict) -> None:
         super().__setstate__(state)
         for tile in getattr(self, "tiles", ()):
-            img = getattr(tile, "image", None)
-            new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
-            if is_solid_shade_piece(img) and int(img.max()) <= 60:
-                tile.description = "black void outside the room"
-            elif is_wall_breach_quarter(img):
-                tile.description = "hole in the wall"
-            elif is_fruit_tree_quarter(img):
-                tile.description = "fruit-bearing tree"
-            elif is_round_stool_quarter(img):
-                tile.description = "round stool on the floor"
-            elif tile.tag == "sign" and new_tag == "staircase":
-                tile.description = "indoor floor ladder"
-            elif tile.tag == "interactable object" and new_tag == "obstacle" and is_plain_tabletop_quarter(tile.tag, tile.description, img):
-                tile.description = "display shelf"
-            elif new_tag == "item" and (not tile.description or not ITEM_BALL_DESC_PATTERN.search(tile.description)):
-                tile.description = "Poke Ball on the ground"
-            tile.tag = new_tag
+            self._normalize_tile_in_place(tile)
         self._reconcile_water_shift_tiles()
 
     @update
     def _add_tiles(self, tiles: List[Tile]) -> None:
         for tile in tiles:
-            img = getattr(tile, "image", None)
-            new_tag = normalize_tabletop_tag(tile.tag, tile.description, img)
-            if is_solid_shade_piece(img) and int(img.max()) <= 60:
-                tile.description = "black void outside the room"
-            elif is_wall_breach_quarter(img):
-                tile.description = "hole in the wall"
-            elif is_fruit_tree_quarter(img):
-                tile.description = "fruit-bearing tree"
-            elif is_round_stool_quarter(img):
-                tile.description = "round stool on the floor"
-            elif tile.tag == "sign" and new_tag == "staircase":
-                tile.description = "indoor floor ladder"
-            elif tile.tag == "interactable object" and new_tag == "obstacle" and is_plain_tabletop_quarter(tile.tag, tile.description, img):
-                tile.description = "display shelf"
-            elif new_tag == "item" and (not tile.description or not ITEM_BALL_DESC_PATTERN.search(tile.description)):
-                tile.description = "Poke Ball on the ground"
-            tile.tag = new_tag
+            self._normalize_tile_in_place(tile)
             self.tiles.append(tile)
             self._by_hash[tile.hash] = tile
         self._reconcile_water_shift_tiles()

@@ -1369,9 +1369,13 @@ class PokemonPlayThroughSupervisor(Supervisor):
     _NON_MOVEMENT_COORD_SUBGOAL_RE = re.compile(
         r"\b(?:door(?:way)?s?|entrances?|exits?|mats?|stair(?:s|cases?)?|ladders?|elevators?"
         r"|talk(?:s|ed|ing)?|speak(?:s|ing)?|spoke|spoken|chat(?:s|ted|ting)?"
-        r"|interact(?:s|ed|ing)?|heal(?:s|ed|ing)?|battl(?:e|es|ed|ing)|fight(?:s|ing)?|fought|challeng(?:e|es|ed|ing)"
+        r"|interact(?:s|ed|ing)?|inspect(?:s|ed|ing)?|check(?:s|ed|ing)?|search(?:es|ed|ing)?|examin(?:e|es|ed|ing)"
+        r"|heal(?:s|ed|ing)?|battl(?:e|es|ed|ing)|fight(?:s|ing)?|fought|challeng(?:e|es|ed|ing)"
         r"|person|people|npcs?|clerks?|nurses?|attendants?|receptionists?|customers?|patrons?|residents?|trainers?|leaders?"
-        r"|boys?|girls?|man|men|woman|women|gentleman|lady|dialogue|conversations?)\b",
+        r"|boys?|girls?|man|men|woman|women|gentleman|lady|dialogue|conversations?"
+        r"|trash\s+cans?|bins?|switch(?:es)?|electric\s+locks?|bookshelves?|bookshelf|shelves|pc|computers?|machines?"
+        r"|statues?|posters?|clipboards?|notebooks?|journals?|cabinets?|stoves?|sinks?"
+        r"|cuttable|bush(?:es)?|trees?|shrubs?|saplings?|use(?:d)?\s+cut|clear(?:s|ed|ing)?|chop(?:s|ped|ping)?)\b",
         re.IGNORECASE,
     )
 
@@ -1438,13 +1442,8 @@ class PokemonPlayThroughSupervisor(Supervisor):
         if m_coord:
             tx, ty = int(m_coord.group(1)), int(m_coord.group(2))
             cands.extend([(tx, ty), (s_pos[0] + tx, s_pos[1] + ty), (cur_pos[0] + tx, cur_pos[1] + ty)])
-            for p_seg, p_pos in getattr(self, "_leg_stops", ()):
-                try:
-                    r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                    if r_seg == cur_seg:
-                        cands.append((r_pos[0] + tx, r_pos[1] + ty))
-                except Exception:  # noqa: BLE001
-                    pass
+            for r_pos in self._places_in_segment(gmap, getattr(self, "_leg_stops", ()), cur_seg):
+                cands.append((r_pos[0] + tx, r_pos[1] + ty))
         if cands and not any(c in seg and in_bounds((c[0] - cur_pos[0], c[1] - cur_pos[1])) for c in cands):
             return False
         return True
@@ -1490,13 +1489,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
         abs_target = (tx, ty)
         candidate_targets = {abs_target, rel_target}
         if not m_area:
-            for p_seg, p_pos in getattr(self, "_leg_stops", ()):
-                try:
-                    r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                    if r_seg == cur_seg and r_pos != cur_pos:
-                        candidate_targets.add((r_pos[0] + tx, r_pos[1] + ty))
-                except Exception:  # noqa: BLE001
-                    pass
+            for r_pos in self._places_in_segment(gmap, getattr(self, "_leg_stops", ()), cur_seg):
+                if r_pos != cur_pos:
+                    candidate_targets.add((r_pos[0] + tx, r_pos[1] + ty))
         later_exits_without_exploring = any(
             re.search(r"\b(?:exit\s+mat|leave\s+the\s+building|exit\s+the\s+(?:building|room)|step\s+out)\b", sg, re.IGNORECASE)
             for sg in self.plan[subgoal_index + 1:]
@@ -1761,31 +1756,21 @@ class PokemonPlayThroughSupervisor(Supervisor):
             stem = re.sub(r"s$", "", raw_obj.split()[-1])
             kw_re = re.compile(r"\b" + re.escape(stem), re.IGNORECASE)
             label_noun = raw_obj
-        interacted_here: set = set()
-        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-            try:
-                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                if r_seg == cur_seg:
-                    interacted_here.add(r_pos)
-            except Exception:  # noqa: BLE001
-                pass
+        interacted_here = self._places_in_segment(gmap, getattr(self, "_interacted_places", ()), cur_seg)
         npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
         if npc_reg is not None:
-            for sign in (getattr(npc_reg, "signs", None) or {}).values():
-                try:
-                    r_seg, r_sq = gmap.resolve(sign.segment, sign.square)
-                    if r_seg == cur_seg:
-                        interacted_here.add(r_sq)
-                except Exception:  # noqa: BLE001
-                    pass
-            for conv in (getattr(npc_reg, "conversations", None) or {}).values():
-                try:
-                    if getattr(conv, "episode", None) == self._episode_number and getattr(conv, "target", None) is not None:
-                        r_seg, r_sq = gmap.resolve(conv.segment, conv.target)
-                        if r_seg == cur_seg:
-                            interacted_here.add(r_sq)
-                except Exception:  # noqa: BLE001
-                    pass
+            interacted_here |= self._places_in_segment(
+                gmap, ((s.segment, s.square) for s in (getattr(npc_reg, "signs", None) or {}).values()), cur_seg
+            )
+            interacted_here |= self._places_in_segment(
+                gmap,
+                (
+                    (c.segment, c.target)
+                    for c in (getattr(npc_reg, "conversations", None) or {}).values()
+                    if getattr(c, "episode", None) == self._episode_number and getattr(c, "target", None) is not None
+                ),
+                cur_seg,
+            )
         matching_squares: List[Tuple[int, int]] = []
         for pos, mc in seg_cells.items():
             if getattr(mc, "kind", None) == WALKABLE:
@@ -1882,14 +1867,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         seg_blocked = self._current_segment_blocked_moves()
         kinds_now = local_kinds if local_kinds is not None else (self._current_local_kinds() or {})
         people_now = self._people_now()
-        interacted_here: set = set()
-        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-            try:
-                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                if r_seg == cur_seg:
-                    interacted_here.add(r_pos)
-            except Exception:  # noqa: BLE001
-                pass
+        interacted_here = self._places_in_segment(gmap, getattr(self, "_interacted_places", ()), cur_seg)
 
         # 1. If the task asks to talk to or battle people found inside, check if any untalked-to NPC in this area was skipped.
         if re.search(
@@ -2542,22 +2520,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
         interacted_here: set = set()
         if gmap is not None and place is not None:
             cur_seg, cur_pos = place
-            for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-                try:
-                    r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                    if r_seg == cur_seg:
-                        interacted_here.add(r_pos)
-                except Exception:  # noqa: BLE001
-                    pass
+            interacted_here = self._places_in_segment(gmap, getattr(self, "_interacted_places", ()), cur_seg)
             npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
             if npc_reg is not None:
-                for sign in (getattr(npc_reg, "signs", None) or {}).values():
-                    try:
-                        r_seg, r_sq = gmap.resolve(sign.segment, sign.square)
-                        if r_seg == cur_seg:
-                            interacted_here.add(r_sq)
-                    except Exception:  # noqa: BLE001
-                        pass
+                interacted_here |= self._places_in_segment(
+                    gmap, ((s.segment, s.square) for s in (getattr(npc_reg, "signs", None) or {}).values()), cur_seg
+                )
         else:
             cur_pos = None
         table_ball_cells: set = set()
@@ -5052,18 +5020,12 @@ class PokemonPlayThroughSupervisor(Supervisor):
         )
         if not is_indoor:
             return None
-        interacted_here_count = 0
-        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-            try:
-                if gmap.resolve(p_seg, p_pos)[0] == cur_seg:
-                    interacted_here_count += 1
-            except Exception:  # noqa: BLE001
-                pass
+        interacted_here = self._places_in_segment(gmap, getattr(self, "_interacted_places", ()), cur_seg)
         completed_1door = (
             hasattr(gmap, "is_completed_single_door_room")
             and gmap.is_completed_single_door_room(
                 cur_seg,
-                extra_interacted_count=interacted_here_count,
+                extra_interacted_count=len(interacted_here),
             )
         )
         if not completed_1door and max(0, self._max_steps - self._calls) < 2:
@@ -5100,14 +5062,6 @@ class PokemonPlayThroughSupervisor(Supervisor):
         is_traversed_two_door_connector = (
             len(doors_here) == 2 and len(unentered_doors) == 0 and len(other_entered_doors) == 1
         )
-        interacted_here: set = set()
-        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-            try:
-                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                if r_seg == cur_seg:
-                    interacted_here.add(r_pos)
-            except Exception:  # noqa: BLE001
-                pass
         npc_reg = getattr(gmap, "_npcs", None) or getattr(self._env, "_npcs", None)
         if not is_traversed_two_door_connector:
             if npc_reg is not None and hasattr(npc_reg, "map_people"):
@@ -5344,14 +5298,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return False
         if not marks:
             return False
-        interacted_here: set = set()
-        for s_seg, s_pos in getattr(self, "_interacted_places", ()):
-            try:
-                r_seg, r_pos = gmap.resolve(s_seg, s_pos)
-                if r_seg == cur_seg:
-                    interacted_here.add(r_pos)
-            except Exception:  # noqa: BLE001
-                pass
+        interacted_here = self._places_in_segment(gmap, getattr(self, "_interacted_places", ()), cur_seg)
         talked_squares = {m.square for m in marks if getattr(m, "talked", "no") != "no"} | interacted_here
         if (
             len(talked_squares) >= 3
@@ -6844,15 +6791,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if not self._is_compact_room_exploration_subgoal(subgoal):
                 return None
 
-        interacted_here: set = set()
-        for p_seg, p_pos in getattr(self, "_interacted_places", ()):
-            try:
-                r_seg, r_pos = gmap.resolve(p_seg, p_pos)
-                if r_seg == a_seg:
-                    interacted_here.add(r_pos)
-            except Exception:  # noqa: BLE001
-                pass
-
+        interacted_here = self._places_in_segment(gmap, getattr(self, "_interacted_places", ()), a_seg)
         item_candidates: List[Tuple[int, Tuple[int, int]]] = []
         for (lx, ly) in sorted(
             self._on_screen_item_cells(
@@ -7839,6 +7778,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
             return self._finish("no_plan", "The planner did not produce any subgoals.")
 
         replans = 0
+        total_replans = 0
         continuation_replans = 0
         calls_at_plan_start = self._calls
         all_subgoals_judged = True
@@ -7846,6 +7786,7 @@ class PokemonPlayThroughSupervisor(Supervisor):
         while index < len(self.plan):
             self._maybe_insert_untalked_room_npc_before_exit(index)
             subgoal = self.plan[index]
+            interacted_before = len(getattr(self, "_interacted_places", ()))
             outcome, attempts, reached_index = self._pursue(subgoal, index)
 
             if outcome == "complete":
@@ -7945,8 +7886,10 @@ class PokemonPlayThroughSupervisor(Supervisor):
             if outcome == "lost_battle":
                 return self._finish("lost_battle", "The player lost a battle and blacked out.")
 
+            made_interaction_progress = len(getattr(self, "_interacted_places", ())) > interacted_before
             if (
-                replans >= self.MAX_REPLANS
+                (replans >= self.MAX_REPLANS and not made_interaction_progress)
+                or total_replans >= self.MAX_REPLANS * 3
                 or self._is_dialogue_unrecoverable()
                 or (
                     self._is_in_dialogue()
@@ -7958,7 +7901,9 @@ class PokemonPlayThroughSupervisor(Supervisor):
             frame = self._current_frame()
             self._perceive(frame)
             decision, reason, subgoals = self._reconsider(subgoal, attempts, frame)
-            replans += 1
+            total_replans += 1
+            if not made_interaction_progress:
+                replans += 1
             if decision == "quit":
                 return self._finish("quit", reason)
             if (

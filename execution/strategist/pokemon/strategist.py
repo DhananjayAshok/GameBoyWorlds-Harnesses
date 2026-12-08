@@ -4206,7 +4206,10 @@ class PokemonStrategist:
         since = subtree.root.frontier_since
         if path != self.goals.frontier_path or since is None:
             self.goals.set_frontier(path, n, episode_number=n)
-            if subtree.root.source in ("subgoal_creation", "defeat", "excursion"):
+            if (
+                subtree.root.source in ("subgoal_creation", "defeat", "excursion")
+                or (len(self.global_map.segments) <= 1 and not (self.npcs and self.npcs.conversations))
+            ):
                 self.goals.edit(path, achievable_without_subgoals=n, episode_number=n)
                 return
             unsuccessful_for = 0

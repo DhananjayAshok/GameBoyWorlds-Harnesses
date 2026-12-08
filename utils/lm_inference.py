@@ -231,6 +231,13 @@ class RateLimitedAPIBase:
             sleep(time_to_wait)
         self.last_query_time = perf_counter()
 
+    async def async_wait(self, lock: asyncio.Lock) -> None:
+        async with lock:
+            time_to_wait = self.seconds_to_wait - (perf_counter() - self.last_query_time)
+            if time_to_wait > 0:
+                await asyncio.sleep(time_to_wait)
+            self.last_query_time = perf_counter()
+
 
 class OpenAICompatibleAPIBase(RateLimitedAPIBase):
     # The client is built fresh inside each asyncio.run(): its connection pool must not cross event loops.
@@ -618,22 +625,24 @@ class APIModel(RateLimitedAPIBase, InferenceModel, ABC):
         stop_strings: list[str],
         num_return_sequences: int,
     ) -> tuple[list[list[str]], list[list[tuple[Optional[int], Optional[int]]]]]:
-        # One wait() paces the whole batch; its requests then fire concurrently.
         async with self._make_async_client() as client:
-            self.wait()
+            sem = asyncio.Semaphore(8)
+            rate_lock = asyncio.Lock()
             if self.SUPPORTS_NATIVE_N:
 
                 async def query_one(
                     input_message: dict,
                 ) -> tuple[list[str], list[tuple[Optional[int], Optional[int]]]]:
-                    response = await self.query_client(
-                        client,
-                        [input_message],
-                        max_new_tokens,
-                        temperature=temperature,
-                        stop_strings=stop_strings,
-                        num_return_sequences=num_return_sequences,
-                    )
+                    async with sem:
+                        await self.async_wait(rate_lock)
+                        response = await self.query_client(
+                            client,
+                            [input_message],
+                            max_new_tokens,
+                            temperature=temperature,
+                            stop_strings=stop_strings,
+                            num_return_sequences=num_return_sequences,
+                        )
                     seq_outputs, seq_usages = self.get_outputs(response)
                     if len(seq_outputs) != num_return_sequences:
                         log_error(
@@ -656,13 +665,15 @@ class APIModel(RateLimitedAPIBase, InferenceModel, ABC):
                 async def query_one(
                     input_message: dict,
                 ) -> tuple[str, tuple[Optional[int], Optional[int]]]:
-                    response = await self.query_client(
-                        client,
-                        [input_message],
-                        max_new_tokens,
-                        temperature=temperature,
-                        stop_strings=stop_strings,
-                    )
+                    async with sem:
+                        await self.async_wait(rate_lock)
+                        response = await self.query_client(
+                            client,
+                            [input_message],
+                            max_new_tokens,
+                            temperature=temperature,
+                            stop_strings=stop_strings,
+                        )
                     return self.get_output(response)
 
                 flat = await asyncio.gather(
